@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"sort"
 	"strings"
+
+	"sublink/services/geoip"
+	"sublink/utils"
 
 	"gorm.io/gorm"
 )
@@ -206,16 +210,162 @@ func (s *Store) Requests(ctx context.Context, f ListFilter) (Page[RegionRequest]
 	err := q.Order("id DESC").Offset(offset).Limit(size).Find(&out.Items).Error
 	return out, err
 }
-func (s *Store) Visits(ctx context.Context, f ListFilter) (Page[Visit], error) {
-	out := Page[Visit]{Items: []Visit{}}
-	q := s.DB.WithContext(ctx).Model(&Visit{})
+type VisitSummary struct {
+	Visit
+	CredentialName    string `json:"credential_name"`
+	CredentialDeleted bool   `json:"credential_deleted"`
+	Client            string `json:"client"`
+	ISP               string `json:"isp"`
+	Location          string `json:"location"`
+}
+
+type StatItem struct {
+	Name  string `json:"name"`
+	Count int64  `json:"count"`
+}
+
+type VisitStats struct {
+	TotalVisits     int64            `json:"total_visits"`
+	AllowedVisits   int64            `json:"allowed_visits"`
+	DeniedVisits    int64            `json:"denied_visits"`
+	DomesticVisits  int64            `json:"domestic_visits"`
+	DomesticIPs     int64            `json:"domestic_ips"`
+	DomesticRegions int64            `json:"domestic_regions"`
+	Regions         []StatItem       `json:"regions"`
+	Isps            map[string]int64 `json:"isps"`
+	Results         map[string]int64 `json:"results"`
+	Clients         []StatItem       `json:"clients"`
+}
+
+func (s *Store) Visits(ctx context.Context, f ListFilter) (Page[VisitSummary], error) {
+	out := Page[VisitSummary]{Items: []VisitSummary{}}
+	q := s.DB.WithContext(ctx).Model(&Visit{}).
+		Joins("LEFT JOIN distribution_credentials dc ON dc.id = distribution_visits.credential_id")
 	if f.CredentialID > 0 {
-		q = q.Where("credential_id = ?", f.CredentialID)
+		q = q.Where("distribution_visits.credential_id = ?", f.CredentialID)
+	}
+	if f.Status != "" {
+		q = q.Where("distribution_visits.result = ?", f.Status)
+	}
+	keyword := strings.TrimSpace(f.Keyword)
+	if keyword != "" {
+		like := "%" + keyword + "%"
+		q = q.Where("distribution_visits.ip LIKE ? OR distribution_visits.ua LIKE ? OR distribution_visits.province LIKE ? OR distribution_visits.city LIKE ? OR dc.name LIKE ?", like, like, like, like, like)
 	}
 	if err := q.Count(&out.Total).Error; err != nil {
 		return out, err
 	}
 	offset, size := f.bounds()
-	err := q.Order("id DESC").Offset(offset).Limit(size).Find(&out.Items).Error
-	return out, err
+	err := q.Select("distribution_visits.*, COALESCE(dc.name, '') AS credential_name, (dc.status = 'revoked') AS credential_deleted").
+		Order("distribution_visits.id DESC").Offset(offset).Limit(size).Find(&out.Items).Error
+	if err != nil {
+		return out, err
+	}
+	for i := range out.Items {
+		out.Items[i].Client = utils.ParseClientFromUA(out.Items[i].UA)
+		loc, _ := geoip.GetLocation(out.Items[i].IP)
+		out.Items[i].Location = loc
+		if strings.Contains(loc, "电信") {
+			out.Items[i].ISP = "telecom"
+		} else if strings.Contains(loc, "移动") {
+			out.Items[i].ISP = "mobile"
+		} else if strings.Contains(loc, "联通") {
+			out.Items[i].ISP = "unicom"
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) VisitStats(ctx context.Context, credentialID uint) (VisitStats, error) {
+	stats := VisitStats{
+		Isps:    make(map[string]int64),
+		Results: make(map[string]int64),
+		Regions: []StatItem{},
+		Clients: []StatItem{},
+	}
+	q := s.DB.WithContext(ctx).Model(&Visit{})
+	if credentialID > 0 {
+		q = q.Where("credential_id = ?", credentialID)
+	}
+	var visits []Visit
+	if err := q.Order("id DESC").Limit(2000).Find(&visits).Error; err != nil {
+		return stats, err
+	}
+
+	stats.TotalVisits = int64(len(visits))
+	regionIPs := make(map[string]map[string]struct{})
+	clientCounts := make(map[string]int64)
+	domesticIPs := make(map[string]struct{})
+	ipISPMap := make(map[string]string)
+
+	for _, v := range visits {
+		stats.Results[v.Result]++
+		if v.Result == "allowed" || v.Result == "emergency_allowed" {
+			stats.AllowedVisits++
+		} else {
+			stats.DeniedVisits++
+		}
+
+		client := utils.ParseClientFromUA(v.UA)
+		clientCounts[client]++
+
+		if v.Country == "CN" {
+			stats.DomesticVisits++
+			domesticIPs[v.IP] = struct{}{}
+
+			cleanProv := strings.TrimRight(v.Province, "特别行政区壮族回族维吾尔自治区省市")
+			cleanCity := strings.TrimRight(v.City, "市")
+			reg := cleanProv
+			if cleanCity != "" && cleanCity != cleanProv {
+				reg = cleanProv + cleanCity
+			} else if cleanCity != "" {
+				reg = cleanCity
+			}
+			if reg == "" {
+				reg = "其他"
+			}
+
+			if _, ok := regionIPs[reg]; !ok {
+				regionIPs[reg] = make(map[string]struct{})
+			}
+			regionIPs[reg][v.IP] = struct{}{}
+
+			if _, resolved := ipISPMap[v.IP]; !resolved {
+				loc, _ := geoip.GetLocation(v.IP)
+				isp := "other"
+				if strings.Contains(loc, "电信") {
+					isp = "telecom"
+				} else if strings.Contains(loc, "移动") {
+					isp = "mobile"
+				} else if strings.Contains(loc, "联通") {
+					isp = "unicom"
+				}
+				ipISPMap[v.IP] = isp
+			}
+		}
+	}
+
+	stats.DomesticIPs = int64(len(domesticIPs))
+
+	for ip := range domesticIPs {
+		isp := ipISPMap[ip]
+		stats.Isps[isp]++
+	}
+
+	for reg, ips := range regionIPs {
+		stats.Regions = append(stats.Regions, StatItem{Name: reg, Count: int64(len(ips))})
+	}
+	sort.Slice(stats.Regions, func(i, j int) bool {
+		return stats.Regions[i].Count > stats.Regions[j].Count
+	})
+	stats.DomesticRegions = int64(len(stats.Regions))
+
+	for cl, cnt := range clientCounts {
+		stats.Clients = append(stats.Clients, StatItem{Name: cl, Count: cnt})
+	}
+	sort.Slice(stats.Clients, func(i, j int) bool {
+		return stats.Clients[i].Count > stats.Clients[j].Count
+	})
+
+	return stats, nil
 }

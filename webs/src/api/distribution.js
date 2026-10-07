@@ -21,6 +21,7 @@ export const distributionAPI = {
   deleteCards: (ids) => request.post(`${root}/cards/batch-delete`, { ids }),
   review: (id, data) => request.post(`${root}/region-requests/${id}/review`, data),
   pendingRegions: (signal) => request.get(`${root}/region-requests`, { params: { status: 'pending', page: 1, size: 1 }, signal }),
+  visitStats: (params) => request.get(`${root}/visits/stats`, { params }),
   settings: () => request.get(`${root}/settings`),
   saveSettings: (data) => request.put(`${root}/settings`, data)
 };

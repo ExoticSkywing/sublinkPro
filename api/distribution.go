@@ -309,6 +309,17 @@ func DistributionVisits(c *gin.Context) {
 	distributionResponse(c, out, err)
 }
 
+func DistributionVisitStats(c *gin.Context) {
+	var credentialID uint
+	if cid := c.Query("credential_id"); cid != "" {
+		if id, err := strconv.ParseUint(cid, 10, 32); err == nil {
+			credentialID = uint(id)
+		}
+	}
+	out, err := distributionStore().VisitStats(c.Request.Context(), credentialID)
+	distributionResponse(c, out, err)
+}
+
 func distributionGrantID(c *gin.Context) uint {
 	id, err := strconv.ParseUint(c.Param("grantId"), 10, 32)
 	if err != nil || id == 0 {

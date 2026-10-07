@@ -33,6 +33,7 @@ func Distribution(r *gin.Engine) {
 	admin.POST("/redeem", api.DistributionRedeem)
 	admin.GET("/redemptions", api.DistributionRedemptions)
 	admin.GET("/visits", api.DistributionVisits)
+	admin.GET("/visits/stats", api.DistributionVisitStats)
 	admin.GET("/region-requests", api.DistributionRequests)
 	admin.POST("/region-requests", api.DistributionApply)
 	admin.POST("/region-requests/:id/review", api.DistributionReview)

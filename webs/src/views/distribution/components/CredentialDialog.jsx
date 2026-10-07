@@ -4,11 +4,13 @@ import { useTranslation } from 'react-i18next';
 import { Alert, Box, Button, Checkbox, Chip, Divider, FormControlLabel, MenuItem, Stack, TextField, Typography } from '@mui/material';
 import { distributionAPI } from 'api/distribution';
 import { BusinessDialog, credentialState, dateText, errorText, StatusChip, subscriptionURL } from './Common';
+import { VisitResultChip } from './Common';
 
 export default function CredentialDialog({ credential, settings, subscriptions, onClose, onSaved }) {
   const { t } = useTranslation();
   const [row, setRow] = useState(credential);
   const [visits, setVisits] = useState([]);
+  const [stats, setStats] = useState(null);
   const [accessGrants, setAccessGrants] = useState([]);
   const [grantIP, setGrantIP] = useState('');
   const [grantExpires, setGrantExpires] = useState('');
@@ -45,6 +47,10 @@ export default function CredentialDialog({ credential, settings, subscriptions, 
       .list('visits', { credential_id: credential.id, size: 20 })
       .then((r) => setVisits(r.data.items))
       .catch((err) => setError(errorText(err, t)));
+    distributionAPI
+      .visitStats({ credential_id: credential.id })
+      .then((r) => setStats(r.data))
+      .catch(() => {});
     setGrantLoading(true);
     distributionAPI
       .listAccessGrants(credential.id)
@@ -352,21 +358,123 @@ export default function CredentialDialog({ credential, settings, subscriptions, 
       <Typography component="h3" variant="h4">
         {t('distribution.recentVisits')}
       </Typography>
+      {stats && stats.total_visits > 0 && (
+        <Box
+          sx={{
+            p: 1.75,
+            borderRadius: 1.5,
+            border: '1px solid',
+            borderColor: 'divider',
+            bgcolor: 'background.default'
+          }}
+        >
+          <Typography variant="subtitle2" fontWeight={600} sx={{ mb: 1 }}>
+            {t('distribution.credentialProfile')}
+          </Typography>
+          <Box
+            sx={{
+              display: 'grid',
+              gridTemplateColumns: { xs: 'repeat(2, 1fr)', sm: 'repeat(4, 1fr)' },
+              gap: 1,
+              mb: 1.5
+            }}
+          >
+            <Box sx={{ p: 1, borderRadius: 1, bgcolor: 'action.hover' }}>
+              <Typography variant="caption" color="text.secondary">
+                {t('distribution.totalVisits')}
+              </Typography>
+              <Typography variant="h5" fontWeight={700}>
+                {stats.total_visits}
+              </Typography>
+            </Box>
+            <Box sx={{ p: 1, borderRadius: 1, bgcolor: 'action.hover' }}>
+              <Typography variant="caption" color="text.secondary">
+                {t('distribution.statusAllowed')}
+              </Typography>
+              <Typography variant="h5" fontWeight={700} color="success.main">
+                {stats.allowed_visits}
+              </Typography>
+            </Box>
+            <Box sx={{ p: 1, borderRadius: 1, bgcolor: 'action.hover' }}>
+              <Typography variant="caption" color="text.secondary">
+                {t('distribution.statusRegionDenied')} / 拦截
+              </Typography>
+              <Typography variant="h5" fontWeight={700} color={stats.denied_visits > 0 ? 'warning.main' : 'text.primary'}>
+                {stats.denied_visits}
+              </Typography>
+            </Box>
+            <Box sx={{ p: 1, borderRadius: 1, bgcolor: 'action.hover' }}>
+              <Typography variant="caption" color="text.secondary">
+                {t('distribution.allowedRate')}
+              </Typography>
+              <Typography variant="h5" fontWeight={700} color="primary.main">
+                {stats.total_visits ? Math.round((stats.allowed_visits / stats.total_visits) * 100) : 0}%
+              </Typography>
+            </Box>
+          </Box>
+          {stats.regions && stats.regions.length > 0 && (
+            <Box sx={{ mb: 1 }}>
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.5 }}>
+                {t('distribution.credentialFootprint')}
+              </Typography>
+              <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
+                {stats.regions.map((reg) => (
+                  <Chip
+                    key={reg.name}
+                    size="small"
+                    variant="outlined"
+                    label={`${reg.name} · ${reg.count} IP`}
+                    sx={{ height: 22, fontSize: '0.72rem' }}
+                  />
+                ))}
+              </Stack>
+            </Box>
+          )}
+          {stats.clients && stats.clients.length > 0 && (
+            <Box>
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.5 }}>
+                {t('distribution.commonClients')}
+              </Typography>
+              <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
+                {stats.clients.map((cli) => (
+                  <Chip
+                    key={cli.name}
+                    size="small"
+                    variant="outlined"
+                    color="primary"
+                    label={`${cli.name} (${cli.count})`}
+                    sx={{ height: 22, fontSize: '0.72rem' }}
+                  />
+                ))}
+              </Stack>
+            </Box>
+          )}
+        </Box>
+      )}
       {visits.length === 0 ? (
         <Typography color="text.secondary">{t('distribution.empty')}</Typography>
       ) : (
         visits.map((v) => (
-          <Box key={v.id} sx={{ p: 2, border: '1px solid', borderColor: 'divider', bgcolor: 'background.default', borderRadius: 1 }}>
-            <Stack direction="row" justifyContent="space-between" spacing={1}>
-              <Typography fontWeight={600}>
-                {v.province} {v.city || v.country || '—'}
-              </Typography>
-              <Typography variant="body2">{t(`distribution.results.${v.result}`, { defaultValue: v.result })}</Typography>
+          <Box key={v.id} sx={{ p: 1.5, border: '1px solid', borderColor: 'divider', bgcolor: 'background.default', borderRadius: 1 }}>
+            <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
+              <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+                <Typography fontWeight={600} variant="body2">
+                  {v.location || `${v.province || ''} ${v.city || v.country || '—'}`.trim()}
+                </Typography>
+                {v.client && (
+                  <Chip
+                    size="small"
+                    label={v.client}
+                    sx={{ height: 20, fontSize: '0.7rem', fontWeight: 500 }}
+                  />
+                )}
+              </Stack>
+              <VisitResultChip value={v.result} />
             </Stack>
-            <Typography variant="body2" color="text.secondary" sx={{ mt: 1, overflowWrap: 'anywhere' }}>
+            <Typography variant="caption" color="text.secondary" sx={{ mt: 0.75, display: 'block', overflowWrap: 'anywhere', fontFamily: 'monospace' }}>
               {v.ip} · {v.ua}
             </Typography>
-            <Typography variant="body2" color="text.secondary">
+            <Typography variant="caption" color="text.secondary">
               {dateText(v.created_at)}
             </Typography>
           </Box>

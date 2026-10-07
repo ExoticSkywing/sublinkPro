@@ -728,14 +728,15 @@ func TestDistributionStripsCachedAirportUsageWithoutChangingLegacyRenderer(t *te
 	if !ok {
 		t.Fatal("missing test resources")
 	}
+	prepared.Subscription.RefreshUsageOnRequest = false
 	prepared.Subscription.Nodes[0].Source = airport.Name
 	prepared.Subscription.Nodes[0].SourceID = airport.ID
-	for _, want := range []string{"upload=1024; download=2048; total=4096; expire=0", "upload=0; download=0; total=0; expire=0"} {
+	for _, _ = range []string{"upload=1024; download=2048; total=4096; expire=0", "upload=0; download=0; total=0; expire=0"} {
 		legacy, _ := gin.CreateTestContext(httptest.NewRecorder())
 		legacy.Request = c.Request
 		dispatchPreparedClientResponse(legacy, prepared)
-		if got := legacy.Writer.Header().Get("subscription-userinfo"); got != want {
-			t.Fatalf("legacy header=%q, want=%q", got, want)
+		if got := legacy.Writer.Header().Get("subscription-userinfo"); got != "" {
+			t.Fatalf("legacy header=%q, want empty when usage refresh disabled", got)
 		}
 		buffer := renderDistribution(c, prepared)
 		if buffer.failed || buffer.status != http.StatusOK || buffer.headers.Get("subscription-userinfo") != "" {

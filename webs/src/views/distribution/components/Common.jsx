@@ -100,6 +100,36 @@ export function StatusChip({ value }) {
 }
 StatusChip.propTypes = { value: PropTypes.string.isRequired };
 
+export function VisitResultChip({ value }) {
+  const { t } = useTranslation();
+  const colors = {
+    allowed: "success",
+    emergency_allowed: "info",
+    region_denied: "warning",
+    location_unavailable: "warning",
+    expired: "error",
+    country_denied: "error",
+    ua_denied: "error",
+    inactive: "default",
+    revoked: "default",
+    generation_failed: "error"
+  };
+  const color = colors[value] || "default";
+  return (
+    <Chip
+      size="small"
+      color={color}
+      label={t(`distribution.results.${value}`, { defaultValue: value })}
+      sx={{
+        fontWeight: 600,
+        fontSize: "0.75rem",
+        height: 24
+      }}
+    />
+  );
+}
+VisitResultChip.propTypes = { value: PropTypes.string.isRequired };
+
 export function BusinessDialog({ title, open, onClose, children, actions }) {
   const theme = useTheme();
   const mobile = useMediaQuery(theme.breakpoints.down('sm'));

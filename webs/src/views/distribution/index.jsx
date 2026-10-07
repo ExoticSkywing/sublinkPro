@@ -21,8 +21,23 @@ import {
   TableRow,
   Tabs,
   TextField,
-  Typography
+  Typography,
+  Tooltip,
+  IconButton,
+  Popover,
+  InputAdornment
 } from '@mui/material';
+import DevicesIcon from '@mui/icons-material/Devices';
+import MapIcon from '@mui/icons-material/Map';
+import CellTowerIcon from '@mui/icons-material/CellTower';
+import SignalCellularAltIcon from '@mui/icons-material/SignalCellularAlt';
+import HubIcon from '@mui/icons-material/Hub';
+import PublicIcon from '@mui/icons-material/Public';
+import SearchIcon from '@mui/icons-material/Search';
+import ClearIcon from '@mui/icons-material/Clear';
+import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
+import LocationOffIcon from '@mui/icons-material/LocationOff';
+import TimerOffIcon from '@mui/icons-material/TimerOff';
 import MainCard from 'ui-component/cards/MainCard';
 import { IconPlayerPause, IconPlayerPlay, IconPencil, IconTrash } from '@tabler/icons-react';
 import { withAlpha } from 'utils/colorUtils';
@@ -35,6 +50,7 @@ import {
   errorText,
   ExportDialog,
   StatusChip,
+  VisitResultChip,
   subscriptionURL,
   distributionSurfaceSx
 } from './components/Common';
@@ -50,8 +66,8 @@ import ReviewDialog from './components/ReviewDialog';
 import SettingsPanel from './components/SettingsPanel';
 import { useRegionRequests } from './RegionRequestContext';
 
-const resources = ['credentials', 'cards', 'region-requests', 'redemptions', 'settings'];
-const tabKeys = ['credentials', 'cards', 'regionApplications', 'redemptions', 'settings'];
+const resources = ['credentials', 'cards', 'region-requests', 'redemptions', 'visits', 'settings'];
+const tabKeys = ['credentials', 'cards', 'regionApplications', 'redemptions', 'visits', 'settings'];
 
 export default function DistributionManagement() {
   const { t } = useTranslation();
@@ -77,6 +93,9 @@ export default function DistributionManagement() {
   const [cardConfirmation, setCardConfirmation] = useState(null);
   const [application, setApplication] = useState(null);
   const [revision, setRevision] = useState(0);
+  const [visitStats, setVisitStats] = useState(null);
+  const [regionAnchorEl, setRegionAnchorEl] = useState(null);
+  const [regionFilterQuery, setRegionFilterQuery] = useState('');
   const refresh = () => {
     setRevision((value) => value + 1);
     refreshPending();
@@ -99,7 +118,15 @@ export default function DistributionManagement() {
       .catch((err) => setError(errorText(err, t)));
   }, [t]);
   useEffect(() => {
-    if (tab === 4) return;
+    if (resources[tab] === 'visits') {
+      distributionAPI.visitStats().then((res) => {
+        setVisitStats(res.data);
+      }).catch(() => {});
+    }
+  }, [tab, revision]);
+
+  useEffect(() => {
+    if (resources[tab] === 'settings') return;
     let active = true;
     setBusy(true);
     const timer = setTimeout(async () => {
@@ -149,7 +176,9 @@ export default function DistributionManagement() {
         ? ['name', 'plan', 'status', 'cardDeadline', 'redemptionCount', 'binding', 'actions']
         : tab === 2
           ? ['credential', 'targetCity', 'reason', 'status', 'createdAt', 'actions']
-          : ['credential', 'card', 'plan', 'beforeExpiry', 'afterExpiry', 'source', 'createdAt'];
+          : tab === 3
+            ? ['credential', 'card', 'plan', 'beforeExpiry', 'afterExpiry', 'source', 'createdAt']
+            : ['colCredential', 'colClient', 'colIpLocation', 'colResult', 'colTime'];
   return (
     <MainCard title={t('distribution.title')} sx={distributionSurfaceSx}>
       <Stack spacing={3}>
@@ -198,10 +227,404 @@ export default function DistributionManagement() {
           )}
         </Box>
         <Box role="tabpanel" id="distribution-panel" aria-labelledby={`distribution-tab-${tab}`}>
-          {tab === 4 ? (
+          {resources[tab] === 'settings' ? (
             settings && <SettingsPanel initial={settings} subscriptions={subscriptions} onSaved={setSettings} />
           ) : (
             <Stack spacing={2}>
+              {tab === 4 && (
+                <Box
+                  sx={{
+                    p: { xs: 1.5, sm: 2 },
+                    borderRadius: 2,
+                    border: '1px solid',
+                    borderColor: 'divider',
+                    bgcolor: 'background.default'
+                  }}
+                >
+                  <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1.5 }}>
+                    <Stack direction="row" alignItems="center" spacing={1}>
+                      <PublicIcon sx={{ fontSize: 18, color: 'primary.main' }} />
+                      <Typography variant="subtitle1" fontWeight={700}>
+                        {t('distribution.visitsStatsTitle')}
+                      </Typography>
+                      {visitStats && (
+                        <Chip
+                          size="small"
+                          color="primary"
+                          variant="outlined"
+                          label={`共 ${visitStats.total_visits || 0} 次 · ${t('distribution.domesticTotal', { count: visitStats.domestic_visits || 0 })}`}
+                          sx={{ height: 22, fontSize: '0.72rem', fontWeight: 600 }}
+                        />
+                      )}
+                    </Stack>
+                    {(keyword || filter) && (
+                      <Button
+                        size="small"
+                        color="primary"
+                        onClick={() => {
+                          setKeyword('');
+                          setFilter('');
+                          setPage(0);
+                        }}
+                        sx={{ fontSize: '0.78rem' }}
+                      >
+                        {t('distribution.clearFilter')}
+                      </Button>
+                    )}
+                  </Box>
+
+                  <Box
+                    sx={{
+                      display: 'grid',
+                      gridTemplateColumns: {
+                        xs: 'repeat(2, 1fr)',
+                        sm: 'repeat(4, 1fr)',
+                        md: 'repeat(7, 1fr)'
+                      },
+                      gap: 1
+                    }}
+                  >
+                    <Box
+                      onClick={(e) => setRegionAnchorEl(e.currentTarget)}
+                      sx={{
+                        p: 1.25,
+                        borderRadius: 1.5,
+                        bgcolor: Boolean(regionAnchorEl) || keyword === '中国' ? withAlpha('#1976d2', 0.16) : withAlpha('#1976d2', 0.06),
+                        border: '1px solid',
+                        borderColor: Boolean(regionAnchorEl) || keyword === '中国' ? '#1976d2' : withAlpha('#1976d2', 0.25),
+                        cursor: 'pointer',
+                        userSelect: 'none',
+                        transition: 'all 0.15s ease',
+                        '&:hover': { bgcolor: withAlpha('#1976d2', 0.14) }
+                      }}
+                    >
+                      <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mb: 0.5 }}>
+                        <MapIcon sx={{ fontSize: 16, color: '#1976d2' }} />
+                        <Typography variant="caption" color="text.secondary" noWrap>
+                          {t('distribution.domesticCoverage')}
+                        </Typography>
+                      </Stack>
+                      <Typography variant="subtitle2" fontWeight={700} color="#1976d2" noWrap>
+                        {visitStats ? `${visitStats.domestic_regions || 0} 地区 · ${visitStats.domestic_ips || 0} IP` : '—'}
+                      </Typography>
+                    </Box>
+
+                    <Box
+                      onClick={() => {
+                        setKeyword((prev) => (prev === '电信' ? '' : '电信'));
+                        setPage(0);
+                      }}
+                      sx={{
+                        p: 1.25,
+                        borderRadius: 1.5,
+                        bgcolor: keyword === '电信' ? withAlpha('#1890ff', 0.16) : withAlpha('#1890ff', 0.06),
+                        border: '1px solid',
+                        borderColor: keyword === '电信' ? '#1890ff' : withAlpha('#1890ff', 0.25),
+                        cursor: 'pointer',
+                        userSelect: 'none',
+                        transition: 'all 0.15s ease',
+                        '&:hover': { bgcolor: withAlpha('#1890ff', 0.14) }
+                      }}
+                    >
+                      <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mb: 0.5 }}>
+                        <CellTowerIcon sx={{ fontSize: 16, color: '#1890ff' }} />
+                        <Typography variant="caption" color="text.secondary" noWrap>
+                          {t('distribution.telecom')}
+                        </Typography>
+                      </Stack>
+                      <Typography variant="subtitle2" fontWeight={700} color="#1890ff" noWrap>
+                        {visitStats?.isps?.telecom || 0} IP
+                      </Typography>
+                    </Box>
+
+                    <Box
+                      onClick={() => {
+                        setKeyword((prev) => (prev === '移动' ? '' : '移动'));
+                        setPage(0);
+                      }}
+                      sx={{
+                        p: 1.25,
+                        borderRadius: 1.5,
+                        bgcolor: keyword === '移动' ? withAlpha('#10b981', 0.16) : withAlpha('#10b981', 0.06),
+                        border: '1px solid',
+                        borderColor: keyword === '移动' ? '#10b981' : withAlpha('#10b981', 0.25),
+                        cursor: 'pointer',
+                        userSelect: 'none',
+                        transition: 'all 0.15s ease',
+                        '&:hover': { bgcolor: withAlpha('#10b981', 0.14) }
+                      }}
+                    >
+                      <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mb: 0.5 }}>
+                        <SignalCellularAltIcon sx={{ fontSize: 16, color: '#10b981' }} />
+                        <Typography variant="caption" color="text.secondary" noWrap>
+                          {t('distribution.mobile')}
+                        </Typography>
+                      </Stack>
+                      <Typography variant="subtitle2" fontWeight={700} color="#10b981" noWrap>
+                        {visitStats?.isps?.mobile || 0} IP
+                      </Typography>
+                    </Box>
+
+                    <Box
+                      onClick={() => {
+                        setKeyword((prev) => (prev === '联通' ? '' : '联通'));
+                        setPage(0);
+                      }}
+                      sx={{
+                        p: 1.25,
+                        borderRadius: 1.5,
+                        bgcolor: keyword === '联通' ? withAlpha('#fa8c16', 0.16) : withAlpha('#fa8c16', 0.06),
+                        border: '1px solid',
+                        borderColor: keyword === '联通' ? '#fa8c16' : withAlpha('#fa8c16', 0.25),
+                        cursor: 'pointer',
+                        userSelect: 'none',
+                        transition: 'all 0.15s ease',
+                        '&:hover': { bgcolor: withAlpha('#fa8c16', 0.14) }
+                      }}
+                    >
+                      <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mb: 0.5 }}>
+                        <HubIcon sx={{ fontSize: 16, color: '#fa8c16' }} />
+                        <Typography variant="caption" color="text.secondary" noWrap>
+                          {t('distribution.unicom')}
+                        </Typography>
+                      </Stack>
+                      <Typography variant="subtitle2" fontWeight={700} color="#fa8c16" noWrap>
+                        {visitStats?.isps?.unicom || 0} IP
+                      </Typography>
+                    </Box>
+
+                    <Box
+                      onClick={() => {
+                        setFilter((prev) => (prev === 'allowed' ? '' : 'allowed'));
+                        setPage(0);
+                      }}
+                      sx={{
+                        p: 1.25,
+                        borderRadius: 1.5,
+                        bgcolor: filter === 'allowed' ? withAlpha('#10b981', 0.16) : withAlpha('#10b981', 0.06),
+                        border: '1px solid',
+                        borderColor: filter === 'allowed' ? '#10b981' : withAlpha('#10b981', 0.25),
+                        cursor: 'pointer',
+                        userSelect: 'none',
+                        transition: 'all 0.15s ease',
+                        '&:hover': { bgcolor: withAlpha('#10b981', 0.14) }
+                      }}
+                    >
+                      <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mb: 0.5 }}>
+                        <CheckCircleOutlineIcon sx={{ fontSize: 16, color: '#10b981' }} />
+                        <Typography variant="caption" color="text.secondary" noWrap>
+                          {t('distribution.statusAllowed')}
+                        </Typography>
+                      </Stack>
+                      <Typography variant="subtitle2" fontWeight={700} color="#10b981" noWrap>
+                        {visitStats?.allowed_visits || 0} 次
+                      </Typography>
+                    </Box>
+
+                    <Box
+                      onClick={() => {
+                        setFilter((prev) => (prev === 'region_denied' ? '' : 'region_denied'));
+                        setPage(0);
+                      }}
+                      sx={{
+                        p: 1.25,
+                        borderRadius: 1.5,
+                        bgcolor: filter === 'region_denied' ? withAlpha('#fa8c16', 0.16) : withAlpha('#fa8c16', 0.06),
+                        border: '1px solid',
+                        borderColor: filter === 'region_denied' ? '#fa8c16' : withAlpha('#fa8c16', 0.25),
+                        cursor: 'pointer',
+                        userSelect: 'none',
+                        transition: 'all 0.15s ease',
+                        '&:hover': { bgcolor: withAlpha('#fa8c16', 0.14) }
+                      }}
+                    >
+                      <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mb: 0.5 }}>
+                        <LocationOffIcon sx={{ fontSize: 16, color: '#fa8c16' }} />
+                        <Typography variant="caption" color="text.secondary" noWrap>
+                          {t('distribution.statusRegionDenied')}
+                        </Typography>
+                      </Stack>
+                      <Typography variant="subtitle2" fontWeight={700} color="#fa8c16" noWrap>
+                        {visitStats?.results?.region_denied || 0} 次
+                      </Typography>
+                    </Box>
+
+                    <Box
+                      onClick={() => {
+                        setFilter((prev) => (prev === 'expired' ? '' : 'expired'));
+                        setPage(0);
+                      }}
+                      sx={{
+                        p: 1.25,
+                        borderRadius: 1.5,
+                        bgcolor: filter === 'expired' ? withAlpha('#ef4444', 0.16) : withAlpha('#ef4444', 0.06),
+                        border: '1px solid',
+                        borderColor: filter === 'expired' ? '#ef4444' : withAlpha('#ef4444', 0.25),
+                        cursor: 'pointer',
+                        userSelect: 'none',
+                        transition: 'all 0.15s ease',
+                        '&:hover': { bgcolor: withAlpha('#ef4444', 0.14) }
+                      }}
+                    >
+                      <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mb: 0.5 }}>
+                        <TimerOffIcon sx={{ fontSize: 16, color: '#ef4444' }} />
+                        <Typography variant="caption" color="text.secondary" noWrap>
+                          {t('distribution.statusExpired')}
+                        </Typography>
+                      </Stack>
+                      <Typography variant="subtitle2" fontWeight={700} color="#ef4444" noWrap>
+                        {visitStats?.results?.expired || 0} 次
+                      </Typography>
+                    </Box>
+                  </Box>
+
+                  {visitStats?.clients && visitStats.clients.length > 0 && (
+                    <Box sx={{ mt: 1.5, pt: 1.25, borderTop: '1px dashed', borderColor: 'divider' }}>
+                      <Stack direction="row" alignItems="center" spacing={1} flexWrap="wrap" useFlexGap>
+                        <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
+                          {t('distribution.clientDistribution')}:
+                        </Typography>
+                        {visitStats.clients.map((cli) => {
+                          const isSel = keyword === cli.name;
+                          return (
+                            <Chip
+                              key={cli.name}
+                              size="small"
+                              variant={isSel ? 'filled' : 'outlined'}
+                              color={isSel ? 'primary' : 'default'}
+                              icon={<DevicesIcon sx={{ fontSize: '13px !important' }} />}
+                              label={`${cli.name} (${cli.count})`}
+                              onClick={() => {
+                                setKeyword((prev) => (prev === cli.name ? '' : cli.name));
+                                setPage(0);
+                              }}
+                              sx={{ height: 22, fontSize: '0.72rem', cursor: 'pointer' }}
+                            />
+                          );
+                        })}
+                      </Stack>
+                    </Box>
+                  )}
+
+                  <Popover
+                    open={Boolean(regionAnchorEl)}
+                    anchorEl={regionAnchorEl}
+                    onClose={() => {
+                      setRegionAnchorEl(null);
+                      setRegionFilterQuery('');
+                    }}
+                    anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }}
+                    transformOrigin={{ vertical: 'top', horizontal: 'left' }}
+                    slotProps={{
+                      paper: {
+                        sx: {
+                          mt: 1,
+                          p: 2,
+                          width: { xs: 'calc(100vw - 32px)', sm: 460 },
+                          borderRadius: 2
+                        }
+                      }
+                    }}
+                  >
+                    <Box sx={{ mb: 1.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <Stack direction="row" alignItems="center" spacing={1}>
+                        <MapIcon sx={{ fontSize: 18, color: 'primary.main' }} />
+                        <Typography variant="subtitle2" fontWeight={700}>
+                          {t('distribution.regionsPopoverTitle')}
+                        </Typography>
+                        <Chip
+                          size="small"
+                          label={`${visitStats?.domestic_regions || 0} 地区 · ${visitStats?.domestic_ips || 0} IP`}
+                          sx={{ height: 20, fontSize: '0.72rem', fontWeight: 600 }}
+                        />
+                      </Stack>
+                      <IconButton
+                        size="small"
+                        onClick={() => {
+                          setRegionAnchorEl(null);
+                          setRegionFilterQuery('');
+                        }}
+                      >
+                        <ClearIcon fontSize="small" />
+                      </IconButton>
+                    </Box>
+
+                    <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 1.5 }}>
+                      <TextField
+                        fullWidth
+                        size="small"
+                        value={regionFilterQuery}
+                        onChange={(e) => setRegionFilterQuery(e.target.value)}
+                        placeholder={t('distribution.searchRegionPlaceholder')}
+                        slotProps={{
+                          input: {
+                            startAdornment: (
+                              <InputAdornment position="start">
+                                <SearchIcon fontSize="small" />
+                              </InputAdornment>
+                            ),
+                            endAdornment: regionFilterQuery ? (
+                              <InputAdornment position="end">
+                                <IconButton size="small" edge="end" onClick={() => setRegionFilterQuery('')}>
+                                  <ClearIcon fontSize="small" />
+                                </IconButton>
+                              </InputAdornment>
+                            ) : null,
+                            sx: { height: 32, fontSize: '0.8rem' }
+                          }
+                        }}
+                      />
+                      <Chip
+                        size="small"
+                        label={`全部国内 (${visitStats?.domestic_ips || 0})`}
+                        onClick={() => {
+                          setKeyword('中国');
+                          setPage(0);
+                          setRegionAnchorEl(null);
+                          setRegionFilterQuery('');
+                        }}
+                        variant={keyword === '中国' ? 'filled' : 'outlined'}
+                        color="primary"
+                        sx={{ height: 30, fontWeight: 600, cursor: 'pointer', flexShrink: 0 }}
+                      />
+                    </Stack>
+
+                    <Box
+                      sx={{
+                        maxHeight: 260,
+                        overflowY: 'auto',
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        gap: 0.85,
+                        p: 0.25
+                      }}
+                    >
+                      {(visitStats?.regions || [])
+                        .filter((r) => !regionFilterQuery.trim() || r.name.toLowerCase().includes(regionFilterQuery.trim().toLowerCase()))
+                        .map((reg) => {
+                          const isSel = keyword === reg.name;
+                          return (
+                            <Chip
+                              key={reg.name}
+                              size="small"
+                              variant={isSel ? 'filled' : 'outlined'}
+                              color={isSel ? 'primary' : 'default'}
+                              label={`${reg.name} (${reg.count})`}
+                              onClick={() => {
+                                setKeyword(reg.name);
+                                setPage(0);
+                                setRegionAnchorEl(null);
+                                setRegionFilterQuery('');
+                              }}
+                              sx={{ height: 26, fontSize: '0.78rem', cursor: 'pointer' }}
+                            />
+                          );
+                        })}
+                    </Box>
+                  </Popover>
+                </Box>
+              )}
+
               <Stack direction={{ xs: 'column', sm: 'row' }} gap={2} alignItems={{ sm: 'center' }} flexWrap="wrap">
                 {tab < 2 && (
                   <TextField
@@ -214,6 +637,20 @@ export default function DistributionManagement() {
                       setPage(0);
                     }}
                     sx={{ minWidth: 192, flexGrow: 1 }}
+                  />
+                )}
+                {tab === 4 && (
+                  <TextField
+                    size="small"
+                    label={t('distribution.searchVisits')}
+                    placeholder="凭据名称 / IP / 城市 / 客户端..."
+                    autoComplete="off"
+                    value={keyword}
+                    onChange={(e) => {
+                      setKeyword(e.target.value);
+                      setPage(0);
+                    }}
+                    sx={{ minWidth: 240, flexGrow: 1 }}
                   />
                 )}
                 {tab < 3 && (
@@ -237,6 +674,37 @@ export default function DistributionManagement() {
                     ).map((s) => (
                       <MenuItem key={s} value={s}>
                         {t(`distribution.states.${s}`)}
+                      </MenuItem>
+                    ))}
+                  </TextField>
+                )}
+                {tab === 4 && (
+                  <TextField
+                    select
+                    size="small"
+                    label={t('distribution.status')}
+                    value={filter}
+                    onChange={(e) => {
+                      setFilter(e.target.value);
+                      setPage(0);
+                    }}
+                    sx={{ minWidth: 150 }}
+                  >
+                    <MenuItem value="">{t('distribution.allStatus')}</MenuItem>
+                    {[
+                      'allowed',
+                      'emergency_allowed',
+                      'region_denied',
+                      'expired',
+                      'ua_denied',
+                      'country_denied',
+                      'location_unavailable',
+                      'generation_failed',
+                      'inactive',
+                      'revoked'
+                    ].map((s) => (
+                      <MenuItem key={s} value={s}>
+                        {t(`distribution.results.${s}`, { defaultValue: s })}
                       </MenuItem>
                     ))}
                   </TextField>
@@ -545,6 +1013,59 @@ export default function DistributionManagement() {
                             <TableCell>{dateText(r.before)}</TableCell>
                             <TableCell>{r.permanent ? t('distribution.states.permanent') : dateText(r.after)}</TableCell>
                             <TableCell>{r.source}</TableCell>
+                            <TableCell>{dateText(r.created_at)}</TableCell>
+                          </>
+                        )}
+                        {tab === 4 && (
+                          <>
+                            <TableCell>
+                              {r.credential_id ? (
+                                <RecordReference
+                                  name={r.credential_name || `#${r.credential_id}`}
+                                  id={r.credential_id}
+                                  kind="credential"
+                                  deleted={r.credential_deleted}
+                                  disabled={busy || !settings}
+                                  onClick={() =>
+                                    perform(async () => {
+                                      const result = await distributionAPI.getCredential(r.credential_id);
+                                      setCredential(result.data);
+                                    }, false)
+                                  }
+                                />
+                              ) : (
+                                '—'
+                              )}
+                            </TableCell>
+                            <TableCell>
+                              <Tooltip title={r.ua || r.client} placement="top" arrow>
+                                <Chip
+                                  size="small"
+                                  icon={<DevicesIcon sx={{ fontSize: '14px !important' }} />}
+                                  label={r.client || '未知'}
+                                  sx={{
+                                    height: 24,
+                                    fontSize: '0.75rem',
+                                    fontWeight: 500,
+                                    maxWidth: 160,
+                                    '& .MuiChip-label': { px: 0.75, overflow: 'hidden', textOverflow: 'ellipsis' }
+                                  }}
+                                />
+                              </Tooltip>
+                            </TableCell>
+                            <TableCell>
+                              <Stack spacing={0.25}>
+                                <Typography variant="body2" sx={{ fontFamily: 'monospace', fontWeight: 600, fontSize: '0.8rem' }}>
+                                  {r.ip}
+                                </Typography>
+                                <Typography variant="caption" color="text.secondary">
+                                  {r.location || `${r.province || ''} ${r.city || r.country || ''}`.trim() || '—'}
+                                </Typography>
+                              </Stack>
+                            </TableCell>
+                            <TableCell>
+                              <VisitResultChip value={r.result} />
+                            </TableCell>
                             <TableCell>{dateText(r.created_at)}</TableCell>
                           </>
                         )}
