@@ -231,10 +231,13 @@ type VisitStats struct {
 	DomesticVisits  int64            `json:"domestic_visits"`
 	DomesticIPs     int64            `json:"domestic_ips"`
 	DomesticRegions int64            `json:"domestic_regions"`
+	UniqueHWIDs     int64            `json:"unique_hwids"`
+	SuspiciousShare bool             `json:"suspicious_share"`
 	Regions         []StatItem       `json:"regions"`
 	Isps            map[string]int64 `json:"isps"`
 	Results         map[string]int64 `json:"results"`
 	Clients         []StatItem       `json:"clients"`
+	HWIDs           []StatItem       `json:"hwids"`
 }
 
 func (s *Store) Visits(ctx context.Context, f ListFilter) (Page[VisitSummary], error) {
@@ -250,7 +253,7 @@ func (s *Store) Visits(ctx context.Context, f ListFilter) (Page[VisitSummary], e
 	keyword := strings.TrimSpace(f.Keyword)
 	if keyword != "" {
 		like := "%" + keyword + "%"
-		q = q.Where("distribution_visits.ip LIKE ? OR distribution_visits.ua LIKE ? OR distribution_visits.province LIKE ? OR distribution_visits.city LIKE ? OR dc.name LIKE ?", like, like, like, like, like)
+		q = q.Where("distribution_visits.ip LIKE ? OR distribution_visits.ua LIKE ? OR distribution_visits.province LIKE ? OR distribution_visits.city LIKE ? OR distribution_visits.hwid LIKE ? OR dc.name LIKE ?", like, like, like, like, like, like)
 	}
 	if err := q.Count(&out.Total).Error; err != nil {
 		return out, err
@@ -282,6 +285,7 @@ func (s *Store) VisitStats(ctx context.Context, credentialID uint) (VisitStats, 
 		Results: make(map[string]int64),
 		Regions: []StatItem{},
 		Clients: []StatItem{},
+		HWIDs:   []StatItem{},
 	}
 	q := s.DB.WithContext(ctx).Model(&Visit{})
 	if credentialID > 0 {
@@ -298,8 +302,12 @@ func (s *Store) VisitStats(ctx context.Context, credentialID uint) (VisitStats, 
 	domesticIPs := make(map[string]struct{})
 	ipISPMap := make(map[string]string)
 
+	hwidCounts := make(map[string]int64)
 	for _, v := range visits {
 		stats.Results[v.Result]++
+		if v.HWID != "" {
+			hwidCounts[v.HWID]++
+		}
 		if v.Result == "allowed" || v.Result == "emergency_allowed" {
 			stats.AllowedVisits++
 		} else {
@@ -366,6 +374,17 @@ func (s *Store) VisitStats(ctx context.Context, credentialID uint) (VisitStats, 
 	sort.Slice(stats.Clients, func(i, j int) bool {
 		return stats.Clients[i].Count > stats.Clients[j].Count
 	})
+
+	stats.UniqueHWIDs = int64(len(hwidCounts))
+	for h, cnt := range hwidCounts {
+		stats.HWIDs = append(stats.HWIDs, StatItem{Name: h, Count: cnt})
+	}
+	sort.Slice(stats.HWIDs, func(i, j int) bool {
+		return stats.HWIDs[i].Count > stats.HWIDs[j].Count
+	})
+	if credentialID > 0 && stats.UniqueHWIDs > 2 {
+		stats.SuspiciousShare = true
+	}
 
 	return stats, nil
 }

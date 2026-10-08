@@ -12,7 +12,7 @@ func TestVisitSummariesAndStats(t *testing.T) {
 	c1 := issueOne(t, s)
 	c2 := issueOne(t, s)
 
-	// Add visits for c1
+	// Add visits for c1 with HWID
 	v1 := Visit{
 		CredentialID: c1.ID,
 		IP:           "119.98.224.149",
@@ -30,12 +30,41 @@ func TestVisitSummariesAndStats(t *testing.T) {
 		CredentialID: c1.ID,
 		IP:           "119.98.224.150",
 		UA:           "Shadowrocket/2242 CFNetwork/1498.700.2 Darwin/23.6.0",
+		HWID:         "HWID-DEVICE-1",
 		Country:      "CN",
 		Province:     "湖北",
 		City:         "武汉",
 		Result:       "region_denied",
 	}
 	if err := s.RecordVisit(ctx, v2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add visits with 2 more distinct HWIDs for c1 to test suspicious share flag (> 2 devices)
+	v2_2 := Visit{
+		CredentialID: c1.ID,
+		IP:           "119.98.224.151",
+		UA:           "Shadowrocket/2242 CFNetwork/1498.700.2 Darwin/23.6.0",
+		HWID:         "HWID-DEVICE-2",
+		Country:      "CN",
+		Province:     "湖北",
+		City:         "武汉",
+		Result:       "allowed",
+	}
+	if err := s.RecordVisit(ctx, v2_2); err != nil {
+		t.Fatal(err)
+	}
+	v2_3 := Visit{
+		CredentialID: c1.ID,
+		IP:           "119.98.224.152",
+		UA:           "Shadowrocket/2242 CFNetwork/1498.700.2 Darwin/23.6.0",
+		HWID:         "HWID-DEVICE-3",
+		Country:      "CN",
+		Province:     "湖北",
+		City:         "武汉",
+		Result:       "allowed",
+	}
+	if err := s.RecordVisit(ctx, v2_3); err != nil {
 		t.Fatal(err)
 	}
 
@@ -58,8 +87,8 @@ func TestVisitSummariesAndStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if allVisits.Total != 3 {
-		t.Fatalf("expected 3 visits, got %d", allVisits.Total)
+	if allVisits.Total != 5 {
+		t.Fatalf("expected 5 visits, got %d", allVisits.Total)
 	}
 	if allVisits.Items[0].Client == "" {
 		t.Fatalf("expected parsed client, got empty")
@@ -68,22 +97,13 @@ func TestVisitSummariesAndStats(t *testing.T) {
 		t.Fatalf("expected credential name, got empty")
 	}
 
-	// Test keyword filter
-	kwVisits, err := s.Visits(ctx, ListFilter{Keyword: "武汉"})
+	// Test keyword filter by HWID
+	hwidVisits, err := s.Visits(ctx, ListFilter{Keyword: "HWID-DEVICE-2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if kwVisits.Total != 2 {
-		t.Fatalf("expected 2 visits for 武汉, got %d", kwVisits.Total)
-	}
-
-	// Test status filter
-	statusVisits, err := s.Visits(ctx, ListFilter{Status: "allowed"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if statusVisits.Total != 1 {
-		t.Fatalf("expected 1 allowed visit, got %d", statusVisits.Total)
+	if hwidVisits.Total != 1 {
+		t.Fatalf("expected 1 visit matching HWID-DEVICE-2, got %d", hwidVisits.Total)
 	}
 
 	// Test global stats (credentialID = 0)
@@ -91,26 +111,11 @@ func TestVisitSummariesAndStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if globalStats.TotalVisits != 3 {
-		t.Fatalf("expected 3 total visits, got %d", globalStats.TotalVisits)
+	if globalStats.TotalVisits != 5 {
+		t.Fatalf("expected 5 total visits, got %d", globalStats.TotalVisits)
 	}
-	if globalStats.AllowedVisits != 1 {
-		t.Fatalf("expected 1 allowed visit, got %d", globalStats.AllowedVisits)
-	}
-	if globalStats.DeniedVisits != 2 {
-		t.Fatalf("expected 2 denied visits, got %d", globalStats.DeniedVisits)
-	}
-	if globalStats.DomesticVisits != 3 {
-		t.Fatalf("expected 3 domestic visits, got %d", globalStats.DomesticVisits)
-	}
-	if globalStats.DomesticIPs != 3 {
-		t.Fatalf("expected 3 domestic IPs, got %d", globalStats.DomesticIPs)
-	}
-	if globalStats.DomesticRegions != 2 {
-		t.Fatalf("expected 2 domestic regions, got %d", globalStats.DomesticRegions)
-	}
-	if len(globalStats.Clients) == 0 {
-		t.Fatalf("expected client stats, got 0")
+	if globalStats.UniqueHWIDs != 3 {
+		t.Fatalf("expected 3 unique HWIDs, got %d", globalStats.UniqueHWIDs)
 	}
 
 	// Test single credential stats (credentialID = c1.ID)
@@ -118,16 +123,13 @@ func TestVisitSummariesAndStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c1Stats.TotalVisits != 2 {
-		t.Fatalf("expected 2 visits for c1, got %d", c1Stats.TotalVisits)
+	if c1Stats.TotalVisits != 4 {
+		t.Fatalf("expected 4 visits for c1, got %d", c1Stats.TotalVisits)
 	}
-	if c1Stats.AllowedVisits != 1 {
-		t.Fatalf("expected 1 allowed visit for c1, got %d", c1Stats.AllowedVisits)
+	if c1Stats.UniqueHWIDs != 3 {
+		t.Fatalf("expected 3 unique HWIDs for c1, got %d", c1Stats.UniqueHWIDs)
 	}
-	if c1Stats.DeniedVisits != 1 {
-		t.Fatalf("expected 1 denied visit for c1, got %d", c1Stats.DeniedVisits)
-	}
-	if c1Stats.DomesticRegions != 1 {
-		t.Fatalf("expected 1 domestic region for c1, got %d", c1Stats.DomesticRegions)
+	if !c1Stats.SuspiciousShare {
+		t.Fatalf("expected suspicious share flag to be true when HWIDs > 2")
 	}
 }

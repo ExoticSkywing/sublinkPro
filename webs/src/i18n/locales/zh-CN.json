@@ -268,7 +268,14 @@
     "commonClients": "常用客户端",
     "allowedRate": "放行率",
     "totalVisits": "访问总量",
-    "credentialProfile": "该用户订阅访问画像"
+    "credentialProfile": "该用户订阅访问画像",
+    "hwidDevices": "已识别小火箭设备",
+    "uniqueDevices": "{{count}} 台设备",
+    "suspiciousShare": "⚠️ 疑似多机合租 (3+ 台设备)",
+    "suspiciousShareShort": "疑似共享",
+    "suspiciousShareTooltip": "该订阅近期检测到超过 2 台不同的小火箭硬件指纹拉取，可能存在合租或借用现象",
+    "deviceFingerprint": "设备指纹",
+    "globalHWIDs": "已识别小火箭设备"
   },
   "auth": {
     "page": {

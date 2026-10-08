@@ -112,6 +112,7 @@ type Visit struct {
 	CredentialID uint      `gorm:"index" json:"credential_id"`
 	IP           string    `gorm:"size:64" json:"ip"`
 	UA           string    `gorm:"size:512" json:"ua"`
+	HWID         string    `gorm:"column:hwid;size:128;index" json:"hwid"`
 	Country      string    `gorm:"size:8" json:"country"`
 	CityKey      string    `gorm:"size:100" json:"city_key"`
 	Province     string    `gorm:"size:100" json:"province"`

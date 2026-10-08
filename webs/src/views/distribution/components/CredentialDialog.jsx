@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import PropTypes from 'prop-types';
 import { useTranslation } from 'react-i18next';
-import { Alert, Box, Button, Checkbox, Chip, Divider, FormControlLabel, MenuItem, Stack, TextField, Typography } from '@mui/material';
+import { Alert, Box, Button, Checkbox, Chip, Divider, FormControlLabel, MenuItem, Stack, TextField, Tooltip, Typography } from '@mui/material';
 import { distributionAPI } from 'api/distribution';
 import { BusinessDialog, credentialState, dateText, errorText, StatusChip, subscriptionURL } from './Common';
 import { VisitResultChip } from './Common';
@@ -449,6 +449,39 @@ export default function CredentialDialog({ credential, settings, subscriptions, 
               </Stack>
             </Box>
           )}
+          {stats.unique_hwids > 0 && (
+            <Box sx={{ mt: 1 }}>
+              <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 0.5 }}>
+                <Typography variant="caption" color="text.secondary">
+                  {t('distribution.hwidDevices')} ({stats.unique_hwids})
+                </Typography>
+                {stats.suspicious_share && (
+                  <Chip
+                    size="small"
+                    color="warning"
+                    label={t('distribution.suspiciousShare')}
+                    sx={{ height: 20, fontSize: '0.68rem', fontWeight: 600 }}
+                  />
+                )}
+              </Stack>
+              <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
+                {stats.hwids.map((hw, idx) => {
+                  const short = hw.name.length > 10 ? `${hw.name.slice(0, 4)}...${hw.name.slice(-4)}` : hw.name;
+                  return (
+                    <Tooltip key={hw.name} title={`完整 HWID: ${hw.name} (拉取 ${hw.count} 次)`} arrow>
+                      <Chip
+                        size="small"
+                        variant="outlined"
+                        color={stats.suspicious_share ? "warning" : "default"}
+                        label={`📱 设备 #${idx + 1} (${short}) · ${hw.count}次`}
+                        sx={{ height: 22, fontSize: '0.72rem', fontFamily: 'monospace' }}
+                      />
+                    </Tooltip>
+                  );
+                })}
+              </Stack>
+            </Box>
+          )}
         </Box>
       )}
       {visits.length === 0 ? (
@@ -467,6 +500,16 @@ export default function CredentialDialog({ credential, settings, subscriptions, 
                     label={v.client}
                     sx={{ height: 20, fontSize: '0.7rem', fontWeight: 500 }}
                   />
+                )}
+                {v.hwid && (
+                  <Tooltip title={`硬件指纹 (HWID): ${v.hwid}`} arrow>
+                    <Chip
+                      size="small"
+                      variant="outlined"
+                      label={`📱 #${v.hwid.slice(-4)}`}
+                      sx={{ height: 20, fontSize: '0.68rem', fontFamily: 'monospace' }}
+                    />
+                  </Tooltip>
                 )}
               </Stack>
               <VisitResultChip value={v.result} />

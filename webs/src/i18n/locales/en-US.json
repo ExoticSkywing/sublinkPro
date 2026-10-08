@@ -270,7 +270,14 @@
     "commonClients": "Common Clients",
     "allowedRate": "Pass Rate",
     "totalVisits": "Total Visits",
-    "credentialProfile": "Credential Access Profile"
+    "credentialProfile": "Credential Access Profile",
+    "hwidDevices": "Shadowrocket Devices",
+    "uniqueDevices": "{{count}} devices",
+    "suspiciousShare": "⚠️ Suspected Sharing (3+ devices)",
+    "suspiciousShareShort": "Suspected Sharing",
+    "suspiciousShareTooltip": "More than 2 distinct hardware IDs detected on this subscription",
+    "deviceFingerprint": "Device HWID",
+    "globalHWIDs": "Shadowrocket Devices"
   },
   "auth": {
     "page": {

@@ -269,6 +269,7 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 		return
 	}
 	ua := c.GetHeader("User-Agent")
+	hwid := strings.TrimSpace(c.GetHeader("X-HWID"))
 	if strings.HasPrefix(strings.ToLower(ua), "mozilla/") {
 		c.Redirect(http.StatusFound, distributionPortal(cfg))
 		return
@@ -276,7 +277,7 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 	matcher, err := regexp.Compile(cfg.AllowedUA)
 	if err != nil || len(ua) > 512 || ua == "" || !matcher.MatchString(ua) {
 		if cred, e := store.Credential(c.Request.Context(), c.Param("token")); e == nil {
-			_ = store.RecordVisit(c.Request.Context(), distribution.Visit{CredentialID: cred.ID, IP: c.ClientIP(), UA: ua, Result: "ua_denied"})
+			_ = store.RecordVisit(c.Request.Context(), distribution.Visit{CredentialID: cred.ID, IP: c.ClientIP(), UA: ua, HWID: hwid, Result: "ua_denied"})
 		}
 		c.String(http.StatusForbidden, "Unsupported subscription client")
 		return
@@ -309,7 +310,7 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 	var credentialID uint
 	defer func() {
 		if credentialID > 0 {
-			if err := store.RecordVisit(c.Request.Context(), distribution.Visit{CredentialID: credentialID, IP: c.ClientIP(), UA: ua, Country: city.Country, CityKey: city.Key, Province: city.Province, City: city.Name, Result: result}); err != nil {
+			if err := store.RecordVisit(c.Request.Context(), distribution.Visit{CredentialID: credentialID, IP: c.ClientIP(), UA: ua, HWID: hwid, Country: city.Country, CityKey: city.Key, Province: city.Province, City: city.Name, Result: result}); err != nil {
 				utils.Warn("记录分发访问失败: %v", err)
 			}
 		}

@@ -248,13 +248,23 @@ export default function DistributionManagement() {
                         {t('distribution.visitsStatsTitle')}
                       </Typography>
                       {visitStats && (
-                        <Chip
-                          size="small"
-                          color="primary"
-                          variant="outlined"
-                          label={`共 ${visitStats.total_visits || 0} 次 · ${t('distribution.domesticTotal', { count: visitStats.domestic_visits || 0 })}`}
-                          sx={{ height: 22, fontSize: '0.72rem', fontWeight: 600 }}
-                        />
+                        <>
+                          <Chip
+                            size="small"
+                            color="primary"
+                            variant="outlined"
+                            label={`共 ${visitStats.total_visits || 0} 次 · ${t('distribution.domesticTotal', { count: visitStats.domestic_visits || 0 })}`}
+                            sx={{ height: 22, fontSize: '0.72rem', fontWeight: 600 }}
+                          />
+                          {visitStats.unique_hwids > 0 && (
+                            <Chip
+                              size="small"
+                              variant="outlined"
+                              label={`📱 ${t('distribution.uniqueDevices', { count: visitStats.unique_hwids })}`}
+                              sx={{ height: 22, fontSize: '0.72rem', fontWeight: 600 }}
+                            />
+                          )}
+                        </>
                       )}
                     </Stack>
                     {(keyword || filter) && (
@@ -1038,20 +1048,32 @@ export default function DistributionManagement() {
                               )}
                             </TableCell>
                             <TableCell>
-                              <Tooltip title={r.ua || r.client} placement="top" arrow>
-                                <Chip
-                                  size="small"
-                                  icon={<DevicesIcon sx={{ fontSize: '14px !important' }} />}
-                                  label={r.client || '未知'}
-                                  sx={{
-                                    height: 24,
-                                    fontSize: '0.75rem',
-                                    fontWeight: 500,
-                                    maxWidth: 160,
-                                    '& .MuiChip-label': { px: 0.75, overflow: 'hidden', textOverflow: 'ellipsis' }
-                                  }}
-                                />
-                              </Tooltip>
+                              <Stack direction="row" spacing={0.75} alignItems="center">
+                                <Tooltip title={r.ua || r.client} placement="top" arrow>
+                                  <Chip
+                                    size="small"
+                                    icon={<DevicesIcon sx={{ fontSize: '14px !important' }} />}
+                                    label={r.client || '未知'}
+                                    sx={{
+                                      height: 24,
+                                      fontSize: '0.75rem',
+                                      fontWeight: 500,
+                                      maxWidth: 150,
+                                      '& .MuiChip-label': { px: 0.75, overflow: 'hidden', textOverflow: 'ellipsis' }
+                                    }}
+                                  />
+                                </Tooltip>
+                                {r.hwid && (
+                                  <Tooltip title={`硬件指纹 (HWID): ${r.hwid}`} arrow>
+                                    <Chip
+                                      size="small"
+                                      variant="outlined"
+                                      label={`📱 #${r.hwid.slice(-4)}`}
+                                      sx={{ height: 20, fontSize: '0.68rem', fontFamily: 'monospace' }}
+                                    />
+                                  </Tooltip>
+                                )}
+                              </Stack>
                             </TableCell>
                             <TableCell>
                               <Stack spacing={0.25}>
