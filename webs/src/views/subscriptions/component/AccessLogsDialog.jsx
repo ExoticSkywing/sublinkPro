@@ -338,9 +338,10 @@ const DomesticRegionPopover = memo(function DomesticRegionPopover({
   );
 });
 
-export default function AccessLogsDialog({ open, logs, onClose, loading = false, title }) {
+export default function AccessLogsDialog({ open, logs = [], onClose, loading = false, title }) {
   const theme = useTheme();
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const safeLogs = useMemo(() => (Array.isArray(logs) ? logs : []), [logs]);
   const isMobile = useMediaQuery(theme.breakpoints.down('md'));
   const [sortField, setSortField] = useState(SORT_FIELDS.date);
   const [sortOrder, setSortOrder] = useState(SORT_ORDERS.desc);
@@ -380,16 +381,16 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
 
   const filteredLogs = useMemo(() => {
     const keyword = searchKeyword.trim().toLowerCase();
-    if (!keyword) return logs;
+    if (!keyword) return safeLogs;
 
-    return logs.filter((log) => {
-      const ip = String(log.IP || '').toLowerCase();
-      const client = String(log.Client || log.UA || '').toLowerCase();
-      const region = String(log.Addr || unknownSourceLabel).toLowerCase();
+    return safeLogs.filter((log) => {
+      const ip = String(log?.IP || '').toLowerCase();
+      const client = String(log?.Client || log?.UA || '').toLowerCase();
+      const region = String(log?.Addr || unknownSourceLabel).toLowerCase();
 
       return ip.includes(keyword) || client.includes(keyword) || region.includes(keyword);
     });
-  }, [logs, searchKeyword, unknownSourceLabel]);
+  }, [safeLogs, searchKeyword, unknownSourceLabel]);
 
   const sortedLogs = useMemo(() => {
     const compareLogs = (leftLog, rightLog) => {
@@ -582,7 +583,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
     let unicomCount = 0;
     let otherCount = 0;
 
-    (logs || []).forEach((log) => {
+    safeLogs.forEach((log) => {
       const info = parseDomesticInfo(log.Addr);
       if (!info) return;
 
@@ -612,7 +613,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
       unicomCount,
       otherCount
     };
-  }, [logs]);
+  }, [safeLogs]);
 
   const renderStatCard = ({ key, icon, label, value, tooltip, color, textColor, active, onClick }) => {
     const cardContent = (
@@ -683,7 +684,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
   };
 
   const renderStatsSummary = () => {
-    if (!logs || logs.length === 0) return null;
+    if (!safeLogs || safeLogs.length === 0) return null;
 
     const isDomesticFiltered = searchKeyword.trim() === '中国';
     const isTelecomFiltered = searchKeyword.trim() === '电信';
@@ -1157,7 +1158,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
         rowsPerPageOptions={[10, 20, 50, 100]}
         labelRowsPerPage={t('subscriptions.accessLogs.rowsPerPage', { defaultValue: '每页条数' })}
         labelDisplayedRows={({ from, to, count }) =>
-          i18n.language?.startsWith('zh')
+          i18n?.language?.startsWith('zh')
             ? `${from}–${to} / 共 ${count !== -1 ? count : `> ${to}`} 条`
             : `${from}–${to} of ${count !== -1 ? count : `more than ${to}`}`
         }
@@ -1197,13 +1198,13 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
           <Typography variant="h6" sx={{ color: primaryText }}>
             {title || t('subscriptions.accessLogs.title')}
           </Typography>
-          {!loading && logs.length > 0 && (
+          {!loading && safeLogs.length > 0 && (
             <Chip
               size="small"
               label={
                 hasSearchKeyword
-                  ? t('subscriptions.accessLogs.filteredTotal', { filtered: sortedLogs.length, total: logs.length })
-                  : t('subscriptions.accessLogs.total', { count: logs.length })
+                  ? t('subscriptions.accessLogs.filteredTotal', { filtered: sortedLogs.length, total: safeLogs.length })
+                  : t('subscriptions.accessLogs.total', { count: safeLogs.length })
               }
               sx={countChipSx}
             />
@@ -1225,7 +1226,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
           <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', py: 8 }}>
             <CircularProgress size={28} />
           </Box>
-        ) : logs.length === 0 ? (
+        ) : safeLogs.length === 0 ? (
           <Box
             sx={{
               display: 'flex',
@@ -1266,7 +1267,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
                   rowsPerPageOptions={[10, 20, 50, 100]}
                   labelRowsPerPage=""
                   labelDisplayedRows={({ from, to, count }) =>
-                    i18n.language?.startsWith('zh')
+                    i18n?.language?.startsWith('zh')
                       ? `${from}–${to} / 共 ${count !== -1 ? count : `> ${to}`} 条`
                       : `${from}–${to} of ${count !== -1 ? count : `more than ${to}`}`
                   }
