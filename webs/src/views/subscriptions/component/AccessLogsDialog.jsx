@@ -1,5 +1,5 @@
 import Tooltip from '@mui/material/Tooltip';
-import { useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { useTheme } from '@mui/material/styles';
 import { useTranslation } from 'react-i18next';
 import useMediaQuery from '@mui/material/useMediaQuery';
@@ -16,6 +16,7 @@ import TableContainer from '@mui/material/TableContainer';
 import TableHead from '@mui/material/TableHead';
 import TableRow from '@mui/material/TableRow';
 import TableSortLabel from '@mui/material/TableSortLabel';
+import TablePagination from '@mui/material/TablePagination';
 import Typography from '@mui/material/Typography';
 import Box from '@mui/material/Box';
 import Card from '@mui/material/Card';
@@ -131,6 +132,205 @@ const parseDomesticInfo = (addr) => {
   };
 };
 
+
+const DomesticRegionPopover = memo(function DomesticRegionPopover({
+  open,
+  anchorEl,
+  onClose,
+  domesticStats,
+  searchKeyword,
+  onSelectRegion
+}) {
+  const theme = useTheme();
+  const { t, i18n } = useTranslation();
+  const { isDark } = useResolvedColorScheme();
+  const { palette, dialogSurface, dialogSurfaceGradient, panelBorder } = getSurfaceTokens(theme, isDark);
+  const { primaryText, secondaryText, tertiaryText } = getReadableTextTokens(theme, isDark);
+
+  const rowBorder = isDark ? withAlpha(palette.divider, 0.58) : withAlpha(palette.divider, 0.78);
+  const sortControlSurface = isDark ? withAlpha(palette.background.paper, 0.72) : withAlpha(palette.background.default, 0.92);
+
+  const [regionFilterQuery, setRegionFilterQuery] = useState('');
+
+  const handleClose = () => {
+    setRegionFilterQuery('');
+    onClose();
+  };
+
+
+
+  return (
+    <Popover
+      open={open}
+      anchorEl={anchorEl}
+      onClose={handleClose}
+      anchorOrigin={{
+        vertical: 'bottom',
+        horizontal: 'left'
+      }}
+      transformOrigin={{
+        vertical: 'top',
+        horizontal: 'left'
+      }}
+      slotProps={{
+        paper: {
+          sx: {
+            mt: 1,
+            p: 2,
+            width: { xs: 'calc(100vw - 32px)', sm: 460 },
+            maxWidth: 520,
+            borderRadius: 2.5,
+            bgcolor: dialogSurface,
+            backgroundImage: dialogSurfaceGradient,
+            border: '1px solid',
+            borderColor: panelBorder,
+            boxShadow: isDark ? `0 14px 34px ${withAlpha(theme.palette.common.black, 0.45)}` : '0 10px 28px rgba(0,0,0,0.12)'
+          }
+        }
+      }}
+    >
+      <Box sx={{ mb: 1.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <Stack direction="row" alignItems="center" spacing={0.75}>
+          <MapIcon sx={{ fontSize: 18, color: palette.primary.main }} />
+          <Typography variant="subtitle2" sx={{ fontWeight: 600, color: primaryText, fontSize: '0.875rem' }}>
+            {t('subscriptions.accessLogs.stats.regionsPopoverTitle')}
+          </Typography>
+          <Chip
+            size="small"
+            label={`${domesticStats.regionCount} 地区 · ${domesticStats.domesticTotal} IP`}
+            sx={{
+              height: 20,
+              fontSize: '0.72rem',
+              fontWeight: 600,
+              bgcolor: withAlpha(palette.primary.main, isDark ? 0.18 : 0.08),
+              color: palette.primary.main,
+              border: '1px solid',
+              borderColor: withAlpha(palette.primary.main, isDark ? 0.32 : 0.16)
+            }}
+          />
+        </Stack>
+        <IconButton size="small" onClick={handleClose}>
+          <ClearIcon fontSize="small" />
+        </IconButton>
+      </Box>
+
+      <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 1.5 }}>
+        <TextField
+          fullWidth
+          size="small"
+          value={regionFilterQuery}
+          onChange={(e) => setRegionFilterQuery(e.target.value)}
+          placeholder={t('subscriptions.accessLogs.stats.searchRegionPlaceholder')}
+          slotProps={{
+            input: {
+              startAdornment: (
+                <InputAdornment position="start">
+                  <SearchIcon fontSize="small" sx={{ color: tertiaryText }} />
+                </InputAdornment>
+              ),
+              endAdornment: regionFilterQuery ? (
+                <InputAdornment position="end">
+                  <IconButton size="small" edge="end" onClick={() => setRegionFilterQuery('')}>
+                    <ClearIcon fontSize="small" />
+                  </IconButton>
+                </InputAdornment>
+              ) : null,
+              sx: {
+                height: 32,
+                fontSize: '0.8rem',
+                bgcolor: sortControlSurface,
+                borderRadius: 1.5,
+                '& fieldset': { borderColor: rowBorder }
+              }
+            }
+          }}
+        />
+        <Chip
+          size="small"
+          label={`${t('subscriptions.accessLogs.stats.allDomestic')} (${domesticStats.domesticTotal})`}
+          onClick={() => {
+            onSelectRegion('中国');
+            handleClose();
+          }}
+          variant={searchKeyword.trim() === '中国' ? 'filled' : 'outlined'}
+          color="primary"
+          sx={{ height: 30, fontWeight: 600, cursor: 'pointer', flexShrink: 0 }}
+        />
+      </Stack>
+
+      <Box
+        sx={{
+          maxHeight: 260,
+          overflowY: 'auto',
+          display: 'flex',
+          flexWrap: 'wrap',
+          gap: 0.85,
+          p: 0.25,
+          pr: 0.5,
+          '&::-webkit-scrollbar': { width: 5 },
+          '&::-webkit-scrollbar-thumb': {
+            bgcolor: withAlpha(palette.divider, 0.6),
+            borderRadius: 2
+          }
+        }}
+      >
+        {filteredRegionItems.length === 0 ? (
+          <Typography variant="body2" sx={{ color: secondaryText, py: 2, width: '100%', textAlign: 'center' }}>
+            未找到匹配的地区
+          </Typography>
+        ) : (
+          filteredRegionItems.map(({ name, count }) => {
+            const isSelected = searchKeyword.trim() === name;
+            return (
+              <Chip
+                key={name}
+                size="small"
+                label={
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.6 }}>
+                    <span style={{ fontWeight: isSelected ? 600 : 500 }}>{name}</span>
+                    <Box
+                      component="span"
+                      sx={{
+                        px: 0.6,
+                        py: 0.1,
+                        borderRadius: 1,
+                        fontSize: '0.72rem',
+                        fontWeight: 700,
+                        bgcolor: isSelected
+                          ? withAlpha(theme.palette.common.white, 0.28)
+                          : withAlpha(palette.primary.main, isDark ? 0.25 : 0.12),
+                        color: isSelected ? 'inherit' : palette.primary.main
+                      }}
+                    >
+                      {count}
+                    </Box>
+                  </Box>
+                }
+                onClick={() => {
+                  onSelectRegion(isSelected ? '' : name);
+                  handleClose();
+                }}
+                variant={isSelected ? 'filled' : 'outlined'}
+                color={isSelected ? 'primary' : 'default'}
+                sx={{
+                  height: 28,
+                  cursor: 'pointer',
+                  borderRadius: 1.5,
+                  borderColor: isSelected ? palette.primary.main : rowBorder,
+                  '&:hover': {
+                    borderColor: palette.primary.main,
+                    bgcolor: withAlpha(palette.primary.main, isDark ? 0.18 : 0.08)
+                  }
+                }}
+              />
+            );
+          })
+        )}
+      </Box>
+    </Popover>
+  );
+});
+
 export default function AccessLogsDialog({ open, logs, onClose, loading = false, title }) {
   const theme = useTheme();
   const { t } = useTranslation();
@@ -139,8 +339,9 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
   const [sortOrder, setSortOrder] = useState(SORT_ORDERS.desc);
   const [searchKeyword, setSearchKeyword] = useState('');
   const [regionAnchorEl, setRegionAnchorEl] = useState(null);
-  const [regionFilterQuery, setRegionFilterQuery] = useState('');
   const isRegionPopoverOpen = Boolean(regionAnchorEl);
+  const [page, setPage] = useState(0);
+  const [rowsPerPage, setRowsPerPage] = useState(20);
   const { isDark } = useResolvedColorScheme();
   const { palette, dialogSurface, dialogSurfaceGradient, mutedPanelSurface, nestedPanelSurface, panelBorder } = getSurfaceTokens(
     theme,
@@ -218,6 +419,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
   const hasSearchKeyword = searchKeyword.trim().length > 0;
 
   const handleSort = (field) => {
+    setPage(0);
     if (field === sortField) {
       setSortOrder((currentOrder) => (currentOrder === SORT_ORDERS.asc ? SORT_ORDERS.desc : SORT_ORDERS.asc));
       return;
@@ -228,9 +430,30 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
   };
 
   const handleSortFieldChange = (field) => {
+    setPage(0);
     setSortField(field);
     setSortOrder(field === SORT_FIELDS.count || field === SORT_FIELDS.date ? SORT_ORDERS.desc : SORT_ORDERS.asc);
   };
+
+  const handleSelectRegion = (regionName) => {
+    setSearchKeyword(regionName);
+    setPage(0);
+  };
+
+  useEffect(() => {
+    setPage(0);
+  }, [searchKeyword, sortField, sortOrder]);
+
+  const paginatedLogs = useMemo(() => {
+    const start = page * rowsPerPage;
+    return sortedLogs.slice(start, start + rowsPerPage);
+  }, [sortedLogs, page, rowsPerPage]);
+
+  useEffect(() => {
+    if (page > 0 && page * rowsPerPage >= sortedLogs.length) {
+      setPage(0);
+    }
+  }, [sortedLogs.length, page, rowsPerPage]);
 
   const dialogPaperSx = {
     borderRadius: isMobile ? 0 : 3,
@@ -492,7 +715,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
         color: telecomColor,
         textColor: telecomTextColor,
         active: isTelecomFiltered,
-        onClick: () => setSearchKeyword((prev) => (prev.trim() === '电信' ? '' : '电信'))
+        onClick: () => { setSearchKeyword((prev) => (prev.trim() === '电信' ? '' : '电信')); setPage(0); }
       },
       {
         key: 'mobile',
@@ -506,7 +729,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
         color: mobileColor,
         textColor: mobileTextColor,
         active: isMobileFiltered,
-        onClick: () => setSearchKeyword((prev) => (prev.trim() === '移动' ? '' : '移动'))
+        onClick: () => { setSearchKeyword((prev) => (prev.trim() === '移动' ? '' : '移动')); setPage(0); }
       },
       {
         key: 'unicom',
@@ -520,7 +743,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
         color: unicomColor,
         textColor: unicomTextColor,
         active: isUnicomFiltered,
-        onClick: () => setSearchKeyword((prev) => (prev.trim() === '联通' ? '' : '联通'))
+        onClick: () => { setSearchKeyword((prev) => (prev.trim() === '联通' ? '' : '联通')); setPage(0); }
       }
     ];
 
@@ -571,7 +794,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
           {hasSearchKeyword && (
             <Typography
               variant="caption"
-              onClick={() => setSearchKeyword('')}
+              onClick={() => { setSearchKeyword(''); setPage(0); }}
               sx={{
                 color: palette.primary.main,
                 fontWeight: 500,
@@ -597,185 +820,14 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
           {statItems.map(renderStatCard)}
         </Box>
 
-        <Popover
+        <DomesticRegionPopover
           open={isRegionPopoverOpen}
           anchorEl={regionAnchorEl}
-          onClose={() => {
-            setRegionAnchorEl(null);
-            setRegionFilterQuery('');
-          }}
-          anchorOrigin={{
-            vertical: 'bottom',
-            horizontal: 'left'
-          }}
-          transformOrigin={{
-            vertical: 'top',
-            horizontal: 'left'
-          }}
-          slotProps={{
-            paper: {
-              sx: {
-                mt: 1,
-                p: 2,
-                width: { xs: 'calc(100vw - 32px)', sm: 460 },
-                maxWidth: 520,
-                borderRadius: 2.5,
-                bgcolor: dialogSurface,
-                backgroundImage: dialogSurfaceGradient,
-                border: '1px solid',
-                borderColor: panelBorder,
-                boxShadow: isDark ? `0 14px 34px ${withAlpha(theme.palette.common.black, 0.45)}` : '0 10px 28px rgba(0,0,0,0.12)'
-              }
-            }
-          }}
-        >
-          <Box sx={{ mb: 1.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <Stack direction="row" alignItems="center" spacing={0.75}>
-              <MapIcon sx={{ fontSize: 18, color: palette.primary.main }} />
-              <Typography variant="subtitle2" sx={{ fontWeight: 600, color: primaryText, fontSize: '0.875rem' }}>
-                {t('subscriptions.accessLogs.stats.regionsPopoverTitle')}
-              </Typography>
-              <Chip
-                size="small"
-                label={`${domesticStats.regionCount} 地区 · ${domesticStats.domesticTotal} IP`}
-                sx={{
-                  height: 20,
-                  fontSize: '0.72rem',
-                  fontWeight: 600,
-                  bgcolor: withAlpha(palette.primary.main, isDark ? 0.18 : 0.08),
-                  color: palette.primary.main,
-                  border: '1px solid',
-                  borderColor: withAlpha(palette.primary.main, isDark ? 0.32 : 0.16)
-                }}
-              />
-            </Stack>
-            <IconButton
-              size="small"
-              onClick={() => {
-                setRegionAnchorEl(null);
-                setRegionFilterQuery('');
-              }}
-            >
-              <ClearIcon fontSize="small" />
-            </IconButton>
-          </Box>
-
-          <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 1.5 }}>
-            <TextField
-              fullWidth
-              size="small"
-              value={regionFilterQuery}
-              onChange={(e) => setRegionFilterQuery(e.target.value)}
-              placeholder={t('subscriptions.accessLogs.stats.searchRegionPlaceholder')}
-              slotProps={{
-                input: {
-                  startAdornment: (
-                    <InputAdornment position="start">
-                      <SearchIcon fontSize="small" sx={{ color: tertiaryText }} />
-                    </InputAdornment>
-                  ),
-                  endAdornment: regionFilterQuery ? (
-                    <InputAdornment position="end">
-                      <IconButton size="small" edge="end" onClick={() => setRegionFilterQuery('')}>
-                        <ClearIcon fontSize="small" />
-                      </IconButton>
-                    </InputAdornment>
-                  ) : null,
-                  sx: {
-                    height: 32,
-                    fontSize: '0.8rem',
-                    bgcolor: sortControlSurface,
-                    borderRadius: 1.5,
-                    '& fieldset': { borderColor: rowBorder }
-                  }
-                }
-              }}
-            />
-            <Chip
-              size="small"
-              label={`${t('subscriptions.accessLogs.stats.allDomestic')} (${domesticStats.domesticTotal})`}
-              onClick={() => {
-                setSearchKeyword('中国');
-                setRegionAnchorEl(null);
-                setRegionFilterQuery('');
-              }}
-              variant={searchKeyword.trim() === '中国' ? 'filled' : 'outlined'}
-              color="primary"
-              sx={{ height: 30, fontWeight: 600, cursor: 'pointer', flexShrink: 0 }}
-            />
-          </Stack>
-
-          <Box
-            sx={{
-              maxHeight: 260,
-              overflowY: 'auto',
-              display: 'flex',
-              flexWrap: 'wrap',
-              gap: 0.85,
-              p: 0.25,
-              pr: 0.5,
-              '&::-webkit-scrollbar': { width: 5 },
-              '&::-webkit-scrollbar-thumb': {
-                bgcolor: withAlpha(palette.divider, 0.6),
-                borderRadius: 2
-              }
-            }}
-          >
-            {filteredRegionItems.length === 0 ? (
-              <Typography variant="body2" sx={{ color: secondaryText, py: 2, width: '100%', textAlign: 'center' }}>
-                未找到匹配的地区
-              </Typography>
-            ) : (
-              filteredRegionItems.map(({ name, count }) => {
-                const isSelected = searchKeyword.trim() === name;
-                return (
-                  <Chip
-                    key={name}
-                    size="small"
-                    label={
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.6 }}>
-                        <span style={{ fontWeight: isSelected ? 600 : 500 }}>{name}</span>
-                        <Box
-                          component="span"
-                          sx={{
-                            px: 0.6,
-                            py: 0.1,
-                            borderRadius: 1,
-                            fontSize: '0.72rem',
-                            fontWeight: 700,
-                            bgcolor: isSelected
-                              ? withAlpha(theme.palette.common.white, 0.28)
-                              : withAlpha(palette.primary.main, isDark ? 0.25 : 0.12),
-                            color: isSelected ? 'inherit' : palette.primary.main
-                          }}
-                        >
-                          {count}
-                        </Box>
-                      </Box>
-                    }
-                    onClick={() => {
-                      setSearchKeyword(isSelected ? '' : name);
-                      setRegionAnchorEl(null);
-                      setRegionFilterQuery('');
-                    }}
-                    variant={isSelected ? 'filled' : 'outlined'}
-                    color={isSelected ? 'primary' : 'default'}
-                    sx={{
-                      height: 28,
-                      cursor: 'pointer',
-                      borderRadius: 1.5,
-                      borderColor: isSelected ? palette.primary.main : rowBorder,
-                      '&:hover': {
-                        borderColor: palette.primary.main,
-                        bgcolor: withAlpha(palette.primary.main, isDark ? 0.18 : 0.08)
-                      }
-                    }}
-                  />
-                );
-              })
-            )}
-          </Box>
-        </Popover>
+          onClose={() => setRegionAnchorEl(null)}
+          domesticStats={domesticStats}
+          searchKeyword={searchKeyword}
+          onSelectRegion={handleSelectRegion}
+        />
       </Box>
     );
   };
@@ -785,7 +837,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
       fullWidth
       size="small"
       value={searchKeyword}
-      onChange={(event) => setSearchKeyword(event.target.value)}
+      onChange={(event) => { setSearchKeyword(event.target.value); setPage(0); }}
       placeholder={t('subscriptions.accessLogs.search.placeholder')}
       sx={searchFieldSx}
       slotProps={{
@@ -803,7 +855,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
               <IconButton
                 size="small"
                 edge="end"
-                onClick={() => setSearchKeyword('')}
+                onClick={() => { setSearchKeyword(''); setPage(0); }}
                 aria-label={t('subscriptions.accessLogs.search.clear')}
               >
                 <ClearIcon fontSize="small" />
@@ -1001,7 +1053,7 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
   );
 
   const DesktopTable = () => (
-    <TableContainer
+    <Box
       sx={{
         borderRadius: 2.5,
         bgcolor: nestedPanelSurface,
@@ -1010,76 +1062,119 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
         overflow: 'hidden'
       }}
     >
-      <Table size="small">
-        <TableHead>
-          <TableRow
-            sx={{
-              bgcolor: mutedPanelSurface,
-              '& .MuiTableCell-root': {
-                borderColor: rowBorder
-              }
-            }}
-          >
-            {renderSortableHeader(SORT_FIELDS.ip, t('subscriptions.accessLogs.ip'), {
-              fontWeight: 600,
-              minWidth: 140,
-              color: secondaryText
-            })}
-            {renderSortableHeader(SORT_FIELDS.client, t('subscriptions.accessLogs.client'), {
-              fontWeight: 600,
-              minWidth: 130,
-              color: secondaryText
-            })}
-            {renderSortableHeader(SORT_FIELDS.region, t('subscriptions.accessLogs.region'), {
-              fontWeight: 600,
-              minWidth: 120,
-              color: secondaryText
-            })}
-            {renderSortableHeader(
-              SORT_FIELDS.count,
-              t('subscriptions.accessLogs.visits'),
-              { fontWeight: 600, width: 120, minWidth: 120, color: secondaryText },
-              'center'
-            )}
-            {renderSortableHeader(SORT_FIELDS.date, t('subscriptions.accessLogs.lastVisit'), {
-              fontWeight: 600,
-              minWidth: 160,
-              color: secondaryText
-            })}
-          </TableRow>
-        </TableHead>
-        <TableBody>
-          {sortedLogs.map((log) => (
+      <TableContainer
+        sx={{
+          maxHeight: 520,
+          overflow: 'auto',
+          '&::-webkit-scrollbar': { width: 6, height: 6 },
+          '&::-webkit-scrollbar-thumb': {
+            bgcolor: withAlpha(palette.divider, 0.6),
+            borderRadius: 3
+          }
+        }}
+      >
+        <Table size="small" stickyHeader>
+          <TableHead>
             <TableRow
-              key={log.ID}
               sx={{
-                transition: 'background-color 0.2s ease',
-                '&:hover': { bgcolor: rowHoverSurface },
                 '& .MuiTableCell-root': {
+                  bgcolor: mutedPanelSurface,
                   borderColor: rowBorder
                 }
               }}
             >
-              <TableCell>{renderIpBlock(log.IP)}</TableCell>
-              <TableCell>{renderClientBlock(log.Client, log.UA)}</TableCell>
-              <TableCell>
-                <Typography variant="body2" sx={{ color: secondaryText }}>
-                  {log.Addr || unknownSourceLabel}
-                </Typography>
-              </TableCell>
-              <TableCell align="center" sx={{ width: 120, minWidth: 120, whiteSpace: 'nowrap' }}>
-                <Chip size="small" label={log.Count} sx={{ ...countChipSx, minWidth: 50 }} />
-              </TableCell>
-              <TableCell>
-                <Typography variant="body2" sx={{ color: secondaryText }}>
-                  {log.Date}
-                </Typography>
-              </TableCell>
+              {renderSortableHeader(SORT_FIELDS.ip, t('subscriptions.accessLogs.ip'), {
+                fontWeight: 600,
+                minWidth: 140,
+                color: secondaryText
+              })}
+              {renderSortableHeader(SORT_FIELDS.client, t('subscriptions.accessLogs.client'), {
+                fontWeight: 600,
+                minWidth: 130,
+                color: secondaryText
+              })}
+              {renderSortableHeader(SORT_FIELDS.region, t('subscriptions.accessLogs.region'), {
+                fontWeight: 600,
+                minWidth: 120,
+                color: secondaryText
+              })}
+              {renderSortableHeader(
+                SORT_FIELDS.count,
+                t('subscriptions.accessLogs.visits'),
+                { fontWeight: 600, width: 120, minWidth: 120, color: secondaryText },
+                'center'
+              )}
+              {renderSortableHeader(SORT_FIELDS.date, t('subscriptions.accessLogs.lastVisit'), {
+                fontWeight: 600,
+                minWidth: 160,
+                color: secondaryText
+              })}
             </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-    </TableContainer>
+          </TableHead>
+          <TableBody>
+            {paginatedLogs.map((log) => (
+              <TableRow
+                key={log.ID}
+                sx={{
+                  transition: 'background-color 0.2s ease',
+                  '&:hover': { bgcolor: rowHoverSurface },
+                  '& .MuiTableCell-root': {
+                    borderColor: rowBorder
+                  }
+                }}
+              >
+                <TableCell>{renderIpBlock(log.IP)}</TableCell>
+                <TableCell>{renderClientBlock(log.Client, log.UA)}</TableCell>
+                <TableCell>
+                  <Typography variant="body2" sx={{ color: secondaryText }}>
+                    {log.Addr || unknownSourceLabel}
+                  </Typography>
+                </TableCell>
+                <TableCell align="center" sx={{ width: 120, minWidth: 120, whiteSpace: 'nowrap' }}>
+                  <Chip size="small" label={log.Count} sx={{ ...countChipSx, minWidth: 50 }} />
+                </TableCell>
+                <TableCell>
+                  <Typography variant="body2" sx={{ color: secondaryText }}>
+                    {log.Date}
+                  </Typography>
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </TableContainer>
+      <TablePagination
+        component="div"
+        count={sortedLogs.length}
+        page={page}
+        onPageChange={(_, newPage) => setPage(newPage)}
+        rowsPerPage={rowsPerPage}
+        onRowsPerPageChange={(event) => {
+          setRowsPerPage(parseInt(event.target.value, 10));
+          setPage(0);
+        }}
+        rowsPerPageOptions={[10, 20, 50, 100]}
+        labelRowsPerPage={t('subscriptions.accessLogs.rowsPerPage', { defaultValue: '每页条数' })}
+        labelDisplayedRows={({ from, to, count }) =>
+          i18n.language?.startsWith('zh')
+            ? `${from}–${to} / 共 ${count !== -1 ? count : `> ${to}`} 条`
+            : `${from}–${to} of ${count !== -1 ? count : `more than ${to}`}`
+        }
+        sx={{
+          borderTop: '1px solid',
+          borderColor: rowBorder,
+          bgcolor: mutedPanelSurface,
+          color: secondaryText,
+          '& .MuiTablePagination-selectLabel, & .MuiTablePagination-displayedRows': {
+            fontSize: '0.8rem',
+            color: secondaryText
+          },
+          '& .MuiTablePagination-select': {
+            fontSize: '0.8rem'
+          }
+        }}
+      />
+    </Box>
   );
 
   return (
@@ -1152,7 +1247,47 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
             {renderStatsSummary()}
             {renderSearchField()}
             <MobileSortControls />
-            {sortedLogs.length > 0 ? sortedLogs.map((log) => <MobileLogCard key={log.ID} log={log} />) : <FilteredEmptyState />}
+            {sortedLogs.length > 0 ? (
+              <>
+                {paginatedLogs.map((log) => (
+                  <MobileLogCard key={log.ID} log={log} />
+                ))}
+                <TablePagination
+                  component="div"
+                  count={sortedLogs.length}
+                  page={page}
+                  onPageChange={(_, newPage) => setPage(newPage)}
+                  rowsPerPage={rowsPerPage}
+                  onRowsPerPageChange={(event) => {
+                    setRowsPerPage(parseInt(event.target.value, 10));
+                    setPage(0);
+                  }}
+                  rowsPerPageOptions={[10, 20, 50, 100]}
+                  labelRowsPerPage=""
+                  labelDisplayedRows={({ from, to, count }) =>
+                    i18n.language?.startsWith('zh')
+                      ? `${from}–${to} / 共 ${count !== -1 ? count : `> ${to}`} 条`
+                      : `${from}–${to} of ${count !== -1 ? count : `more than ${to}`}`
+                  }
+                  sx={{
+                    display: 'flex',
+                    justifyContent: 'center',
+                    mt: 1,
+                    color: secondaryText,
+                    '& .MuiTablePagination-toolbar': {
+                      px: 0.5,
+                      minHeight: 48
+                    },
+                    '& .MuiTablePagination-selectLabel, & .MuiTablePagination-displayedRows': {
+                      fontSize: '0.78rem',
+                      color: secondaryText
+                    }
+                  }}
+                />
+              </>
+            ) : (
+              <FilteredEmptyState />
+            )}
           </Box>
         ) : (
           <Box>

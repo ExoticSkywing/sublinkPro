@@ -2524,7 +2524,8 @@
         "filterTooltip": "点击快速筛选{{name}}记录（共 {{count}} 条）",
         "clearFilter": "重置筛选",
         "itemCount": "{{count}} 条"
-      }
+      },
+      "rowsPerPage": "每页条数"
     },
     "conditions": {
       "title": "条件配置",

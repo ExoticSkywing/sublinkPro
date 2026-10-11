@@ -2526,7 +2526,8 @@
         "filterTooltip": "Click to quickly filter {{name}} (total {{count}} records)",
         "clearFilter": "Reset filter",
         "itemCount": "{{count}}"
-      }
+      },
+      "rowsPerPage": "Rows per page"
     },
     "conditions": {
       "title": "Condition Configuration",
