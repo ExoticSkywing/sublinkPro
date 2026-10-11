@@ -157,6 +157,13 @@ const DomesticRegionPopover = memo(function DomesticRegionPopover({
     onClose();
   };
 
+  const filteredRegionItems = useMemo(() => {
+    const q = regionFilterQuery.trim().toLowerCase();
+    const items = domesticStats?.regionItems || [];
+    if (!q) return items;
+    return items.filter((item) => item.name.toLowerCase().includes(q));
+  }, [domesticStats?.regionItems, regionFilterQuery]);
+
 
 
   return (
@@ -606,12 +613,6 @@ export default function AccessLogsDialog({ open, logs, onClose, loading = false,
       otherCount
     };
   }, [logs]);
-
-  const filteredRegionItems = useMemo(() => {
-    const q = regionFilterQuery.trim().toLowerCase();
-    if (!q) return domesticStats.regionItems;
-    return domesticStats.regionItems.filter((item) => item.name.toLowerCase().includes(q));
-  }, [domesticStats.regionItems, regionFilterQuery]);
 
   const renderStatCard = ({ key, icon, label, value, tooltip, color, textColor, active, onClick }) => {
     const cardContent = (
