@@ -5,7 +5,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
-	"github.com/metacubex/mihomo/constant"
 	"net/http"
 	"strings"
 	"sublink/constants"
@@ -14,6 +13,8 @@ import (
 	"sublink/services/unlock"
 	"sync"
 	"time"
+
+	"github.com/metacubex/mihomo/constant"
 )
 
 // ServerConfig 远端探针 HTTP 服务配置

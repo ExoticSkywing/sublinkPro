@@ -168,7 +168,6 @@ func GetDBPath() string {
 	return config.GetGeoIPPath()
 }
 
-
 var (
 	localIp2RegionOnce sync.Once
 	localIp2Region     *service.Ip2Region

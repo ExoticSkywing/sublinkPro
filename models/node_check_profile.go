@@ -36,7 +36,7 @@ type NodeCheckProfile struct {
 	ExecutorType  string `gorm:"size:16;default:local" json:"executorType"`
 	ProbeURL      string `gorm:"size:512;default:" json:"probeUrl"`             // 远端探针地址（支持逗号分隔主备）
 	ProbeToken    string `gorm:"size:256;default:" json:"probeToken,omitempty"` // 探针鉴权密钥（API响应脱敏不回显）
-	ProbeProxyURL string `gorm:"size:256;default:" json:"probeProxyUrl"`        // 访问探针使用的隧道代理（如 http://tailscale-us-probe:1056）
+	ProbeProxyURL string `gorm:"size:256;default:" json:"probeProxyUrl"`        // 访问探针使用的隧道代理（如 http://tailscale-probe:1056）
 	HasProbeToken bool   `gorm:"-" json:"hasProbeToken"`                        // 是否已保存探针密钥（仅API输出）
 
 	// 检测模式参数

@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// ClientConfig 美西侧远端探针客户端配置
+// ClientConfig 远端探针客户端配置
 type ClientConfig struct {
 	ProbeURLs     []string
 	Token         string
@@ -24,7 +24,7 @@ type ClientConfig struct {
 	HealthTimeout time.Duration
 }
 
-// Client 美西侧远端探针 HTTP 客户端
+// Client 远端探针 HTTP 客户端
 type Client struct {
 	probeURLs     []string
 	token         string
@@ -69,6 +69,13 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		healthTimeout: healthTimeout,
 		transport:     transport,
 	}, nil
+}
+
+// CloseIdleConnections 主动释放客户端持有的空闲连接池
+func (c *Client) CloseIdleConnections() {
+	if c != nil && c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
 }
 
 // SelectHealthyProbe 按主备顺序探测首个健康可用的探针节点，全部不可用时返回包裹 ErrNoHealthyProbe 的错误

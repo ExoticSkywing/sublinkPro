@@ -120,7 +120,7 @@ func TestRemoteProbeFailSafeProtectsExistingNodesAndTags(t *testing.T) {
 	_, _ = rand.Read(buf)
 	token := hex.EncodeToString(buf)
 
-	// 指向不可达回环端口模拟平板断联
+	// 指向不可达回环端口模拟远端探针断联
 	RunSpeedTestWithConfig([]models.Node{existing}, models.TaskTriggerManual, "国内探测", &SpeedTestConfig{
 		ExecutorType: models.NodeCheckExecutorRemote,
 		ProbeURL:     "http://127.0.0.1:1",
@@ -189,7 +189,7 @@ func TestRemoteProbeSuccessPersistsLatencyQualityAndTriggersTags(t *testing.T) {
 		t.Fatalf("NewRunner: %v", err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen 127.0.0.1: %v", err)
 	}
@@ -286,7 +286,7 @@ func TestRemoteProbePipelineConcurrencyAndNoRace(t *testing.T) {
 		t.Fatalf("NewRunner: %v", err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}

@@ -210,6 +210,7 @@ func (s *Store) Requests(ctx context.Context, f ListFilter) (Page[RegionRequest]
 	err := q.Order("id DESC").Offset(offset).Limit(size).Find(&out.Items).Error
 	return out, err
 }
+
 type VisitSummary struct {
 	Visit
 	CredentialName    string `json:"credential_name"`

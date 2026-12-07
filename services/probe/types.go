@@ -31,7 +31,7 @@ type HealthResponse struct {
 	Timestamp      int64  `json:"timestamp"`
 }
 
-// HealthCheckResult 美西客户端探测健康状态的结果（含往返耗时）
+// HealthCheckResult 远端探针客户端探测健康状态的结果（含往返耗时）
 type HealthCheckResult struct {
 	TargetURL string         `json:"targetUrl"`
 	RTTMs     int64          `json:"rttMs"`

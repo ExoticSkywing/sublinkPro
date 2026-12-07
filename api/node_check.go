@@ -393,6 +393,7 @@ func TestNodeCheckProbe(c *gin.Context) {
 		utils.FailWithMsg(c, err.Error())
 		return
 	}
+	defer client.CloseIdleConnections()
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
 	defer cancel()

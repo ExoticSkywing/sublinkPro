@@ -50,7 +50,7 @@ func TestDistributionVisitsAndStatsAPIs(t *testing.T) {
 		var resp struct {
 			Code int `json:"code"`
 			Data struct {
-				Total int                        `json:"total"`
+				Total int                         `json:"total"`
 				Items []distribution.VisitSummary `json:"items"`
 			} `json:"data"`
 		}

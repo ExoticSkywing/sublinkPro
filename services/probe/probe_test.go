@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sublink/constants"
 	"sublink/models"
 	"sublink/services/mihomo"
@@ -28,7 +29,7 @@ func generateTestToken(t *testing.T) string {
 
 func newLoopbackHTTPServer(t *testing.T, handler http.Handler) *httptest.Server {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen 127.0.0.1: %v", err)
 	}
@@ -133,8 +134,8 @@ func TestProbeClientSOCKS5TunnelProxy(t *testing.T) {
 	}
 	probeSrv := newLoopbackHTTPServer(t, runner.Handler())
 
-	// 启动仅监听 127.0.0.1 的最小 SOCKS5 转发器模拟 tailscale-us-probe
-	socksLn, err := net.Listen("tcp", "127.0.0.1:0")
+	// 启动仅监听 127.0.0.1 的最小 SOCKS5 转发器模拟 tailscale-probe
+	socksLn, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen socks5: %v", err)
 	}
@@ -214,7 +215,7 @@ func handleMinimalSOCKS5(conn net.Conn) {
 	}
 	port := binary.BigEndian.Uint16(portBuf)
 
-	upstream, err := net.DialTimeout("tcp", net.JoinHostPort(host, "0")[:len(host)+1]+itoaUint16(port), 3*time.Second)
+	upstream, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(context.Background(), "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 	if err != nil {
 		_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
@@ -231,20 +232,6 @@ func handleMinimalSOCKS5(conn net.Conn) {
 	}()
 	_, _ = io.Copy(conn, upstream)
 	<-done
-}
-
-func itoaUint16(v uint16) string {
-	if v == 0 {
-		return "0"
-	}
-	var digits [5]byte
-	i := len(digits)
-	for v > 0 {
-		i--
-		digits[i] = byte('0' + v%10)
-		v /= 10
-	}
-	return string(digits[i:])
 }
 
 func TestMihomoAdapterPreservesClashExtra(t *testing.T) {

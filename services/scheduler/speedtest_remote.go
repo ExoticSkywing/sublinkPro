@@ -41,6 +41,7 @@ func executeRemoteSpeedTestStage(
 		triggerProbeFailSafe(taskID, tm, err)
 		return true
 	}
+	defer probeClient.CloseIdleConnections()
 
 	healthRes, err := probeClient.SelectHealthyProbe(ctx)
 	if err != nil {

@@ -333,26 +333,29 @@ func (sm *SchedulerManager) UpdateNodeCheckProfileJob(profileID int, cronExpr st
 		return sm.AddNodeCheckProfileJob(profileID, cronExpr)
 	}
 
-	// 如果禁用，清除下次运行时间
+	// 如果禁用，同步清除下次运行时间，避免后台异步写库竞态
 	if !enabled {
-		sm.updateNodeCheckProfileRunTime(profileID, nil, nil)
+		sm.syncUpdateNodeCheckProfileRunTime(profileID, nil, nil)
 	}
 
 	return nil
 }
 
-// updateNodeCheckProfileRunTime 更新节点检测策略的运行时间
+// updateNodeCheckProfileRunTime 异步更新节点检测策略的运行时间（用于持有锁或 cron 回调中避免阻塞）
 func (sm *SchedulerManager) updateNodeCheckProfileRunTime(profileID int, lastRun, nextRun *time.Time) {
-	go func() {
-		profile, err := models.GetNodeCheckProfileByID(profileID)
-		if err != nil {
-			utils.Error("获取节点检测策略失败 - ID: %d, Error: %v", profileID, err)
-			return
-		}
+	go sm.syncUpdateNodeCheckProfileRunTime(profileID, lastRun, nextRun)
+}
 
-		err = profile.UpdateRunTime(lastRun, nextRun)
-		if err != nil {
-			utils.Error("更新节点检测策略运行时间失败 - ID: %d, Error: %v", profileID, err)
-		}
-	}()
+// syncUpdateNodeCheckProfileRunTime 同步更新节点检测策略的运行时间
+func (sm *SchedulerManager) syncUpdateNodeCheckProfileRunTime(profileID int, lastRun, nextRun *time.Time) {
+	profile, err := models.GetNodeCheckProfileByID(profileID)
+	if err != nil {
+		utils.Error("获取节点检测策略失败 - ID: %d, Error: %v", profileID, err)
+		return
+	}
+
+	err = profile.UpdateRunTime(lastRun, nextRun)
+	if err != nil {
+		utils.Error("更新节点检测策略运行时间失败 - ID: %d, Error: %v", profileID, err)
+	}
 }
