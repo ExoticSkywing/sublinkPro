@@ -18,6 +18,7 @@ func NodeCheck(r *gin.Engine) {
 		group.GET("/profiles", api.ListNodeCheckProfiles)
 		group.GET("/profiles/:id", api.GetNodeCheckProfile)
 		group.POST("/profiles", middlewares.DemoModeRestrict, api.CreateNodeCheckProfile)
+		group.POST("/profiles/test-probe", middlewares.DemoModeRestrict, api.TestNodeCheckProbe)
 		group.PUT("/profiles/:id", middlewares.DemoModeRestrict, api.UpdateNodeCheckProfile)
 		group.DELETE("/profiles/:id", middlewares.DemoModeRestrict, api.DeleteNodeCheckProfile)
 		group.POST("/profiles/:id/run", middlewares.DemoModeRestrict, api.RunNodeCheckWithProfile)

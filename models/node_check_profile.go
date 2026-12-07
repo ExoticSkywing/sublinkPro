@@ -9,6 +9,21 @@ import (
 	"time"
 )
 
+const (
+	// NodeCheckExecutorLocal 本机直连执行检测
+	NodeCheckExecutorLocal = "local"
+	// NodeCheckExecutorRemote 委托远端探针执行检测
+	NodeCheckExecutorRemote = "remote"
+)
+
+// NormalizeNodeCheckExecutorType 归一化检测执行器类型
+func NormalizeNodeCheckExecutorType(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), NodeCheckExecutorRemote) {
+		return NodeCheckExecutorRemote
+	}
+	return NodeCheckExecutorLocal
+}
+
 // NodeCheckProfile 节点检测策略模型
 // 用于管理节点检测配置，支持多策略和定时执行
 type NodeCheckProfile struct {
@@ -17,11 +32,18 @@ type NodeCheckProfile struct {
 	Enabled  bool   `gorm:"default:false" json:"enabled"`              // 是否启用定时检测
 	CronExpr string `json:"cronExpr"`                                  // Cron 表达式
 
+	// 检测执行器配置（local=本机直连，remote=远端探针）
+	ExecutorType  string `gorm:"size:16;default:local" json:"executorType"`
+	ProbeURL      string `gorm:"size:512;default:" json:"probeUrl"`             // 远端探针地址（支持逗号分隔主备）
+	ProbeToken    string `gorm:"size:256;default:" json:"probeToken,omitempty"` // 探针鉴权密钥（API响应脱敏不回显）
+	ProbeProxyURL string `gorm:"size:256;default:" json:"probeProxyUrl"`        // 访问探针使用的隧道代理（如 http://tailscale-us-probe:1056）
+	HasProbeToken bool   `gorm:"-" json:"hasProbeToken"`                        // 是否已保存探针密钥（仅API输出）
+
 	// 检测模式参数
-	Mode       string `gorm:"default:'tcp'" json:"mode"` // 检测模式：tcp / mihomo
-	TestURL    string `json:"testUrl"`                   // 检测URL（下载测速或延迟检测）
-	LatencyURL string `json:"latencyUrl"`                // 延迟检测URL（仅mihomo模式）
-	Timeout    int    `gorm:"default:5" json:"timeout"`  // 超时时间(秒)
+	Mode       string `gorm:"default:tcp" json:"mode"`  // 检测模式：tcp / mihomo
+	TestURL    string `json:"testUrl"`                  // 检测URL（下载测速或延迟检测）
+	LatencyURL string `json:"latencyUrl"`               // 延迟检测URL（仅mihomo模式）
+	Timeout    int    `gorm:"default:5" json:"timeout"` // 超时时间(秒)
 
 	// 范围过滤（逗号分隔）
 	Groups string `json:"groups"` // 检测分组
@@ -35,7 +57,7 @@ type NodeCheckProfile struct {
 	DetectCountry       bool   `gorm:"default:false" json:"detectCountry"`       // 检测落地IP国家
 	LandingIPURL        string `json:"landingIpUrl"`                             // IP查询接口URL
 	IncludeHandshake    bool   `gorm:"default:true" json:"includeHandshake"`     // 延迟包含握手时间
-	SpeedRecordMode     string `gorm:"default:'average'" json:"speedRecordMode"` // 速度记录模式：average/peak
+	SpeedRecordMode     string `gorm:"default:average" json:"speedRecordMode"`   // 速度记录模式：average/peak
 	PeakSampleInterval  int    `gorm:"default:100" json:"peakSampleInterval"`    // 峰值采样间隔(ms)
 	PreserveSpeedResult bool   `gorm:"default:false" json:"preserveSpeedResult"` // TCP模式保留速度测试结果
 
@@ -65,6 +87,37 @@ func (NodeCheckProfile) TableName() string {
 	return "node_check_profiles"
 }
 
+// Sanitize 返回脱敏后的策略副本（清除 ProbeToken 明文并标记 HasProbeToken）
+func (p NodeCheckProfile) Sanitize() NodeCheckProfile {
+	p.ExecutorType = NormalizeNodeCheckExecutorType(p.ExecutorType)
+	p.HasProbeToken = strings.TrimSpace(p.ProbeToken) != ""
+	p.ProbeToken = ""
+	return p
+}
+
+// GetProbeURLs 解析逗号分隔的主备远端探针地址列表
+func (p *NodeCheckProfile) GetProbeURLs() []string {
+	return ParseProbeURLList(p.ProbeURL)
+}
+
+// ParseProbeURLList 解析逗号或换行分隔的远端探针地址列表
+func ParseProbeURLList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return []string{}
+	}
+	normalized := strings.ReplaceAll(raw, "\n", ",")
+	parts := strings.Split(normalized, ",")
+	urls := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimRight(strings.TrimSpace(part), "/")
+		if trimmed == "" {
+			continue
+		}
+		urls = append(urls, trimmed)
+	}
+	return urls
+}
+
 // nodeCheckProfileCache 使用泛型缓存
 var nodeCheckProfileCache *cache.MapCache[int, NodeCheckProfile]
 
@@ -91,6 +144,7 @@ func InitNodeCheckProfileCache() error {
 
 // Add 添加策略 (Write-Through)
 func (p *NodeCheckProfile) Add() error {
+	p.ExecutorType = NormalizeNodeCheckExecutorType(p.ExecutorType)
 	err := database.DB.Create(p).Error
 	if err != nil {
 		return err
@@ -101,8 +155,10 @@ func (p *NodeCheckProfile) Add() error {
 
 // Update 更新策略 (Write-Through)
 func (p *NodeCheckProfile) Update() error {
+	p.ExecutorType = NormalizeNodeCheckExecutorType(p.ExecutorType)
 	err := database.DB.Model(p).Select(
 		"Name", "Enabled", "CronExpr",
+		"ExecutorType", "ProbeURL", "ProbeToken", "ProbeProxyURL",
 		"Mode", "TestURL", "LatencyURL", "Timeout",
 		"Groups", "Tags",
 		"LatencyConcurrency", "SpeedConcurrency",
@@ -200,7 +256,7 @@ func (p *NodeCheckProfile) UpdateLastRunTime(lastRun *time.Time) error {
 	return nil
 }
 
-// FindByName 根据名称查找策略
+// FindNodeCheckProfileByName 根据名称查找策略
 func FindNodeCheckProfileByName(name string) (*NodeCheckProfile, error) {
 	results := nodeCheckProfileCache.GetByIndex("name", name)
 	if len(results) > 0 {

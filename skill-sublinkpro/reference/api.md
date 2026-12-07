@@ -752,6 +752,7 @@ Base: `/api/v1/node-check`
 - **GET** `/node-check/profiles` — list profiles
 - **GET** `/node-check/profiles/{id}`
 - **POST** `/node-check/profiles` — **JSON** create (demo-restricted)
+- **POST** `/node-check/profiles/test-probe` — **JSON** test remote probe connectivity (demo-restricted)
 - **PUT** `/node-check/profiles/{id}` — **JSON** (demo-restricted)
 - **DELETE** `/node-check/profiles/{id}` (demo-restricted)
 - **POST** `/node-check/profiles/{id}/run` — run a profile (demo-restricted)

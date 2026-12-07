@@ -206,259 +206,64 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 	hostMappings := make([]models.HostMappingInfo, 0)
 	var hostMu sync.Mutex
 
-	// ========== 阶段一：延迟测试 ==========
-	utils.Info("阶段一：开始延迟测试，并发数: %d（动态: %v），UnifiedDelay: %v", latencyConcurrency, useAdaptiveLatency, !includeHandshake)
-
-	// 固定并发模式的 semaphore（仅在非动态模式下使用）
-	var latencySem chan struct{}
-	if !useAdaptiveLatency {
-		latencySem = make(chan struct{}, latencyConcurrency)
-	}
-	var latencyWg sync.WaitGroup
-
-	for i, node := range nodes {
-		// 检查任务是否被取消
-		select {
-		case <-ctx.Done():
-			mu.Lock()
-			cancelled = true
-			mu.Unlock()
-			utils.Debug("任务被取消，停止新的延迟测试")
-		default:
+	// 若策略指定为远端探针执行器，则分批委托远端探针执行并在完成后直接汇入统一写库与自动标签流程
+	if models.NormalizeNodeCheckExecutorType(config.ExecutorType) == models.NodeCheckExecutorRemote {
+		abortFailSafe := executeRemoteSpeedTestStage(
+			ctx,
+			taskID,
+			tm,
+			nodes,
+			config,
+			&speedTestResults,
+			&successCount,
+			&failCount,
+			&completedCount,
+			&cancelled,
+			func(n models.Node, bytesDownloaded int64) {
+				trafficAcc.mutex.Lock()
+				trafficAcc.totalBytes += bytesDownloaded
+				if trafficAcc.enableGroup {
+					group := n.Group
+					if group == "" {
+						group = "未分组"
+					}
+					trafficAcc.groupBytes[group] += bytesDownloaded
+				}
+				if trafficAcc.enableSource {
+					source := n.Source
+					if source == "" || source == "manual" {
+						source = "手动添加"
+					}
+					trafficAcc.sourceBytes[source] += bytesDownloaded
+				}
+				if trafficAcc.enableNode {
+					trafficAcc.nodeBytes[n.ID] += bytesDownloaded
+				}
+				trafficAcc.mutex.Unlock()
+			},
+		)
+		if abortFailSafe {
+			return
 		}
-
-		if cancelled {
-			break
-		}
-
-		latencyWg.Add(1)
-
-		// 根据是否使用动态并发选择不同的获取方式
-		if useAdaptiveLatency && latencyController != nil {
-			// 使用带延迟的获取方式，平滑任务启动
-			latencyController.AcquireWithDelay()
-		} else {
-			latencySem <- struct{}{}
-		}
-
-		go func(idx int, n models.Node) {
-			defer latencyWg.Done()
-			defer func() {
-				if useAdaptiveLatency && latencyController != nil {
-					latencyController.ReleaseDynamic()
-				} else {
-					<-latencySem
-				}
-			}()
-
-			// 在 goroutine 内再次检查取消状态
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
-			// 使用 Mihomo URLTest 测量延迟
-			// TCP模式下需要检测IP（因为没有速度测试阶段），mihomo模式在速度阶段检测
-			detectIPInLatency := detectCountry && speedTestMode == "tcp"
-			detectQualityInLatency := detectQuality && speedTestMode == "tcp"
-
-			// 准备 dialer 参数（如果节点配置了前置代理）
-			dialerName := ""
-			dialerLink := ""
-			if n.DialerProxyName != "" {
-				// 查找 dialer 节点（按名称或 LinkName）
-				if dialerNode, found := models.GetNodeByName(n.DialerProxyName); found && dialerNode != nil {
-					dialerName = dialerNode.EffectiveName()
-					dialerLink = dialerNode.Link
-				}
-			}
-
-			latency, landingIP, qualityInfo, err := mihomo.MihomoDelayTest(
-				n.Link,
-				latencyTestUrl,
-				speedTestTimeout,
-				includeHandshake,
-				detectIPInLatency,
-				landingIPUrl,
-				detectQualityInLatency,
-				qualityCheckURL,
-				dialerName,
-				dialerLink,
-			)
-
-			mu.Lock()
-			defer mu.Unlock()
-
-			// 再次检查取消状态
-			if cancelled {
-				return
-			}
-
-			nodeResults[idx] = nodeResult{node: n, latency: latency, err: err}
-			currentCompleted := int(completedCount) + 1
-			completedCount++
-
-			// 向自适应控制器报告结果
-			if useAdaptiveLatency && latencyController != nil {
-				if err != nil {
-					latencyController.ReportFailure()
-				} else {
-					latencyController.ReportSuccess(latency)
-				}
-				// 每N个任务检查一次是否需要调整
-				if currentCompleted%latencyAdjustCheckInterval == 0 {
-					latencyController.MaybeAdjust()
-				}
-			}
-
-			// TCP模式下收集结果（稍后批量写入）
-			if speedTestMode == "tcp" {
-				preserveSpeed := config.PreserveSpeedResult
-				if detectQualityInLatency {
-					applyNodeQualityInfo(&n, qualityInfo)
-				}
-				if err != nil {
-					failCount++
-					utils.Debug("节点 [%s] 延迟测试失败: %v", n.Name, err)
-					if !preserveSpeed {
-						n.Speed = -1
-						n.SpeedStatus = constants.StatusUntested // TCP模式不测速度
-					}
-					n.DelayTime = -1
-					n.DelayStatus = constants.StatusTimeout
-				} else {
-					successCount++
-					utils.Debug("节点 [%s] 延迟测试成功: %d ms", n.Name, latency)
-					if !preserveSpeed {
-						n.Speed = 0 // TCP模式不测速度
-						n.SpeedStatus = constants.StatusUntested
-					}
-					n.DelayTime = latency
-					n.DelayStatus = constants.StatusSuccess
-
-					// TCP模式下处理落地IP检测结果
-					if landingIP != "" {
-						n.LandingIP = landingIP
-						countryCode, geoErr := geoip.GetCountryISOCode(landingIP)
-						if geoErr == nil && countryCode != "" {
-							n.LinkCountry = countryCode
-							utils.Debug("节点 [%s] 落地IP: %s, 国家: %s", n.Name, landingIP, countryCode)
-						}
-					}
-
-					// 持久化Host：测速成功时从 link 解析服务器地址并解析DNS
-					if persistHost {
-						hostInfo := mihomo.GetProxyServerFromLink(n.Link)
-						// 只处理域名，跳过已是IP的地址
-						if hostInfo.Server != "" && !hostInfo.IsIP {
-							if resolvedIP, dnsSource := mihomo.ResolveProxyHost(hostInfo.Server); resolvedIP != "" {
-								hostMu.Lock()
-								hostMappings = append(hostMappings, models.HostMappingInfo{
-									Hostname:  hostInfo.Server,
-									IP:        resolvedIP,
-									NodeName:  n.Name,
-									Group:     n.Group,
-									Source:    n.Source,
-									DNSSource: dnsSource,
-								})
-								hostMu.Unlock()
-							}
-						}
-					}
-				}
-
-				if detectUnlock {
-					unlockSummary := unlock.CheckUnlock(n.Link, speedTestTimeout, n.LinkCountry, unlockProviders)
-					nodeResults[idx].unlock = unlockSummary
-					n.UnlockSummary = models.BuildUnlockSummaryJSON(unlockSummary)
-					n.UnlockCheckAt = unlockSummary.UpdatedAt
-				}
-
-				n.LatencyCheckAt = time.Now().Format("2006-01-02 15:04:05")
-				// 收集结果到批量更新列表（不再立即写数据库）
-				speedTestResults = append(speedTestResults, models.SpeedTestResult{
-					NodeID:          n.ID,
-					Speed:           n.Speed,
-					SpeedStatus:     n.SpeedStatus,
-					DelayTime:       n.DelayTime,
-					DelayStatus:     n.DelayStatus,
-					LatencyCheckAt:  n.LatencyCheckAt,
-					SpeedCheckAt:    "",
-					LinkCountry:     n.LinkCountry,
-					LandingIP:       n.LandingIP,
-					SkipSpeedFields: preserveSpeed, // 标记是否跳过速度字段更新
-					IsBroadcast:     n.IsBroadcast,
-					IsResidential:   n.IsResidential,
-					FraudScore:      n.FraudScore,
-					QualityStatus:   n.QualityStatus,
-					QualityFamily:   n.QualityFamily,
-					UnlockSummary:   n.UnlockSummary,
-					UnlockCheckAt:   n.UnlockCheckAt,
-				})
-			}
-
-			// 更新任务进度
-			var resultStatus string
-			if err != nil {
-				resultStatus = "failed"
-			} else {
-				resultStatus = "success"
-			}
-			// TCP模式: 进度即为实际完成数; mihomo模式: 延迟测试占前50%
-			progressCurrent := currentCompleted
-			progressTotal := totalNodes
-			if speedTestMode != "tcp" {
-				// mihomo模式下，延迟测试占前半部分
-				progressTotal = totalNodes * 2
-			}
-			// 格式化节点显示项（包含分组和来源信息，方便手机端查看）
-			currentItemDisplay := formatNodeDisplayItem(n.Name, n.Group, n.Source)
-			_ = tm.UpdateProgress(taskID, progressCurrent, currentItemDisplay, map[string]any{
-				"status":  resultStatus,
-				"phase":   "latency",
-				"latency": latency,
-			})
-
-			// 同时更新任务的 Total（如果是 mihomo 模式）
-			if speedTestMode != "tcp" && idx == 0 {
-				_ = tm.UpdateTotal(taskID, progressTotal)
-			}
-		}(i, node)
-	}
-	latencyWg.Wait()
-	utils.Info("阶段一完成：延迟测试结束")
-
-	// 检查是否被取消
-	if cancelled || ctx.Err() != nil {
-		utils.Info("任务被取消，跳过阶段二 (已完成: %d/%d)", completedCount, totalNodes)
-		_ = tm.UpdateProgress(taskID, int(completedCount), "已取消", nil)
-		// 任务已被 CancelTask 标记为取消，无需再次更新
-		goto applyTags
-	}
-
-	// ========== 阶段二：速度测试（仅 mihomo 模式）==========
-	if speedTestMode != "tcp" {
-		utils.Info("阶段二：开始速度测试，并发数: %d（动态: %v）", speedConcurrency, useAdaptiveSpeed)
-
-		// 重置进度计数器用于阶段二
-		completedCount = 0
+	} else {
+		// ========== 阶段一：延迟测试 ==========
+		utils.Info("阶段一：开始延迟测试，并发数: %d（动态: %v），UnifiedDelay: %v", latencyConcurrency, useAdaptiveLatency, !includeHandshake)
 
 		// 固定并发模式的 semaphore（仅在非动态模式下使用）
-		var speedSem chan struct{}
-		if !useAdaptiveSpeed {
-			speedSem = make(chan struct{}, speedConcurrency)
+		var latencySem chan struct{}
+		if !useAdaptiveLatency {
+			latencySem = make(chan struct{}, latencyConcurrency)
 		}
-		var speedWg sync.WaitGroup
+		var latencyWg sync.WaitGroup
 
-		for i := range nodeResults {
+		for i, node := range nodes {
 			// 检查任务是否被取消
 			select {
 			case <-ctx.Done():
 				mu.Lock()
 				cancelled = true
 				mu.Unlock()
-				utils.Debug("任务被取消，停止新的速度测试")
+				utils.Debug("任务被取消，停止新的延迟测试")
 			default:
 			}
 
@@ -466,98 +271,64 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 				break
 			}
 
-			nr := &nodeResults[i]
-			// 跳过延迟测试失败的节点
-			if nr.err != nil {
-				mu.Lock()
-				failCount++
-				completedCount++
-				if detectQuality {
-					resetNodeQualityInfo(&nr.node)
-				}
-				if detectUnlock {
-					nr.node.UnlockSummary = models.BuildUnlockSummaryJSON(nr.unlock)
-					nr.node.UnlockCheckAt = nr.unlock.UpdatedAt
-				}
-				nr.node.Speed = -1
-				nr.node.SpeedStatus = constants.StatusError // 因延迟失败无法测速
-				nr.node.DelayTime = -1
-				nr.node.DelayStatus = constants.StatusTimeout
-				nr.node.LatencyCheckAt = time.Now().Format("2006-01-02 15:04:05")
-				// 收集结果到批量更新列表（不再立即写数据库）
-				speedTestResults = append(speedTestResults, models.SpeedTestResult{
-					NodeID:         nr.node.ID,
-					Speed:          nr.node.Speed,
-					SpeedStatus:    nr.node.SpeedStatus,
-					DelayTime:      nr.node.DelayTime,
-					DelayStatus:    nr.node.DelayStatus,
-					LatencyCheckAt: nr.node.LatencyCheckAt,
-					SpeedCheckAt:   "",
-					LinkCountry:    nr.node.LinkCountry,
-					LandingIP:      nr.node.LandingIP,
-					IsBroadcast:    nr.node.IsBroadcast,
-					IsResidential:  nr.node.IsResidential,
-					FraudScore:     nr.node.FraudScore,
-					QualityStatus:  nr.node.QualityStatus,
-					QualityFamily:  nr.node.QualityFamily,
-					UnlockSummary:  nr.node.UnlockSummary,
-					UnlockCheckAt:  nr.node.UnlockCheckAt,
-				})
-				mu.Unlock()
-				continue
-			}
-
-			speedWg.Add(1)
+			latencyWg.Add(1)
 
 			// 根据是否使用动态并发选择不同的获取方式
-			if useAdaptiveSpeed && speedController != nil {
+			if useAdaptiveLatency && latencyController != nil {
 				// 使用带延迟的获取方式，平滑任务启动
-				speedController.AcquireWithDelay()
+				latencyController.AcquireWithDelay()
 			} else {
-				speedSem <- struct{}{}
+				latencySem <- struct{}{}
 			}
 
-			go func(result *nodeResult) {
-				defer speedWg.Done()
+			go func(idx int, n models.Node) {
+				defer latencyWg.Done()
 				defer func() {
-					if useAdaptiveSpeed && speedController != nil {
-						speedController.ReleaseDynamic()
+					if useAdaptiveLatency && latencyController != nil {
+						latencyController.ReleaseDynamic()
 					} else {
-						<-speedSem
+						<-latencySem
 					}
 				}()
 
-				// 在 goroutine 内检查取消状态
+				// 在 goroutine 内再次检查取消状态
 				select {
 				case <-ctx.Done():
 					return
 				default:
 				}
 
-				// 速度测试（延迟已在阶段一获取，同时可选检测落地IP）
+				// 使用 Mihomo URLTest 测量延迟
+				// TCP模式下需要检测IP（因为没有速度测试阶段），mihomo模式在速度阶段检测
+				detectIPInLatency := detectCountry && speedTestMode == "tcp"
+				detectQualityInLatency := detectQuality && speedTestMode == "tcp"
+
 				// 准备 dialer 参数（如果节点配置了前置代理）
 				dialerName := ""
 				dialerLink := ""
-				if result.node.DialerProxyName != "" {
+				dialerClashExtra := ""
+				if n.DialerProxyName != "" {
 					// 查找 dialer 节点（按名称或 LinkName）
-					if dialerNode, found := models.GetNodeByName(result.node.DialerProxyName); found && dialerNode != nil {
+					if dialerNode, found := models.GetNodeByName(n.DialerProxyName); found && dialerNode != nil {
 						dialerName = dialerNode.EffectiveName()
 						dialerLink = dialerNode.Link
+						dialerClashExtra = dialerNode.ClashExtra
 					}
 				}
 
-				speed, _, bytesDownloaded, landingIP, qualityInfo, err := mihomo.MihomoSpeedTest(
-					result.node.Link,
-					speedTestUrl,
+				latency, landingIP, qualityInfo, err := mihomo.MihomoDelayTestWithExtra(
+					n.Link,
+					n.ClashExtra,
+					latencyTestUrl,
 					speedTestTimeout,
-					detectCountry,
+					includeHandshake,
+					detectIPInLatency,
 					landingIPUrl,
-					detectQuality,
+					detectQualityInLatency,
 					qualityCheckURL,
-					speedRecordMode,
-					peakSampleInterval,
 					dialerName,
 					dialerLink,
+					dialerClashExtra,
 				)
 
 				mu.Lock()
@@ -568,176 +339,458 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 					return
 				}
 
-				// 累计流量统计（仅速度测试阶段，根据开关控制）
-				if bytesDownloaded > 0 {
-					trafficAcc.mutex.Lock()
-					trafficAcc.totalBytes += bytesDownloaded
-
-					// 按分组统计（可选）
-					if trafficAcc.enableGroup {
-						group := result.node.Group
-						if group == "" {
-							group = "未分组"
-						}
-						trafficAcc.groupBytes[group] += bytesDownloaded
-					}
-
-					// 按来源统计（可选）
-					if trafficAcc.enableSource {
-						source := result.node.Source
-						if source == "" || source == "manual" {
-							source = "手动添加"
-						}
-						trafficAcc.sourceBytes[source] += bytesDownloaded
-					}
-
-					// 按节点统计（可选）
-					if trafficAcc.enableNode {
-						trafficAcc.nodeBytes[result.node.ID] += bytesDownloaded
-					}
-					trafficAcc.mutex.Unlock()
-				}
-
-				currentCompleted := int(atomic.AddInt32(&completedCount, 1))
+				nodeResults[idx] = nodeResult{node: n, latency: latency, err: err}
+				currentCompleted := int(completedCount) + 1
+				completedCount++
 
 				// 向自适应控制器报告结果
-				if useAdaptiveSpeed && speedController != nil {
+				if useAdaptiveLatency && latencyController != nil {
 					if err != nil {
-						speedController.ReportFailure()
+						latencyController.ReportFailure()
 					} else {
-						speedController.ReportSuccess(int(speed * 100)) // 速度转换为整数以便统计
+						latencyController.ReportSuccess(latency)
 					}
-					// 每N个任务检查一次是否需要调整（速度测试调整更频繁）
-					if currentCompleted%speedAdjustCheckInterval == 0 {
-						speedController.MaybeAdjust()
+					// 每N个任务检查一次是否需要调整
+					if currentCompleted%latencyAdjustCheckInterval == 0 {
+						latencyController.MaybeAdjust()
 					}
 				}
 
-				var resultStatus string
-				var resultData map[string]any
-
-				if err != nil {
-					atomic.AddInt32(&failCount, 1)
-					if detectQuality {
-						resetNodeQualityInfo(&result.node)
+				// TCP模式下收集结果（稍后批量写入）
+				if speedTestMode == "tcp" {
+					preserveSpeed := config.PreserveSpeedResult
+					if detectQualityInLatency {
+						applyNodeQualityInfo(&n, qualityInfo)
 					}
-					utils.Debug("节点 [%s] 速度测试失败: %v (延迟: %d ms, 已下载: %s)", result.node.Name, err, result.latency, formatBytes(bytesDownloaded))
-					result.node.Speed = -1
-					result.node.SpeedStatus = constants.StatusError
-					result.node.DelayTime = result.latency            // 保留延迟测试结果
-					result.node.DelayStatus = constants.StatusSuccess // 延迟测试是成功的
-					resultStatus = "failed"
-					resultData = map[string]any{
-						"speed":   -1,
-						"latency": result.latency,
-						"error":   err.Error(),
-					}
-				} else {
-					atomic.AddInt32(&successCount, 1)
-					if detectQuality {
-						applyNodeQualityInfo(&result.node, qualityInfo)
-					}
-					utils.Debug("节点 [%s] 测速成功: 速度 %.2f MB/s, 延迟 %d ms, 流量消耗: %s", result.node.Name, speed, result.latency, formatBytes(bytesDownloaded))
-					result.node.Speed = speed
-					result.node.SpeedStatus = constants.StatusSuccess
-					result.node.DelayTime = result.latency
-					result.node.DelayStatus = constants.StatusSuccess
-					resultStatus = "success"
-					resultData = map[string]any{
-						"speed":   speed,
-						"latency": result.latency,
-					}
-
-					// 处理落地IP检测结果（已由MihomoSpeedTest内部完成）
-					if landingIP != "" {
-						result.node.LandingIP = landingIP
-						countryCode, geoErr := geoip.GetCountryISOCode(landingIP)
-						if geoErr == nil && countryCode != "" {
-							result.node.LinkCountry = countryCode
-							utils.Debug("节点 [%s] 落地IP: %s, 国家: %s", result.node.Name, landingIP, countryCode)
+					if err != nil {
+						failCount++
+						utils.Debug("节点 [%s] 延迟测试失败: %v", n.Name, err)
+						if !preserveSpeed {
+							n.Speed = -1
+							n.SpeedStatus = constants.StatusUntested // TCP模式不测速度
 						}
-					}
+						n.DelayTime = -1
+						n.DelayStatus = constants.StatusTimeout
+					} else {
+						successCount++
+						utils.Debug("节点 [%s] 延迟测试成功: %d ms", n.Name, latency)
+						if !preserveSpeed {
+							n.Speed = 0 // TCP模式不测速度
+							n.SpeedStatus = constants.StatusUntested
+						}
+						n.DelayTime = latency
+						n.DelayStatus = constants.StatusSuccess
 
-					// 持久化Host：测速成功时从 link 解析服务器地址并解析DNS
-					if persistHost {
-						hostInfo := mihomo.GetProxyServerFromLink(result.node.Link)
-						// 只处理域名，跳过已是IP的地址
-						if hostInfo.Server != "" && !hostInfo.IsIP {
-							if resolvedIP, dnsSource := mihomo.ResolveProxyHost(hostInfo.Server); resolvedIP != "" {
-								hostMu.Lock()
-								hostMappings = append(hostMappings, models.HostMappingInfo{
-									Hostname:  hostInfo.Server,
-									IP:        resolvedIP,
-									NodeName:  result.node.Name,
-									Group:     result.node.Group,
-									Source:    result.node.Source,
-									DNSSource: dnsSource,
-								})
-								hostMu.Unlock()
+						// TCP模式下处理落地IP检测结果
+						if landingIP != "" {
+							n.LandingIP = landingIP
+							countryCode, geoErr := geoip.GetCountryISOCode(landingIP)
+							if geoErr == nil && countryCode != "" {
+								n.LinkCountry = countryCode
+								utils.Debug("节点 [%s] 落地IP: %s, 国家: %s", n.Name, landingIP, countryCode)
+							}
+						}
+
+						// 持久化Host：测速成功时从 link 解析服务器地址并解析DNS
+						if persistHost {
+							hostInfo := mihomo.GetProxyServerFromLink(n.Link)
+							// 只处理域名，跳过已是IP的地址
+							if hostInfo.Server != "" && !hostInfo.IsIP {
+								if resolvedIP, dnsSource := mihomo.ResolveProxyHost(hostInfo.Server); resolvedIP != "" {
+									hostMu.Lock()
+									hostMappings = append(hostMappings, models.HostMappingInfo{
+										Hostname:  hostInfo.Server,
+										IP:        resolvedIP,
+										NodeName:  n.Name,
+										Group:     n.Group,
+										Source:    n.Source,
+										DNSSource: dnsSource,
+									})
+									hostMu.Unlock()
+								}
 							}
 						}
 					}
+
+					if detectUnlock {
+						unlockSummary := unlock.CheckUnlock(n.Link, speedTestTimeout, n.LinkCountry, unlockProviders)
+						nodeResults[idx].unlock = unlockSummary
+						n.UnlockSummary = models.BuildUnlockSummaryJSON(unlockSummary)
+						n.UnlockCheckAt = unlockSummary.UpdatedAt
+					}
+
+					n.LatencyCheckAt = time.Now().Format("2006-01-02 15:04:05")
+					// 收集结果到批量更新列表（不再立即写数据库）
+					speedTestResults = append(speedTestResults, models.SpeedTestResult{
+						NodeID:          n.ID,
+						Speed:           n.Speed,
+						SpeedStatus:     n.SpeedStatus,
+						DelayTime:       n.DelayTime,
+						DelayStatus:     n.DelayStatus,
+						LatencyCheckAt:  n.LatencyCheckAt,
+						SpeedCheckAt:    "",
+						LinkCountry:     n.LinkCountry,
+						LandingIP:       n.LandingIP,
+						SkipSpeedFields: preserveSpeed, // 标记是否跳过速度字段更新
+						IsBroadcast:     n.IsBroadcast,
+						IsResidential:   n.IsResidential,
+						FraudScore:      n.FraudScore,
+						QualityStatus:   n.QualityStatus,
+						QualityFamily:   n.QualityFamily,
+						UnlockSummary:   n.UnlockSummary,
+						UnlockCheckAt:   n.UnlockCheckAt,
+					})
 				}
 
-				if detectUnlock {
-					unlockSummary := unlock.CheckUnlock(result.node.Link, speedTestTimeout, result.node.LinkCountry, unlockProviders)
-					result.unlock = unlockSummary
-					result.node.UnlockSummary = models.BuildUnlockSummaryJSON(unlockSummary)
-					result.node.UnlockCheckAt = unlockSummary.UpdatedAt
-					resultData["unlock"] = unlockSummary
+				// 更新任务进度
+				var resultStatus string
+				if err != nil {
+					resultStatus = "failed"
+				} else {
+					resultStatus = "success"
 				}
-
-				result.node.LatencyCheckAt = time.Now().Format("2006-01-02 15:04:05")
-				result.node.SpeedCheckAt = time.Now().Format("2006-01-02 15:04:05")
-				// 收集结果到批量更新列表（不再立即写数据库）
-				speedTestResults = append(speedTestResults, models.SpeedTestResult{
-					NodeID:         result.node.ID,
-					Speed:          result.node.Speed,
-					SpeedStatus:    result.node.SpeedStatus,
-					DelayTime:      result.node.DelayTime,
-					DelayStatus:    result.node.DelayStatus,
-					LatencyCheckAt: result.node.LatencyCheckAt,
-					SpeedCheckAt:   result.node.SpeedCheckAt,
-					LinkCountry:    result.node.LinkCountry,
-					LandingIP:      result.node.LandingIP,
-					IsBroadcast:    result.node.IsBroadcast,
-					IsResidential:  result.node.IsResidential,
-					FraudScore:     result.node.FraudScore,
-					QualityStatus:  result.node.QualityStatus,
-					QualityFamily:  result.node.QualityFamily,
-					UnlockSummary:  result.node.UnlockSummary,
-					UnlockCheckAt:  result.node.UnlockCheckAt,
-				})
-
-				// 获取当前流量统计（用于实时显示）
-				trafficAcc.mutex.Lock()
-				currentTrafficTotal := trafficAcc.totalBytes
-				currentTrafficFormatted := formatBytes(currentTrafficTotal)
-				trafficAcc.mutex.Unlock()
-
-				// 更新任务进度（速度测试占后50%）
+				// TCP模式: 进度即为实际完成数; mihomo模式: 延迟测试占前50%
+				progressCurrent := currentCompleted
+				progressTotal := totalNodes
+				if speedTestMode != "tcp" {
+					// mihomo模式下，延迟测试占前半部分
+					progressTotal = totalNodes * 2
+				}
 				// 格式化节点显示项（包含分组和来源信息，方便手机端查看）
-				currentItemDisplay := formatNodeDisplayItem(result.node.Name, result.node.Group, result.node.Source)
-				_ = tm.UpdateProgress(taskID, totalNodes+currentCompleted, currentItemDisplay, map[string]any{
+				currentItemDisplay := formatNodeDisplayItem(n.Name, n.Group, n.Source)
+				_ = tm.UpdateProgress(taskID, progressCurrent, currentItemDisplay, map[string]any{
 					"status":  resultStatus,
-					"phase":   "speed",
-					"speed":   result.node.Speed,
-					"latency": result.latency,
-					"data":    resultData,
-					"traffic": map[string]any{
-						"totalBytes":     currentTrafficTotal,
-						"totalFormatted": currentTrafficFormatted,
-					},
+					"phase":   "latency",
+					"latency": latency,
 				})
-			}(nr)
-		}
-		speedWg.Wait()
-		utils.Info("阶段二完成：速度测试结束")
-	}
 
-	// 检查最终是否被取消
+				// 同时更新任务的 Total（如果是 mihomo 模式）
+				if speedTestMode != "tcp" && idx == 0 {
+					_ = tm.UpdateTotal(taskID, progressTotal)
+				}
+			}(i, node)
+		}
+		latencyWg.Wait()
+		utils.Info("阶段一完成：延迟测试结束")
+
+		// 检查是否被取消
+		if cancelled || ctx.Err() != nil {
+			utils.Info("任务被取消，跳过阶段二 (已完成: %d/%d)", completedCount, totalNodes)
+			_ = tm.UpdateProgress(taskID, int(completedCount), "已取消", nil)
+			// 任务已被 CancelTask 标记为取消，无需再次更新
+			goto applyTags
+		}
+
+		// ========== 阶段二：速度测试（仅 mihomo 模式）==========
+		if speedTestMode != "tcp" {
+			utils.Info("阶段二：开始速度测试，并发数: %d（动态: %v）", speedConcurrency, useAdaptiveSpeed)
+
+			// 重置进度计数器用于阶段二
+			completedCount = 0
+
+			// 固定并发模式的 semaphore（仅在非动态模式下使用）
+			var speedSem chan struct{}
+			if !useAdaptiveSpeed {
+				speedSem = make(chan struct{}, speedConcurrency)
+			}
+			var speedWg sync.WaitGroup
+
+			for i := range nodeResults {
+				// 检查任务是否被取消
+				select {
+				case <-ctx.Done():
+					mu.Lock()
+					cancelled = true
+					mu.Unlock()
+					utils.Debug("任务被取消，停止新的速度测试")
+				default:
+				}
+
+				if cancelled {
+					break
+				}
+
+				nr := &nodeResults[i]
+				// 跳过延迟测试失败的节点
+				if nr.err != nil {
+					mu.Lock()
+					failCount++
+					completedCount++
+					if detectQuality {
+						resetNodeQualityInfo(&nr.node)
+					}
+					if detectUnlock {
+						nr.node.UnlockSummary = models.BuildUnlockSummaryJSON(nr.unlock)
+						nr.node.UnlockCheckAt = nr.unlock.UpdatedAt
+					}
+					nr.node.Speed = -1
+					nr.node.SpeedStatus = constants.StatusError // 因延迟失败无法测速
+					nr.node.DelayTime = -1
+					nr.node.DelayStatus = constants.StatusTimeout
+					nr.node.LatencyCheckAt = time.Now().Format("2006-01-02 15:04:05")
+					// 收集结果到批量更新列表（不再立即写数据库）
+					speedTestResults = append(speedTestResults, models.SpeedTestResult{
+						NodeID:         nr.node.ID,
+						Speed:          nr.node.Speed,
+						SpeedStatus:    nr.node.SpeedStatus,
+						DelayTime:      nr.node.DelayTime,
+						DelayStatus:    nr.node.DelayStatus,
+						LatencyCheckAt: nr.node.LatencyCheckAt,
+						SpeedCheckAt:   "",
+						LinkCountry:    nr.node.LinkCountry,
+						LandingIP:      nr.node.LandingIP,
+						IsBroadcast:    nr.node.IsBroadcast,
+						IsResidential:  nr.node.IsResidential,
+						FraudScore:     nr.node.FraudScore,
+						QualityStatus:  nr.node.QualityStatus,
+						QualityFamily:  nr.node.QualityFamily,
+						UnlockSummary:  nr.node.UnlockSummary,
+						UnlockCheckAt:  nr.node.UnlockCheckAt,
+					})
+					mu.Unlock()
+					continue
+				}
+
+				speedWg.Add(1)
+
+				// 根据是否使用动态并发选择不同的获取方式
+				if useAdaptiveSpeed && speedController != nil {
+					// 使用带延迟的获取方式，平滑任务启动
+					speedController.AcquireWithDelay()
+				} else {
+					speedSem <- struct{}{}
+				}
+
+				go func(result *nodeResult) {
+					defer speedWg.Done()
+					defer func() {
+						if useAdaptiveSpeed && speedController != nil {
+							speedController.ReleaseDynamic()
+						} else {
+							<-speedSem
+						}
+					}()
+
+					// 在 goroutine 内检查取消状态
+					select {
+					case <-ctx.Done():
+						return
+					default:
+					}
+
+					// 速度测试（延迟已在阶段一获取，同时可选检测落地IP）
+					// 准备 dialer 参数（如果节点配置了前置代理）
+					dialerName := ""
+					dialerLink := ""
+					dialerClashExtra := ""
+					if result.node.DialerProxyName != "" {
+						// 查找 dialer 节点（按名称或 LinkName）
+						if dialerNode, found := models.GetNodeByName(result.node.DialerProxyName); found && dialerNode != nil {
+							dialerName = dialerNode.EffectiveName()
+							dialerLink = dialerNode.Link
+							dialerClashExtra = dialerNode.ClashExtra
+						}
+					}
+
+					speed, _, bytesDownloaded, landingIP, qualityInfo, err := mihomo.MihomoSpeedTestWithExtra(
+						result.node.Link,
+						result.node.ClashExtra,
+						speedTestUrl,
+						speedTestTimeout,
+						detectCountry,
+						landingIPUrl,
+						detectQuality,
+						qualityCheckURL,
+						speedRecordMode,
+						peakSampleInterval,
+						dialerName,
+						dialerLink,
+						dialerClashExtra,
+					)
+
+					mu.Lock()
+					defer mu.Unlock()
+
+					// 再次检查取消状态
+					if cancelled {
+						return
+					}
+
+					// 累计流量统计（仅速度测试阶段，根据开关控制）
+					if bytesDownloaded > 0 {
+						trafficAcc.mutex.Lock()
+						trafficAcc.totalBytes += bytesDownloaded
+
+						// 按分组统计（可选）
+						if trafficAcc.enableGroup {
+							group := result.node.Group
+							if group == "" {
+								group = "未分组"
+							}
+							trafficAcc.groupBytes[group] += bytesDownloaded
+						}
+
+						// 按来源统计（可选）
+						if trafficAcc.enableSource {
+							source := result.node.Source
+							if source == "" || source == "manual" {
+								source = "手动添加"
+							}
+							trafficAcc.sourceBytes[source] += bytesDownloaded
+						}
+
+						// 按节点统计（可选）
+						if trafficAcc.enableNode {
+							trafficAcc.nodeBytes[result.node.ID] += bytesDownloaded
+						}
+						trafficAcc.mutex.Unlock()
+					}
+
+					currentCompleted := int(atomic.AddInt32(&completedCount, 1))
+
+					// 向自适应控制器报告结果
+					if useAdaptiveSpeed && speedController != nil {
+						if err != nil {
+							speedController.ReportFailure()
+						} else {
+							speedController.ReportSuccess(int(speed * 100)) // 速度转换为整数以便统计
+						}
+						// 每N个任务检查一次是否需要调整（速度测试调整更频繁）
+						if currentCompleted%speedAdjustCheckInterval == 0 {
+							speedController.MaybeAdjust()
+						}
+					}
+
+					var resultStatus string
+					var resultData map[string]any
+
+					if err != nil {
+						atomic.AddInt32(&failCount, 1)
+						if detectQuality {
+							resetNodeQualityInfo(&result.node)
+						}
+						utils.Debug("节点 [%s] 速度测试失败: %v (延迟: %d ms, 已下载: %s)", result.node.Name, err, result.latency, formatBytes(bytesDownloaded))
+						result.node.Speed = -1
+						result.node.SpeedStatus = constants.StatusError
+						result.node.DelayTime = result.latency            // 保留延迟测试结果
+						result.node.DelayStatus = constants.StatusSuccess // 延迟测试是成功的
+						resultStatus = "failed"
+						resultData = map[string]any{
+							"speed":   -1,
+							"latency": result.latency,
+							"error":   err.Error(),
+						}
+					} else {
+						atomic.AddInt32(&successCount, 1)
+						if detectQuality {
+							applyNodeQualityInfo(&result.node, qualityInfo)
+						}
+						utils.Debug("节点 [%s] 测速成功: 速度 %.2f MB/s, 延迟 %d ms, 流量消耗: %s", result.node.Name, speed, result.latency, formatBytes(bytesDownloaded))
+						result.node.Speed = speed
+						result.node.SpeedStatus = constants.StatusSuccess
+						result.node.DelayTime = result.latency
+						result.node.DelayStatus = constants.StatusSuccess
+						resultStatus = "success"
+						resultData = map[string]any{
+							"speed":   speed,
+							"latency": result.latency,
+						}
+
+						// 处理落地IP检测结果（已由MihomoSpeedTest内部完成）
+						if landingIP != "" {
+							result.node.LandingIP = landingIP
+							countryCode, geoErr := geoip.GetCountryISOCode(landingIP)
+							if geoErr == nil && countryCode != "" {
+								result.node.LinkCountry = countryCode
+								utils.Debug("节点 [%s] 落地IP: %s, 国家: %s", result.node.Name, landingIP, countryCode)
+							}
+						}
+
+						// 持久化Host：测速成功时从 link 解析服务器地址并解析DNS
+						if persistHost {
+							hostInfo := mihomo.GetProxyServerFromLink(result.node.Link)
+							// 只处理域名，跳过已是IP的地址
+							if hostInfo.Server != "" && !hostInfo.IsIP {
+								if resolvedIP, dnsSource := mihomo.ResolveProxyHost(hostInfo.Server); resolvedIP != "" {
+									hostMu.Lock()
+									hostMappings = append(hostMappings, models.HostMappingInfo{
+										Hostname:  hostInfo.Server,
+										IP:        resolvedIP,
+										NodeName:  result.node.Name,
+										Group:     result.node.Group,
+										Source:    result.node.Source,
+										DNSSource: dnsSource,
+									})
+									hostMu.Unlock()
+								}
+							}
+						}
+					}
+
+					if detectUnlock {
+						unlockSummary := unlock.CheckUnlock(result.node.Link, speedTestTimeout, result.node.LinkCountry, unlockProviders)
+						result.unlock = unlockSummary
+						result.node.UnlockSummary = models.BuildUnlockSummaryJSON(unlockSummary)
+						result.node.UnlockCheckAt = unlockSummary.UpdatedAt
+						resultData["unlock"] = unlockSummary
+					}
+
+					result.node.LatencyCheckAt = time.Now().Format("2006-01-02 15:04:05")
+					result.node.SpeedCheckAt = time.Now().Format("2006-01-02 15:04:05")
+					// 收集结果到批量更新列表（不再立即写数据库）
+					speedTestResults = append(speedTestResults, models.SpeedTestResult{
+						NodeID:         result.node.ID,
+						Speed:          result.node.Speed,
+						SpeedStatus:    result.node.SpeedStatus,
+						DelayTime:      result.node.DelayTime,
+						DelayStatus:    result.node.DelayStatus,
+						LatencyCheckAt: result.node.LatencyCheckAt,
+						SpeedCheckAt:   result.node.SpeedCheckAt,
+						LinkCountry:    result.node.LinkCountry,
+						LandingIP:      result.node.LandingIP,
+						IsBroadcast:    result.node.IsBroadcast,
+						IsResidential:  result.node.IsResidential,
+						FraudScore:     result.node.FraudScore,
+						QualityStatus:  result.node.QualityStatus,
+						QualityFamily:  result.node.QualityFamily,
+						UnlockSummary:  result.node.UnlockSummary,
+						UnlockCheckAt:  result.node.UnlockCheckAt,
+					})
+
+					// 获取当前流量统计（用于实时显示）
+					trafficAcc.mutex.Lock()
+					currentTrafficTotal := trafficAcc.totalBytes
+					currentTrafficFormatted := formatBytes(currentTrafficTotal)
+					trafficAcc.mutex.Unlock()
+
+					// 更新任务进度（速度测试占后50%）
+					// 格式化节点显示项（包含分组和来源信息，方便手机端查看）
+					currentItemDisplay := formatNodeDisplayItem(result.node.Name, result.node.Group, result.node.Source)
+					_ = tm.UpdateProgress(taskID, totalNodes+currentCompleted, currentItemDisplay, map[string]any{
+						"status":  resultStatus,
+						"phase":   "speed",
+						"speed":   result.node.Speed,
+						"latency": result.latency,
+						"data":    resultData,
+						"traffic": map[string]any{
+							"totalBytes":     currentTrafficTotal,
+							"totalFormatted": currentTrafficFormatted,
+						},
+					})
+				}(nr)
+			}
+			speedWg.Wait()
+			utils.Info("阶段二完成：速度测试结束")
+		}
+	}
+	// 检查最终是否被取消（若已有部分完成结果仍写入库中，未测节点保持原状）
 	if cancelled || ctx.Err() != nil {
 		utils.Info("任务被取消")
+		if len(speedTestResults) > 0 {
+			if err := models.BatchUpdateSpeedResults(speedTestResults); err != nil {
+				utils.Error("取消前写入已完成测速结果失败: %v", err)
+			}
+		}
 		goto applyTags
 	}
 
@@ -854,25 +907,21 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 	}
 
 applyTags:
-	// 应用自动标签规则 - 测速完成后触发
-	// 重新获取已测速节点的最新数据（包含更新后的速度/延迟值）
-	go func() {
-		// 收集测速节点的ID
-		testedNodeIDs := make([]int, 0, len(nodes))
-		for _, n := range nodes {
-			testedNodeIDs = append(testedNodeIDs, n.ID)
+	// 应用自动标签规则 - 仅针对本轮实际产出测速结果的节点触发，防止中途取消误判未测节点
+	if len(speedTestResults) > 0 {
+		completedIDs := make([]int, 0, len(speedTestResults))
+		for _, r := range speedTestResults {
+			completedIDs = append(completedIDs, r.NodeID)
 		}
-
-		// 从数据库/缓存获取最新的节点数据
-		updatedNodes, err := models.GetNodesByIDs(testedNodeIDs)
-		if err != nil {
-			utils.Warn("获取测速节点最新数据失败: %v, 使用原始数据", err)
-			applyAutoTagRules(nodes, "speed_test")
-			return
-		}
-
-		applyAutoTagRules(updatedNodes, "speed_test")
-	}()
+		go func(testedNodeIDs []int) {
+			updatedNodes, err := models.GetNodesByIDs(testedNodeIDs)
+			if err != nil {
+				utils.Warn("获取测速节点最新数据失败: %v", err)
+				return
+			}
+			applyAutoTagRules(updatedNodes, "speed_test")
+		}(completedIDs)
+	}
 
 	// 测速完成后后台静默刷新机场用量信息（测速会消耗流量）
 	go func() {

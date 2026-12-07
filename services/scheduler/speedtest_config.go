@@ -8,6 +8,12 @@ import (
 // SpeedTestConfig 测速任务配置（隔离各任务参数，避免并发覆盖）
 // 每个检测任务拥有独立的配置实例，完全避免共享状态
 type SpeedTestConfig struct {
+	// 执行器配置（local=本机直连，remote=远端探针）
+	ExecutorType  string
+	ProbeURL      string
+	ProbeToken    string
+	ProbeProxyURL string
+
 	// 测速URL配置
 	SpeedTestURL   string        // 速度测试URL
 	LatencyTestURL string        // 延迟测试URL
@@ -45,41 +51,39 @@ type SpeedTestConfig struct {
 // SpeedTestConfigFromProfile 从策略构建配置（并发安全）
 // 每次调用返回独立的配置实例，完全避免全局状态共享
 func SpeedTestConfigFromProfile(profile *models.NodeCheckProfile) *SpeedTestConfig {
-	// 超时时间转换
 	timeout := time.Duration(profile.Timeout) * time.Second
 	if timeout == 0 {
 		timeout = 5 * time.Second
 	}
 
-	// 延迟测试URL（默认使用测速URL）
 	latencyURL := profile.LatencyURL
 	if latencyURL == "" {
 		latencyURL = profile.TestURL
 	}
 
-	// 落地IP URL默认值
 	landingIPURL := profile.LandingIPURL
 	if landingIPURL == "" {
 		landingIPURL = "https://api.ipify.org"
 	}
 
-	// 速度记录模式默认值
 	speedRecordMode := profile.SpeedRecordMode
 	if speedRecordMode == "" {
 		speedRecordMode = "average"
 	}
 
-	// 峰值采样间隔默认值
 	peakSampleInterval := profile.PeakSampleInterval
 	if peakSampleInterval == 0 {
 		peakSampleInterval = 100
 	}
 
-	// 从全局设置读取持久化Host开关
 	persistHostStr, _ := models.GetSetting("speed_test_persist_host")
 	persistHost := persistHostStr == "true"
 
 	return &SpeedTestConfig{
+		ExecutorType:        models.NormalizeNodeCheckExecutorType(profile.ExecutorType),
+		ProbeURL:            profile.ProbeURL,
+		ProbeToken:          profile.ProbeToken,
+		ProbeProxyURL:       profile.ProbeProxyURL,
 		SpeedTestURL:        profile.TestURL,
 		LatencyTestURL:      latencyURL,
 		Timeout:             timeout,
@@ -91,7 +95,7 @@ func SpeedTestConfigFromProfile(profile *models.NodeCheckProfile) *SpeedTestConf
 		IncludeHandshake:    profile.IncludeHandshake,
 		SpeedRecordMode:     speedRecordMode,
 		PeakSampleInterval:  peakSampleInterval,
-		PersistHost:         persistHost, // 从全局设置读取
+		PersistHost:         persistHost,
 		PreserveSpeedResult: profile.PreserveSpeedResult,
 		TrafficByGroup:      profile.TrafficByGroup,
 		TrafficBySource:     profile.TrafficBySource,

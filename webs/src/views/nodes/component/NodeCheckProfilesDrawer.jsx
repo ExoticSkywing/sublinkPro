@@ -289,6 +289,13 @@ export default function NodeCheckProfilesDrawer({ open, onClose, groupOptions, t
                           >
                             {profile.name}
                           </Typography>
+                          {profile.executorType === 'remote' && (
+                            <Chip
+                              label={t('nodes.nodeCheckProfiles.executor.remoteBadge')}
+                              size="small"
+                              sx={getNodeCheckStrategyChipSx(themeTokens, 'success')}
+                            />
+                          )}
                           <Chip
                             label={
                               profile.mode === 'mihomo'

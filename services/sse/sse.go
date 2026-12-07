@@ -35,7 +35,7 @@ var (
 func GetSSEBroker() *SSEBroker {
 	sseOnce.Do(func() {
 		sseBroker = &SSEBroker{
-			Notifier:       make(chan []byte, 100), // Buffer increased for rapid progress events
+			Notifier:       make(chan []byte, 512), // 扩大广播缓冲，防止高频任务事件瞬时积压
 			newClients:     make(chan chan []byte),
 			closingClients: make(chan chan []byte),
 			clients:        make(map[chan []byte]bool),
@@ -67,17 +67,11 @@ func (broker *SSEBroker) Listen() {
 			utils.Info("Removed client. %d registered clients", len(broker.clients))
 
 		case event := <-broker.Notifier:
-			// We got a new event from the outside!
-			// Send event to all connected clients
+			// 向所有已连接客户端投递事件；若某客户端队列已满，先丢弃最旧一条再写入最新事件（丢旧保新），
+			// 确保 completed / error / cancelled 等终态通知绝不会被历史进度挤丢
 			broker.mutex.Lock()
 			for clientMessageChan := range broker.clients {
-				select {
-				case clientMessageChan <- event:
-				default:
-					// If the client's channel buffer is full, just skip this message
-					// The client will catch up with later messages
-					// Don't disconnect - they might just be temporarily slow
-				}
+				deliverLatest(clientMessageChan, event)
 			}
 			broker.mutex.Unlock()
 
@@ -109,7 +103,7 @@ func (broker *SSEBroker) RemoveClient(clientChan chan []byte) {
 
 // Broadcast sends a message to all clients
 func (broker *SSEBroker) Broadcast(message string) {
-	broker.Notifier <- []byte(message)
+	deliverLatest(broker.Notifier, []byte(message))
 }
 
 // BroadcastJSONEvent sends structured JSON data to all SSE clients.
@@ -120,7 +114,7 @@ func (broker *SSEBroker) BroadcastJSONEvent(event string, payload any) {
 		return
 	}
 	msg := fmt.Sprintf("event: %s\ndata: %s\n\n", event, jsonData)
-	broker.Notifier <- []byte(msg)
+	deliverLatest(broker.Notifier, []byte(msg))
 }
 
 // ProgressPayload defines the payload for progress updates.
@@ -151,5 +145,23 @@ func (broker *SSEBroker) BroadcastProgress(payload ProgressPayload) {
 		return
 	}
 	msg := fmt.Sprintf("event: task_progress\ndata: %s\n\n", jsonData)
-	broker.Notifier <- []byte(msg)
+	deliverLatest(broker.Notifier, []byte(msg))
+}
+
+// deliverLatest 以“丢旧保新”策略向带缓冲通道写入消息，避免满队列阻塞发送方或丢失最新的终态事件
+func deliverLatest(ch chan []byte, msg []byte) {
+	select {
+	case ch <- msg:
+		return
+	default:
+	}
+	// 队列已满时先淘汰最旧的一条消息，再尝试写入最新消息
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- msg:
+	default:
+	}
 }

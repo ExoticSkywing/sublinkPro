@@ -13,12 +13,16 @@ import (
 	"time"
 )
 
+// progressBroadcastMinInterval 单个任务常规进度 SSE 广播的最小时间间隔（防高频批量循环打爆客户端缓冲区）
+const progressBroadcastMinInterval = 120 * time.Millisecond
+
 // RunningTask 运行中的任务信息
 type RunningTask struct {
-	Task      *models.Task
-	Context   context.Context
-	Cancel    context.CancelFunc
-	StartTime time.Time
+	Task            *models.Task
+	Context         context.Context
+	Cancel          context.CancelFunc
+	StartTime       time.Time
+	LastBroadcastAt time.Time
 }
 
 // TaskManager 任务管理器
@@ -105,8 +109,13 @@ func (tm *TaskManager) UpdateProgress(taskID string, progress int, currentItem s
 	running.Task.Progress = progress
 	running.Task.CurrentItem = currentItem
 
-	// 仅通过 SSE 广播进度（不写数据库）
-	tm.broadcastProgressWithResult(running.Task, "progress", result)
+	// 对常规中间进度做 120ms 节流（首条与最后一条必发），避免 450+ 节点瞬时循环打爆 SSE 缓冲区
+	now := time.Now()
+	isTerminalProgress := running.Task.Total > 0 && progress >= running.Task.Total
+	if running.LastBroadcastAt.IsZero() || isTerminalProgress || now.Sub(running.LastBroadcastAt) >= progressBroadcastMinInterval {
+		running.LastBroadcastAt = now
+		tm.broadcastProgressWithResult(running.Task, "progress", result)
+	}
 
 	return nil
 }

@@ -2102,7 +2102,34 @@
         "trafficByNode": "按节点统计",
         "largeData": "(大数据量)",
         "trafficByNodeWarning": "⚠️ 按节点统计会记录每个节点的流量消耗，节点数量过万时会增加约1-2MB存储空间",
-        "saveSettings": "保存设置"
+        "saveSettings": "保存设置",
+        "executorTitle": "检测节点",
+        "executorType": "执行方式",
+        "executorHelperLocal": "由当前服务器直接发起测速连接",
+        "executorHelperRemote": "将节点批次安全下发至国内探针原地完成延迟、落地IP与质量检测；探针离线时自动触发 Fail-Safe 保护跳过本轮，绝不误判节点超时",
+        "executorOptions": {
+          "local": "本机直连（默认）",
+          "remote": "远端国内探针"
+        },
+        "probeUrl": "探针服务地址",
+        "probeUrlPlaceholder": "例如：http://100.69.127.18:18660",
+        "probeUrlHelper": "支持逗号分隔多个主备探针地址，自动择优故障转移",
+        "probeToken": "探针认证密钥",
+        "probeTokenPlaceholder": "输入与探针端 PROBE_TOKEN 一致的密钥",
+        "probeTokenSavedPlaceholder": "已保存密钥，留空保持不变（输入新值即覆盖）",
+        "probeTokenSavedHelper": "当前策略已安全保存探针密钥，无需重复填写",
+        "probeProxyUrl": "隧道代理地址（可选）",
+        "probeProxyUrlPlaceholder": "例如：http://tailscale-us-probe:1056",
+        "probeProxyUrlHelper": "支持 http / https / socks5 / socks5h，留空表示直接访问探针地址",
+        "probeTestBtn": "测试探针连通",
+        "probeTesting": "正在连接探针…",
+        "probeTestSuccess": "探针连接正常 · 区域: {{region}} · 往返延迟: {{rtt}}ms · 内核: {{mihomo}}",
+        "probeTestFailed": "探针连接失败，请检查隧道代理、地址与密钥",
+        "probeUrlRequired": "请填写远端探针服务地址",
+        "probeTokenRequired": "请填写远端探针认证密钥"
+      },
+      "executor": {
+        "remoteBadge": "国内探针"
       }
     },
     "batch": {

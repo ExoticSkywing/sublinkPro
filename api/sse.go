@@ -11,7 +11,7 @@ import (
 func StreamSSE(c *gin.Context) {
 	broker := sse.GetSSEBroker()
 
-	clientChan := make(chan []byte, 50)
+	clientChan := make(chan []byte, 256)
 	broker.AddClient(clientChan)
 
 	defer func() {

@@ -393,6 +393,28 @@ func RunMigrations() error {
 		utils.Error("执行迁移 0039_add_sub_logs_ua_and_client 失败: %v", err)
 	}
 
+	// 0040_add_remote_probe_executor - 为节点检测策略增加远端探针执行器字段并回填默认值
+	if err := database.RunCustomMigration("0040_add_remote_probe_executor", func() error {
+		if err := db.AutoMigrate(&NodeCheckProfile{}); err != nil {
+			return err
+		}
+		if err := db.Model(&NodeCheckProfile{}).Where("executor_type IS NULL OR executor_type = ''").Update("executor_type", NodeCheckExecutorLocal).Error; err != nil {
+			return err
+		}
+		if err := db.Model(&NodeCheckProfile{}).Where("probe_url IS NULL").Update("probe_url", "").Error; err != nil {
+			return err
+		}
+		if err := db.Model(&NodeCheckProfile{}).Where("probe_token IS NULL").Update("probe_token", "").Error; err != nil {
+			return err
+		}
+		if err := db.Model(&NodeCheckProfile{}).Where("probe_proxy_url IS NULL").Update("probe_proxy_url", "").Error; err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		utils.Error("执行迁移 0040_add_remote_probe_executor 失败: %v", err)
+	}
+
 	if err := database.RunCustomMigration("0024_migrate_legacy_webhook_settings", func() error {
 		legacyURL, _ := GetSetting("webhook_url")
 		legacyMethod, _ := GetSetting("webhook_method")

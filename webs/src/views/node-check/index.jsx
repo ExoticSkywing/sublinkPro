@@ -309,6 +309,13 @@ export default function NodeCheckList() {
                     >
                       {profile.name}
                     </Typography>
+                    {profile.executorType === 'remote' && (
+                      <Chip
+                        label={t('nodes.nodeCheckProfiles.executor.remoteBadge')}
+                        size="small"
+                        sx={getNodeCheckStrategyChipSx(themeTokens, 'success')}
+                      />
+                    )}
                     <Chip
                       label={
                         profile.mode === 'mihomo' ? t('nodes.nodeCheckProfiles.mode.full') : t('nodes.nodeCheckProfiles.mode.delayOnly')

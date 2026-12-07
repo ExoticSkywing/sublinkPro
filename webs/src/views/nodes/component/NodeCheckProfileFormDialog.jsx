@@ -38,6 +38,7 @@ import TimerIcon from '@mui/icons-material/Timer';
 import TuneIcon from '@mui/icons-material/Tune';
 import DataUsageIcon from '@mui/icons-material/DataUsage';
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined';
+import DnsOutlinedIcon from '@mui/icons-material/DnsOutlined';
 
 // project imports
 import CronExpressionGenerator from 'components/CronExpressionGenerator';
@@ -46,7 +47,7 @@ import { withAlpha } from 'utils/colorUtils';
 import { getNodeCheckStrategyThemeTokens } from '../nodeCheckTheme';
 
 // api
-import { createNodeCheckProfile, getNodeCheckMeta, updateNodeCheckProfile } from 'api/nodeCheck';
+import { createNodeCheckProfile, getNodeCheckMeta, testNodeCheckProbe, updateNodeCheckProfile } from 'api/nodeCheck';
 
 // constants
 import {
@@ -177,6 +178,9 @@ export default function NodeCheckProfileFormDialog({ open, onClose, profile, gro
   const [form, setForm] = useState(() => createNodeCheckProfileFormState());
 
   const [submitting, setSubmitting] = useState(false);
+  const [probeTesting, setProbeTesting] = useState(false);
+  const [probeTestFeedback, setProbeTestFeedback] = useState(null);
+  const [formError, setFormError] = useState('');
   const [unlockMetaLoading, setUnlockMetaLoading] = useState(false);
   const [unlockProviderQuery, setUnlockProviderQuery] = useState('');
 
@@ -184,6 +188,8 @@ export default function NodeCheckProfileFormDialog({ open, onClose, profile, gro
   useEffect(() => {
     if (open) {
       setForm(createNodeCheckProfileFormState(profile));
+      setProbeTestFeedback(null);
+      setFormError('');
     }
   }, [open, profile]);
 
@@ -225,12 +231,54 @@ export default function NodeCheckProfileFormDialog({ open, onClose, profile, gro
     setForm((prev) => ({ ...prev, mode, testUrl: defaultUrl }));
   };
 
+  // 测试远端探针连通性
+  const handleTestProbe = async () => {
+    setProbeTesting(true);
+    setProbeTestFeedback(null);
+    try {
+      const res = await testNodeCheckProbe({
+        profileId: profile?.id || 0,
+        probeUrl: form.probeUrl,
+        probeToken: form.probeToken,
+        probeProxyUrl: form.probeProxyUrl
+      });
+      const info = res?.data || {};
+      setProbeTestFeedback({
+        severity: 'success',
+        text: t('nodes.nodeCheckProfiles.form.probeTestSuccess', {
+          region: info.region || '-',
+          rtt: info.rttMs ?? 0,
+          mihomo: info.mihomoVersion || '-'
+        })
+      });
+    } catch (error) {
+      setProbeTestFeedback({
+        severity: 'error',
+        text: error?.message || t('nodes.nodeCheckProfiles.form.probeTestFailed')
+      });
+    } finally {
+      setProbeTesting(false);
+    }
+  };
+
   // 提交表单
   const handleSubmit = async () => {
     if (!form.name.trim()) {
       return;
     }
+    if (form.executorType === 'remote') {
+      if (!form.probeUrl.trim()) {
+        setFormError(t('nodes.nodeCheckProfiles.form.probeUrlRequired'));
+        return;
+      }
+      const hasEffectiveToken = Boolean(form.probeToken.trim()) || (form.hasProbeToken && !form.clearProbeToken);
+      if (!hasEffectiveToken) {
+        setFormError(t('nodes.nodeCheckProfiles.form.probeTokenRequired'));
+        return;
+      }
+    }
 
+    setFormError('');
     setSubmitting(true);
     try {
       const data = buildNodeCheckProfilePayload(form);
@@ -243,7 +291,7 @@ export default function NodeCheckProfileFormDialog({ open, onClose, profile, gro
 
       onSuccess?.();
     } catch (error) {
-      console.error('保存失败:', error);
+      setFormError(error?.message || t('nodes.nodeCheckProfiles.messages.operationFailed'));
     } finally {
       setSubmitting(false);
     }
@@ -310,6 +358,108 @@ export default function NodeCheckProfileFormDialog({ open, onClose, profile, gro
                 onChange={(value) => updateForm('cronExpr', value)}
                 label={t('nodes.nodeCheckProfiles.form.cronExpression')}
               />
+            )}
+          </Stack>
+        </ConfigSection>
+
+        {formError && (
+          <Alert severity="error" sx={{ mb: 2 }}>
+            {formError}
+          </Alert>
+        )}
+
+        {/* ========== 执行节点（本机直连 / 远端国内探针） ========== */}
+        <ConfigSection
+          title={t('nodes.nodeCheckProfiles.form.executorTitle')}
+          icon={<DnsOutlinedIcon fontSize="small" color="action" />}
+          themeTokens={themeTokens}
+          helperText={
+            form.executorType === 'remote'
+              ? t('nodes.nodeCheckProfiles.form.executorHelperRemote')
+              : t('nodes.nodeCheckProfiles.form.executorHelperLocal')
+          }
+        >
+          <Stack spacing={2}>
+            <FormControl fullWidth size="small">
+              <InputLabel>{t('nodes.nodeCheckProfiles.form.executorType')}</InputLabel>
+              <Select
+                value={form.executorType || 'local'}
+                label={t('nodes.nodeCheckProfiles.form.executorType')}
+                onChange={(e) => {
+                  updateForm('executorType', e.target.value);
+                  setProbeTestFeedback(null);
+                }}
+              >
+                <MenuItem value="local">{t('nodes.nodeCheckProfiles.form.executorOptions.local')}</MenuItem>
+                <MenuItem value="remote">{t('nodes.nodeCheckProfiles.form.executorOptions.remote')}</MenuItem>
+              </Select>
+            </FormControl>
+
+            {form.executorType === 'remote' && (
+              <>
+                <TextField
+                  fullWidth
+                  size="small"
+                  label={t('nodes.nodeCheckProfiles.form.probeUrl')}
+                  value={form.probeUrl || ''}
+                  onChange={(e) => updateForm('probeUrl', e.target.value)}
+                  placeholder={t('nodes.nodeCheckProfiles.form.probeUrlPlaceholder')}
+                  helperText={t('nodes.nodeCheckProfiles.form.probeUrlHelper')}
+                  required
+                />
+
+                <TextField
+                  fullWidth
+                  size="small"
+                  type="password"
+                  autoComplete="new-password"
+                  label={t('nodes.nodeCheckProfiles.form.probeToken')}
+                  value={form.probeToken || ''}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setForm((prev) => ({
+                      ...prev,
+                      probeToken: nextVal,
+                      clearProbeToken: nextVal ? false : prev.clearProbeToken
+                    }));
+                  }}
+                  placeholder={
+                    form.hasProbeToken && !form.clearProbeToken
+                      ? t('nodes.nodeCheckProfiles.form.probeTokenSavedPlaceholder')
+                      : t('nodes.nodeCheckProfiles.form.probeTokenPlaceholder')
+                  }
+                  helperText={
+                    form.hasProbeToken && !form.clearProbeToken && !form.probeToken
+                      ? t('nodes.nodeCheckProfiles.form.probeTokenSavedHelper')
+                      : undefined
+                  }
+                />
+
+                <TextField
+                  fullWidth
+                  size="small"
+                  label={t('nodes.nodeCheckProfiles.form.probeProxyUrl')}
+                  value={form.probeProxyUrl || ''}
+                  onChange={(e) => updateForm('probeProxyUrl', e.target.value)}
+                  placeholder={t('nodes.nodeCheckProfiles.form.probeProxyUrlPlaceholder')}
+                  helperText={t('nodes.nodeCheckProfiles.form.probeProxyUrlHelper')}
+                />
+
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
+                  <Button variant="outlined" size="small" onClick={handleTestProbe} disabled={probeTesting || !form.probeUrl?.trim()}>
+                    {probeTesting ? t('nodes.nodeCheckProfiles.form.probeTesting') : t('nodes.nodeCheckProfiles.form.probeTestBtn')}
+                  </Button>
+                </Box>
+
+                {probeTestFeedback && (
+                  <Alert
+                    severity={probeTestFeedback.severity}
+                    sx={getAlertSx(palette[probeTestFeedback.severity]?.main || palette.info.main)}
+                  >
+                    {probeTestFeedback.text}
+                  </Alert>
+                )}
+              </>
             )}
           </Stack>
         </ConfigSection>

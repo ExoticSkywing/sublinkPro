@@ -10,6 +10,7 @@ export function getNodeCheckProfiles() {
   });
 }
 
+// 获取节点检测元数据
 export function getNodeCheckMeta() {
   return request({
     url: '/v1/node-check/meta',
@@ -39,6 +40,15 @@ export function updateNodeCheckProfile(id, data) {
   return request({
     url: `/v1/node-check/profiles/${id}`,
     method: 'put',
+    data
+  });
+}
+
+// 测试远端探针连通性
+export function testNodeCheckProbe(data) {
+  return request({
+    url: '/v1/node-check/profiles/test-probe',
+    method: 'post',
     data
   });
 }

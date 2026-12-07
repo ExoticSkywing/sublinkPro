@@ -2104,7 +2104,34 @@
         "trafficByNode": "By node",
         "largeData": "(large data)",
         "trafficByNodeWarning": "⚠️ Per-node traffic statistics record each node's traffic usage. With over ten thousand nodes, storage usage may increase by about 1-2 MB.",
-        "saveSettings": "Save settings"
+        "saveSettings": "Save settings",
+        "executorTitle": "Check Executor",
+        "executorType": "Execution Mode",
+        "executorHelperLocal": "Run node checks directly from this server",
+        "executorHelperRemote": "Dispatch batches to a remote probe for native latency, landing IP, and quality checks with automatic Fail-Safe protection when offline",
+        "executorOptions": {
+          "local": "Local Direct (Default)",
+          "remote": "Remote Probe"
+        },
+        "probeUrl": "Probe Endpoint URL",
+        "probeUrlPlaceholder": "e.g. http://100.69.127.18:18660",
+        "probeUrlHelper": "Comma-separated primary/backup probe URLs are supported",
+        "probeToken": "Probe Auth Token",
+        "probeTokenPlaceholder": "Enter token matching PROBE_TOKEN on the probe",
+        "probeTokenSavedPlaceholder": "Token saved; leave blank to keep unchanged",
+        "probeTokenSavedHelper": "A probe token is already stored securely for this profile",
+        "probeProxyUrl": "Tunnel Proxy URL (Optional)",
+        "probeProxyUrlPlaceholder": "e.g. http://tailscale-us-probe:1056",
+        "probeProxyUrlHelper": "Supports http / https / socks5 / socks5h; leave blank for direct connection",
+        "probeTestBtn": "Test Probe Connectivity",
+        "probeTesting": "Testing probe…",
+        "probeTestSuccess": "Probe reachable · Region: {{region}} · RTT: {{rtt}}ms · Core: {{mihomo}}",
+        "probeTestFailed": "Probe connection failed; verify tunnel proxy, endpoint, and token",
+        "probeUrlRequired": "Remote probe endpoint URL is required",
+        "probeTokenRequired": "Remote probe auth token is required"
+      },
+      "executor": {
+        "remoteBadge": "Remote Probe"
       }
     },
     "batch": {
