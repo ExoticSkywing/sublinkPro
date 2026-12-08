@@ -451,6 +451,156 @@ func TestSubcriptionAddAirportsRejectsMissingAirport(t *testing.T) {
 	}
 }
 
+func TestApplyNodeFilterScriptsPreservesClashExtra(t *testing.T) {
+	baseNodes := func() []Node {
+		return []Node{
+			{
+				ID:         101,
+				Name:       "hy2-node",
+				LinkName:   "hy2-node",
+				NameMode:   NodeNameModeLink,
+				Link:       "hy2://secret@example.com:51337?sni=sni.example.com#hy2-node",
+				ClashExtra: "{hop-interval: 30}\n",
+				LinkHash:   "hash-101",
+				Protocol:   "hysteria2",
+			},
+			{
+				ID:       102,
+				Name:     "ss-node",
+				LinkName: "ss-node",
+				NameMode: NodeNameModeLink,
+				Link:     "ss://YWVzLTEyOC1nY206cGFzcw==@example.com:8388#ss-node",
+				LinkHash: "hash-102",
+				Protocol: "ss",
+			},
+		}
+	}
+
+	sub := &Subcription{Name: "script-extra-sub"}
+
+	t.Run("passthrough filterNode preserves ClashExtra and LinkHash", func(t *testing.T) {
+		scripts := []ScriptWithSort{
+			{Script: Script{Content: "function filterNode(nodes, clientType) { return nodes; }"}},
+		}
+		got := sub.ApplyNodeFilterScripts(baseNodes(), scripts, "clash")
+		if len(got) != 2 {
+			t.Fatalf("len(got) = %d, want 2", len(got))
+		}
+		if got[0].ClashExtra != "{hop-interval: 30}\n" {
+			t.Fatalf("got[0].ClashExtra = %q, want %q", got[0].ClashExtra, "{hop-interval: 30}\n")
+		}
+		if got[0].LinkHash != "hash-101" {
+			t.Fatalf("got[0].LinkHash = %q, want %q", got[0].LinkHash, "hash-101")
+		}
+		if got[0].EffectiveNameValue != "hy2-node" {
+			t.Fatalf("got[0].EffectiveNameValue = %q, want %q", got[0].EffectiveNameValue, "hy2-node")
+		}
+		if got[1].LinkHash != "hash-102" {
+			t.Fatalf("got[1].LinkHash = %q, want %q", got[1].LinkHash, "hash-102")
+		}
+	})
+
+	t.Run("filterNode updating Name and fragment preserves ClashExtra", func(t *testing.T) {
+		scripts := []ScriptWithSort{
+			{Script: Script{Content: `function filterNode(nodes, clientType) {
+				nodes[0].Name = "renamed-hy2";
+				nodes[0].Link = nodes[0].Link.split("#")[0] + "#renamed-hy2";
+				return nodes;
+			}`}},
+		}
+		got := sub.ApplyNodeFilterScripts(baseNodes(), scripts, "clash")
+		if len(got) != 2 {
+			t.Fatalf("len(got) = %d, want 2", len(got))
+		}
+		if got[0].ClashExtra != "{hop-interval: 30}\n" {
+			t.Fatalf("got[0].ClashExtra = %q, want %q", got[0].ClashExtra, "{hop-interval: 30}\n")
+		}
+		if got[0].EffectiveNameValue != "renamed-hy2" {
+			t.Fatalf("got[0].EffectiveNameValue = %q, want %q", got[0].EffectiveNameValue, "renamed-hy2")
+		}
+		if got[0].LinkHash != "" {
+			t.Fatalf("got[0].LinkHash = %q, want empty after link fragment changed", got[0].LinkHash)
+		}
+	})
+
+	t.Run("filterNode replacing host or port clears ClashExtra", func(t *testing.T) {
+		scripts := []ScriptWithSort{
+			{Script: Script{Content: `function filterNode(nodes, clientType) {
+				nodes[0].Link = "hy2://secret@changed.example.com:51338?sni=sni.example.com#hy2-node";
+				return nodes;
+			}`}},
+		}
+		got := sub.ApplyNodeFilterScripts(baseNodes(), scripts, "clash")
+		if len(got) != 2 {
+			t.Fatalf("len(got) = %d, want 2", len(got))
+		}
+		if got[0].ClashExtra != "" {
+			t.Fatalf("got[0].ClashExtra = %q, want empty after host/port changed", got[0].ClashExtra)
+		}
+		if got[0].LinkHash != "" {
+			t.Fatalf("got[0].LinkHash = %q, want empty after link changed", got[0].LinkHash)
+		}
+	})
+
+	t.Run("subMod only script without filterNode preserves ClashExtra", func(t *testing.T) {
+		scripts := []ScriptWithSort{
+			{Script: Script{Content: "function subMod(input, clientType) { return input; }"}},
+		}
+		got := sub.ApplyNodeFilterScripts(baseNodes(), scripts, "clash")
+		if len(got) != 2 {
+			t.Fatalf("len(got) = %d, want 2", len(got))
+		}
+		if got[0].ClashExtra != "{hop-interval: 30}\n" {
+			t.Fatalf("got[0].ClashExtra = %q, want %q", got[0].ClashExtra, "{hop-interval: 30}\n")
+		}
+		if got[0].LinkHash != "hash-101" {
+			t.Fatalf("got[0].LinkHash = %q, want %q", got[0].LinkHash, "hash-101")
+		}
+	})
+
+	t.Run("zero-ID nodes use baseLink fallback and skip ambiguous ClashExtra", func(t *testing.T) {
+		scripts := []ScriptWithSort{
+			{Script: Script{Content: "function filterNode(nodes, clientType) { return nodes; }"}},
+		}
+		zeroIDNodes := []Node{
+			{
+				ID:         0,
+				Name:       "unique-zero",
+				LinkName:   "unique-zero",
+				Link:       "hy2://secret@unique.example.com:443#unique-zero",
+				ClashExtra: "{hop-interval: 15}\n",
+				LinkHash:   "zero-uniq",
+			},
+			{
+				ID:         0,
+				Name:       "dup-a",
+				LinkName:   "dup-a",
+				Link:       "hy2://secret@dup.example.com:443#dup-a",
+				ClashExtra: "{hop-interval: 20}\n",
+				LinkHash:   "zero-dup-a",
+			},
+			{
+				ID:         0,
+				Name:       "dup-b",
+				LinkName:   "dup-b",
+				Link:       "hy2://secret@dup.example.com:443#dup-b",
+				ClashExtra: "{hop-interval: 30}\n",
+				LinkHash:   "zero-dup-b",
+			},
+		}
+		got := sub.ApplyNodeFilterScripts(zeroIDNodes, scripts, "clash")
+		if len(got) != 3 {
+			t.Fatalf("len(got) = %d, want 3", len(got))
+		}
+		if got[0].ClashExtra != "{hop-interval: 15}\n" || got[0].LinkHash != "zero-uniq" {
+			t.Fatalf("got[0] = {ClashExtra:%q LinkHash:%q}, want preserved", got[0].ClashExtra, got[0].LinkHash)
+		}
+		if got[1].ClashExtra != "" || got[2].ClashExtra != "" {
+			t.Fatalf("ambiguous zero-ID nodes got ClashExtra %q / %q, want empty", got[1].ClashExtra, got[2].ClashExtra)
+		}
+	})
+}
+
 func sameStrings(got, want []string) bool {
 	if len(got) != len(want) {
 		return false

@@ -1552,12 +1552,64 @@ func (sub *Subcription) CalculateUsageInfo() (upload, download, total, expire in
 	return
 }
 
+type filterScriptNodeSnapshot struct {
+	origLink     string
+	origBaseLink string
+	clashExtra   string
+	linkHash     string
+}
+
+type filterScriptFallbackClashExtra struct {
+	clashExtra string
+	ambiguous  bool
+}
+
+type filterScriptFallbackLinkHash struct {
+	linkHash  string
+	ambiguous bool
+}
+
+func stripNodeLinkFragment(link string) string {
+	if idx := strings.IndexByte(link, '#'); idx != -1 {
+		return link[:idx]
+	}
+	return link
+}
+
 // ApplyNodeFilterScripts 执行节点过滤脚本
 // 遍历订阅关联的脚本，依次执行 filterNode 函数处理节点列表
 // clientType 参数传递给脚本，默认建议使用 "clash"
 func (sub *Subcription) ApplyNodeFilterScripts(nodes []Node, scripts []ScriptWithSort, clientType string) []Node {
 	if len(scripts) == 0 || len(nodes) == 0 {
 		return nodes
+	}
+
+	snapshotsByID := make(map[int]filterScriptNodeSnapshot, len(nodes))
+	fallbackClashExtra := make(map[string]filterScriptFallbackClashExtra)
+	fallbackLinkHash := make(map[string]filterScriptFallbackLinkHash)
+	for _, node := range nodes {
+		baseLink := stripNodeLinkFragment(node.Link)
+		if node.ID != 0 {
+			snapshotsByID[node.ID] = filterScriptNodeSnapshot{
+				origLink:     node.Link,
+				origBaseLink: baseLink,
+				clashExtra:   node.ClashExtra,
+				linkHash:     node.LinkHash,
+			}
+			continue
+		}
+		if existing, exists := fallbackClashExtra[baseLink]; !exists {
+			fallbackClashExtra[baseLink] = filterScriptFallbackClashExtra{clashExtra: node.ClashExtra}
+		} else if existing.clashExtra != node.ClashExtra {
+			existing.ambiguous = true
+			fallbackClashExtra[baseLink] = existing
+		}
+		if existing, exists := fallbackLinkHash[node.Link]; !exists {
+			fallbackLinkHash[node.Link] = filterScriptFallbackLinkHash{linkHash: node.LinkHash}
+		} else if existing.linkHash != node.LinkHash {
+			existing.ambiguous = true
+			fallbackLinkHash[node.Link] = existing
+		}
 	}
 
 	result := nodes
@@ -1581,6 +1633,27 @@ func (sub *Subcription) ApplyNodeFilterScripts(nodes []Node, scripts []ScriptWit
 		if err := json.Unmarshal(resJSON, &newNodes); err != nil {
 			utils.Error("反序列化过滤后节点失败: %v", err)
 			continue
+		}
+		for i := range newNodes {
+			newNodes[i].EffectiveNameValue = newNodes[i].EffectiveName()
+			if newNodes[i].ID != 0 {
+				if snap, ok := snapshotsByID[newNodes[i].ID]; ok {
+					if stripNodeLinkFragment(newNodes[i].Link) == snap.origBaseLink && newNodes[i].ClashExtra == "" {
+						newNodes[i].ClashExtra = snap.clashExtra
+					}
+					if newNodes[i].Link == snap.origLink && newNodes[i].LinkHash == "" {
+						newNodes[i].LinkHash = snap.linkHash
+					}
+				}
+				continue
+			}
+			baseLink := stripNodeLinkFragment(newNodes[i].Link)
+			if snap, ok := fallbackClashExtra[baseLink]; ok && !snap.ambiguous && newNodes[i].ClashExtra == "" {
+				newNodes[i].ClashExtra = snap.clashExtra
+			}
+			if snap, ok := fallbackLinkHash[newNodes[i].Link]; ok && !snap.ambiguous && newNodes[i].LinkHash == "" {
+				newNodes[i].LinkHash = snap.linkHash
+			}
 		}
 		result = newNodes
 		nodesJSON = resJSON
