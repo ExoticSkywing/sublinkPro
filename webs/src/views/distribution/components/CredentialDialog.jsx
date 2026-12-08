@@ -1,7 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import PropTypes from 'prop-types';
 import { useTranslation } from 'react-i18next';
-import { Alert, Box, Button, Checkbox, Chip, Divider, FormControlLabel, MenuItem, Stack, TextField, Tooltip, Typography } from '@mui/material';
+import {
+  Alert,
+  Box,
+  Button,
+  Checkbox,
+  Chip,
+  Divider,
+  FormControlLabel,
+  MenuItem,
+  Stack,
+  TextField,
+  Tooltip,
+  Typography
+} from '@mui/material';
 import { distributionAPI } from 'api/distribution';
 import { BusinessDialog, credentialState, dateText, errorText, StatusChip, subscriptionURL } from './Common';
 import { VisitResultChip } from './Common';
@@ -107,7 +120,7 @@ export default function CredentialDialog({ credential, settings, subscriptions, 
     try {
       const data = { name, status: state, rotate };
       if (Number(subscriptionId) !== row.subscription_id) data.subscription_id = Number(subscriptionId);
-      if (row.activated_at && (permanent !== row.permanent || expires !== (row.expires_at?.slice(0, 16) || ''))) {
+      if (permanent !== row.permanent || expires !== (row.expires_at?.slice(0, 16) || '')) {
         data.permanent = permanent;
         if (!permanent && expires) data.expires_at = `${expires}:00Z`;
       }
@@ -156,9 +169,9 @@ export default function CredentialDialog({ credential, settings, subscriptions, 
         </Stack>
       }
     >
-      <Stack direction="row" spacing={1}>
+      <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
         <StatusChip value={credentialState(row)} />
-        <Typography color="text.secondary">{t(`distribution.plans.${row.plan}`)}</Typography>
+        <Chip size="small" variant="outlined" label={t(`distribution.plans.${row.plan}`, { defaultValue: row.plan || '—' })} />
       </Stack>
       {row.status === 'revoked' ? (
         <Alert severity="info">{t('distribution.deletedCredentialReadOnly')}</Alert>
@@ -233,22 +246,19 @@ export default function CredentialDialog({ credential, settings, subscriptions, 
         <Typography color="text.secondary">
           {t('distribution.activatedAt')}: {dateText(row.activated_at)}
         </Typography>
-        {row.activated_at && (
-          <>
-            <FormControlLabel
-              control={<Checkbox checked={permanent} onChange={(e) => setPermanent(e.target.checked)} disabled={readOnly} />}
-              label={t('distribution.states.permanent')}
-            />
-            <TextField
-              type="datetime-local"
-              label={`${t('distribution.expiresAt')} (UTC)`}
-              value={expires}
-              onChange={(e) => setExpires(e.target.value)}
-              disabled={readOnly || permanent}
-              slotProps={{ inputLabel: { shrink: true } }}
-            />
-          </>
-        )}
+        <FormControlLabel
+          control={<Checkbox checked={permanent} onChange={(e) => setPermanent(e.target.checked)} disabled={readOnly} />}
+          label={t('distribution.states.permanent')}
+        />
+        <TextField
+          type="datetime-local"
+          label={`${t('distribution.expiresAt')} (UTC)`}
+          value={expires}
+          onChange={(e) => setExpires(e.target.value)}
+          disabled={readOnly || permanent}
+          slotProps={{ inputLabel: { shrink: true } }}
+          helperText={!row.activated_at ? t('distribution.activateOnRightsEditHint') : undefined}
+        />
         <FormControlLabel
           control={<Checkbox checked={rotate} onChange={(e) => setRotate(e.target.checked)} disabled={readOnly} />}
           label={t('distribution.rotateToken')}
@@ -368,9 +378,19 @@ export default function CredentialDialog({ credential, settings, subscriptions, 
             bgcolor: 'background.default'
           }}
         >
-          <Typography variant="subtitle2" fontWeight={600} sx={{ mb: 1 }}>
-            {t('distribution.credentialProfile')}
-          </Typography>
+          <Stack direction="row" alignItems="center" spacing={1} flexWrap="wrap" useFlexGap sx={{ mb: 1 }}>
+            <Typography variant="subtitle2" fontWeight={600}>
+              {t('distribution.credentialProfile')}
+            </Typography>
+            {stats.suspicious_share && (
+              <Chip
+                size="small"
+                color="warning"
+                label={t('distribution.suspiciousShare')}
+                sx={{ height: 20, fontSize: '0.68rem', fontWeight: 600 }}
+              />
+            )}
+          </Stack>
           <Box
             sx={{
               display: 'grid',
@@ -455,14 +475,6 @@ export default function CredentialDialog({ credential, settings, subscriptions, 
                 <Typography variant="caption" color="text.secondary">
                   {t('distribution.hwidDevices')} ({stats.unique_hwids})
                 </Typography>
-                {stats.suspicious_share && (
-                  <Chip
-                    size="small"
-                    color="warning"
-                    label={t('distribution.suspiciousShare')}
-                    sx={{ height: 20, fontSize: '0.68rem', fontWeight: 600 }}
-                  />
-                )}
               </Stack>
               <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
                 {stats.hwids.map((hw, idx) => {
@@ -472,7 +484,7 @@ export default function CredentialDialog({ credential, settings, subscriptions, 
                       <Chip
                         size="small"
                         variant="outlined"
-                        color={stats.suspicious_share ? "warning" : "default"}
+                        color={stats.suspicious_share ? 'warning' : 'default'}
                         label={`📱 设备 #${idx + 1} (${short}) · ${hw.count}次`}
                         sx={{ height: 22, fontSize: '0.72rem', fontFamily: 'monospace' }}
                       />
@@ -494,13 +506,7 @@ export default function CredentialDialog({ credential, settings, subscriptions, 
                 <Typography fontWeight={600} variant="body2">
                   {v.location || `${v.province || ''} ${v.city || v.country || '—'}`.trim()}
                 </Typography>
-                {v.client && (
-                  <Chip
-                    size="small"
-                    label={v.client}
-                    sx={{ height: 20, fontSize: '0.7rem', fontWeight: 500 }}
-                  />
-                )}
+                {v.client && <Chip size="small" label={v.client} sx={{ height: 20, fontSize: '0.7rem', fontWeight: 500 }} />}
                 {v.hwid && (
                   <Tooltip title={`硬件指纹 (HWID): ${v.hwid}`} arrow>
                     <Chip
@@ -514,7 +520,11 @@ export default function CredentialDialog({ credential, settings, subscriptions, 
               </Stack>
               <VisitResultChip value={v.result} />
             </Stack>
-            <Typography variant="caption" color="text.secondary" sx={{ mt: 0.75, display: 'block', overflowWrap: 'anywhere', fontFamily: 'monospace' }}>
+            <Typography
+              variant="caption"
+              color="text.secondary"
+              sx={{ mt: 0.75, display: 'block', overflowWrap: 'anywhere', fontFamily: 'monospace' }}
+            >
               {v.ip} · {v.ua}
             </Typography>
             <Typography variant="caption" color="text.secondary">

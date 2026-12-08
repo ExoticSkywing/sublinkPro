@@ -19,8 +19,14 @@ export default function CardDialog({ card, onClose, onSaved }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const readOnly = Boolean(card.deleted);
-  const free = card.kind === 'free';
-  const locked = free || card.redemption_count > 0 || Boolean(card.bound_credential_id);
+  const isCycleFree = Boolean(card.cycle);
+  const isUsed = card.redemption_count > 0 || Boolean(card.bound_credential_id);
+  const locked = isCycleFree || isUsed;
+  const planOptions = isCycleFree
+    ? ['free']
+    : card.kind === 'quarter'
+      ? ['free', 'month', 'quarter', 'year', 'permanent']
+      : ['free', 'month', 'year', 'permanent'];
   const submit = async (event) => {
     event.preventDefault();
     if (busy || readOnly) return;
@@ -30,7 +36,7 @@ export default function CardDialog({ card, onClose, onSaved }) {
       const data = { name: name.trim() };
       if (!locked) data.kind = kind;
       // Preserve seconds/timezone when the administrator did not edit the field.
-      if (!free && deadline !== localDate(card.ends_at)) data.ends_at = deadline ? new Date(deadline).toISOString() : null;
+      if (!locked && deadline !== localDate(card.ends_at)) data.ends_at = deadline ? new Date(deadline).toISOString() : null;
       await distributionAPI.updateCard(card.id, data);
       onSaved();
     } catch (err) {
@@ -65,6 +71,11 @@ export default function CardDialog({ card, onClose, onSaved }) {
     >
       <Stack component="form" id="card-edit-form" onSubmit={submit} spacing={3}>
         {readOnly && <Alert severity="info">{t('distribution.deletedCardReadOnly')}</Alert>}
+        {card.kind === 'free' && !isCycleFree && (
+          <Alert severity="info">
+            {card.days > 0 ? t('distribution.freeFixedDaysCardInfo', { days: card.days }) : t('distribution.freeGachaCardInfo')}
+          </Alert>
+        )}
         <TextField
           autoFocus
           required
@@ -79,11 +90,11 @@ export default function CardDialog({ card, onClose, onSaved }) {
           value={kind}
           onChange={(e) => setKind(e.target.value)}
           disabled={locked || readOnly}
-          helperText={!readOnly && locked ? t(free ? 'distribution.freeCardLocked' : 'distribution.usedCardLocked') : undefined}
+          helperText={!readOnly && locked ? t(isCycleFree ? 'distribution.freeCardLocked' : 'distribution.usedCardLocked') : undefined}
         >
-          {(free ? ['free'] : ['quarter', 'year', 'permanent']).map((value) => (
+          {planOptions.map((value) => (
             <MenuItem key={value} value={value}>
-              {t(`distribution.plans.${value}`)}
+              {t(`distribution.plans.${value}`, { defaultValue: value })}
             </MenuItem>
           ))}
         </TextField>
@@ -92,9 +103,19 @@ export default function CardDialog({ card, onClose, onSaved }) {
           type="datetime-local"
           value={deadline}
           onChange={(e) => setDeadline(e.target.value)}
-          disabled={free}
+          disabled={locked}
           slotProps={{ inputLabel: { shrink: true }, input: { readOnly } }}
-          helperText={!readOnly ? t(free ? 'distribution.freeDeadlineLocked' : 'distribution.cardDeadlineHint') : undefined}
+          helperText={
+            !readOnly
+              ? t(
+                  isCycleFree
+                    ? 'distribution.freeDeadlineLocked'
+                    : isUsed
+                      ? 'distribution.usedDeadlineLocked'
+                      : 'distribution.cardDeadlineHint'
+                )
+              : undefined
+          }
         />
         {error && <Alert severity="error">{error}</Alert>}
       </Stack>

@@ -23,9 +23,10 @@ import (
 )
 
 type Store struct {
-	DB  *gorm.DB
-	Key string
-	Now func() time.Time
+	DB       *gorm.DB
+	Key      string
+	Now      func() time.Time
+	RollFree func(drawCount, pityCount int, nextMinFour bool) (days int, tier int, shots []int)
 }
 
 const legacyDefaultAllowedUA = `(?i)^(?:clash|mihomo|shadowrocket|loon|surge|stash|quantumult|sing-box|v2rayng|v2rayn|hiddify|nekobox)(?:[ /\d._-]|$)`
@@ -38,16 +39,33 @@ func (s *Store) Migrate() error {
 	if err := s.DB.AutoMigrate(&Settings{}, &Credential{}, &Region{}, &Card{}, &Redemption{}, &Visit{}, &RegionRequest{}, &AccessGrant{}); err != nil {
 		return err
 	}
-	defaults := Settings{ID: 1, TrialDays: 15, FreeDays: 7, CycleDays: 7, RegionLimit: 2, CycleAnchor: time.Now().UTC().Truncate(24 * time.Hour),
-		AllowedUA:      defaultAllowedUA,
-		ExpiredMessage: "订阅已到期，请前往首页续订"}
+	defaults := Settings{
+		ID:                  1,
+		TrialDays:           15,
+		FreeDays:            7,
+		CycleDays:           7,
+		RegionLimit:         2,
+		FreeMaxCapDays:      10,
+		FreeRenewWindowDays: 3,
+		CycleAnchor:         time.Now().UTC().Truncate(24 * time.Hour),
+		AllowedUA:           defaultAllowedUA,
+		ExpiredMessage:      "订阅已到期，请前往首页续订",
+	}
 	if err := s.DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&defaults).Error; err != nil {
 		return err
 	}
 	// Upgrade only the shipped default. Never broaden an administrator's custom
 	// allowlist or replace any other saved business settings.
-	return s.DB.Model(&Settings{}).Where("id = ? AND allowed_ua IN (?, ?)", 1, legacyDefaultAllowedUA, previousDefaultAllowedUA).
-		UpdateColumn("allowed_ua", defaultAllowedUA).Error
+	if err := s.DB.Model(&Settings{}).Where("id = ? AND allowed_ua IN (?, ?)", 1, legacyDefaultAllowedUA, previousDefaultAllowedUA).
+		UpdateColumn("allowed_ua", defaultAllowedUA).Error; err != nil {
+		return err
+	}
+	if err := s.DB.Model(&Settings{}).Where("id = ? AND (free_max_cap_days IS NULL OR free_max_cap_days <= 0)", 1).
+		UpdateColumn("free_max_cap_days", 10).Error; err != nil {
+		return err
+	}
+	return s.DB.Model(&Settings{}).Where("id = ? AND (free_renew_window_days IS NULL OR free_renew_window_days <= 0)", 1).
+		UpdateColumn("free_renew_window_days", 3).Error
 }
 
 // Lock the singleton before reading business rows. This gives SQLite, MySQL and
@@ -130,11 +148,20 @@ func (s *Store) open(value string) (string, error) {
 func (s *Store) Settings(ctx context.Context) (Settings, error) {
 	var cfg Settings
 	err := s.DB.WithContext(ctx).First(&cfg, 1).Error
+	if err == nil {
+		cfg.IntegrationEnabled = cfg.IntegrationSecret != ""
+	}
 	return cfg, err
 }
 func (s *Store) SaveSettings(ctx context.Context, cfg Settings) error {
 	// Zero means omitted by an older API consumer; preserve the saved limit.
 	if cfg.RegionLimit < 0 || cfg.RegionLimit > 2 {
+		return Invalid
+	}
+	if cfg.FreeMaxCapDays < 0 || cfg.FreeMaxCapDays > 30 || cfg.FreeRenewWindowDays < 0 || cfg.FreeRenewWindowDays > 30 {
+		return Invalid
+	}
+	if cfg.FreeSubscriptionID < 0 || cfg.PaidSubscriptionID < 0 {
 		return Invalid
 	}
 	if cfg.TrialDays < 1 || cfg.TrialDays > 365 || cfg.FreeDays < 1 || cfg.FreeDays > 365 || cfg.CycleDays < 1 || cfg.CycleDays > 365 || cfg.CycleAnchor.IsZero() || len(cfg.AllowedUA) > 2000 || cfg.AllowedUA == "" || len(cfg.ExpiredMessage) > 200 || (cfg.ExpiredMessages == nil && cfg.ExpiredMessage == "") {
@@ -196,9 +223,37 @@ func (s *Store) SaveSettings(ctx context.Context, cfg Settings) error {
 				return err
 			}
 		}
-		updates := map[string]any{"trial_days": cfg.TrialDays, "free_days": cfg.FreeDays, "cycle_days": cfg.CycleDays, "cycle_anchor": cfg.CycleAnchor, "portal_url": cfg.PortalURL, "domain": strings.ToLower(cfg.Domain), "allowed_ua": cfg.AllowedUA, "fallback_subscription_id": cfg.FallbackSubscriptionID}
+		if cfg.FreeSubscriptionID > 0 {
+			if err := subscriptionExists(tx, cfg.FreeSubscriptionID); err != nil {
+				return err
+			}
+		}
+		if cfg.PaidSubscriptionID > 0 {
+			if err := subscriptionExists(tx, cfg.PaidSubscriptionID); err != nil {
+				return err
+			}
+		}
+		updates := map[string]any{
+			"trial_days":               cfg.TrialDays,
+			"free_days":                cfg.FreeDays,
+			"cycle_days":               cfg.CycleDays,
+			"cycle_anchor":             cfg.CycleAnchor,
+			"portal_url":               cfg.PortalURL,
+			"domain":                   strings.ToLower(cfg.Domain),
+			"allowed_ua":               cfg.AllowedUA,
+			"fallback_subscription_id": cfg.FallbackSubscriptionID,
+			"free_subscription_id":     cfg.FreeSubscriptionID,
+			"paid_subscription_id":     cfg.PaidSubscriptionID,
+			"expose_expiry":            cfg.ExposeExpiry,
+		}
 		if cfg.RegionLimit > 0 {
 			updates["region_limit"] = cfg.RegionLimit
+		}
+		if cfg.FreeMaxCapDays > 0 {
+			updates["free_max_cap_days"] = cfg.FreeMaxCapDays
+		}
+		if cfg.FreeRenewWindowDays > 0 {
+			updates["free_renew_window_days"] = cfg.FreeRenewWindowDays
 		}
 		if cfg.ExpiredMessage != "" {
 			updates["expired_message"] = cfg.ExpiredMessage
@@ -213,6 +268,41 @@ func (s *Store) SaveSettings(ctx context.Context, cfg Settings) error {
 		}
 		return tx.Model(&Settings{}).Where("id = ?", 1).Updates(updates).Error
 	})
+}
+
+func (s *Store) RotateIntegrationSecret(ctx context.Context) (string, error) {
+	plain, err := randomSecret()
+	if err != nil {
+		return "", err
+	}
+	sealed, err := s.seal(plain)
+	if err != nil {
+		return "", err
+	}
+	err = s.transaction(ctx, func(tx *gorm.DB) error {
+		return tx.Model(&Settings{}).Where("id = ?", 1).UpdateColumn("integration_secret", sealed).Error
+	})
+	if err != nil {
+		return "", err
+	}
+	return plain, nil
+}
+
+func (s *Store) DisableIntegrationSecret(ctx context.Context) error {
+	return s.transaction(ctx, func(tx *gorm.DB) error {
+		return tx.Model(&Settings{}).Where("id = ?", 1).UpdateColumn("integration_secret", "").Error
+	})
+}
+
+func (s *Store) OpenIntegrationSecret(ctx context.Context) (string, error) {
+	cfg, err := s.Settings(ctx)
+	if err != nil {
+		return "", err
+	}
+	if cfg.IntegrationSecret == "" {
+		return "", Inactive
+	}
+	return s.open(cfg.IntegrationSecret)
 }
 func subscriptionExists(tx *gorm.DB, id int) error {
 	var n int64
@@ -230,16 +320,35 @@ type IssueInput struct {
 	Batch          string `json:"batch"`
 	Count          int    `json:"count"`
 	SubscriptionID int    `json:"subscription_id"`
+	Plan           string `json:"plan"`
 }
 
 func (s *Store) Issue(ctx context.Context, in IssueInput) ([]Credential, error) {
-	if in.Count < 1 || in.Count > 100 || strings.TrimSpace(in.Name) == "" || len(in.Name) > 80 || len(in.Batch) > 100 || in.SubscriptionID < 1 {
+	plan := strings.TrimSpace(in.Plan)
+	if plan == "" {
+		plan = "trial"
+	}
+	if plan != "trial" && plan != "free" {
+		return nil, Invalid
+	}
+	if in.Count < 1 || in.Count > 100 || strings.TrimSpace(in.Name) == "" || len(in.Name) > 80 || len(in.Batch) > 100 || in.SubscriptionID < 0 || (plan != "free" && in.SubscriptionID < 1) {
 		return nil, Invalid
 	}
 	var rows []Credential
 	err := s.transaction(ctx, func(tx *gorm.DB) error {
 		rows = nil
-		if err := subscriptionExists(tx, in.SubscriptionID); err != nil {
+		var cfg Settings
+		if err := tx.First(&cfg, 1).Error; err != nil {
+			return err
+		}
+		subID := in.SubscriptionID
+		if plan == "free" && subID == 0 && cfg.FreeSubscriptionID > 0 {
+			subID = cfg.FreeSubscriptionID
+		}
+		if subID < 1 {
+			return Invalid
+		}
+		if err := subscriptionExists(tx, subID); err != nil {
 			return err
 		}
 		if in.Batch != "" {
@@ -247,7 +356,7 @@ func (s *Store) Issue(ctx context.Context, in IssueInput) ([]Credential, error) 
 				return err
 			}
 			if len(rows) > 0 {
-				if len(rows) != in.Count || rows[0].SubscriptionID != in.SubscriptionID {
+				if len(rows) != in.Count || rows[0].SubscriptionID != subID {
 					return Conflict
 				}
 				for _, row := range rows {
@@ -258,16 +367,16 @@ func (s *Store) Issue(ctx context.Context, in IssueInput) ([]Credential, error) 
 				return nil
 			}
 		}
-		var cfg Settings
-		if err := tx.First(&cfg, 1).Error; err != nil {
-			return err
-		}
 		if in.Batch == "" {
 			v, err := randomSecret()
 			if err != nil {
 				return err
 			}
 			in.Batch = v[:16]
+		}
+		trialDays := cfg.TrialDays
+		if plan == "free" {
+			trialDays = 0
 		}
 		for i := 0; i < in.Count; i++ {
 			token, err := randomSecret()
@@ -282,7 +391,7 @@ func (s *Store) Issue(ctx context.Context, in IssueInput) ([]Credential, error) 
 			if in.Count > 1 {
 				name = fmt.Sprintf("%s-%03d", in.Name, i+1)
 			}
-			row := Credential{Name: name, Batch: in.Batch, SubscriptionID: in.SubscriptionID, Secret: secret, TokenHash: digest(token), Status: "enabled", Plan: "trial", TrialDays: cfg.TrialDays, CreatedAt: s.Now(), UpdatedAt: s.Now()}
+			row := Credential{Name: name, Batch: in.Batch, SubscriptionID: subID, Secret: secret, TokenHash: digest(token), Status: "enabled", Plan: plan, TrialDays: trialDays, CreatedAt: s.Now(), UpdatedAt: s.Now()}
 			if err := tx.Create(&row).Error; err != nil {
 				return err
 			}
@@ -386,9 +495,6 @@ func (s *Store) UpdateCredential(ctx context.Context, id uint, in CredentialPatc
 			}
 		}
 		if in.ExpiresAt != nil || in.Permanent != nil {
-			if c.ActivatedAt == nil {
-				return NotActivated
-			}
 			if in.ExpiresAt != nil {
 				c.ExpiresAt = in.ExpiresAt
 				c.Permanent = false
@@ -400,6 +506,10 @@ func (s *Store) UpdateCredential(ctx context.Context, id uint, in CredentialPatc
 				c.ExpiresAt = nil
 			} else if c.ExpiresAt == nil {
 				return Invalid
+			}
+			if c.ActivatedAt == nil {
+				now := s.Now().UTC()
+				c.ActivatedAt = &now
 			}
 			c.Plan = "manual"
 		}

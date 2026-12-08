@@ -47,7 +47,7 @@ export default function CardConfirmDialog({ cards, reissue = false, onClose, onD
     >
       <Typography>{t(reissue ? 'distribution.reissueFreeHint' : 'distribution.deleteCardsHint')}</Typography>
       {!reissue && <Typography sx={{ overflowWrap: 'anywhere' }}>{cards.map((r) => `${r.name} (#${r.id})`).join('、')}</Typography>}
-      {!reissue && cards.some((r) => r.kind === 'free') && <Alert severity="info">{t('distribution.deleteFreeHint')}</Alert>}
+      {!reissue && cards.some((r) => r.kind === 'free' && r.cycle) && <Alert severity="info">{t('distribution.deleteFreeHint')}</Alert>}
       {error && <Alert severity="error">{error}</Alert>}
     </BusinessDialog>
   );

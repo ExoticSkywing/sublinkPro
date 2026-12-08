@@ -23,7 +23,9 @@ export const distributionAPI = {
   pendingRegions: (signal) => request.get(`${root}/region-requests`, { params: { status: 'pending', page: 1, size: 1 }, signal }),
   visitStats: (params) => request.get(`${root}/visits/stats`, { params }),
   settings: () => request.get(`${root}/settings`),
-  saveSettings: (data) => request.put(`${root}/settings`, data)
+  saveSettings: (data) => request.put(`${root}/settings`, data),
+  rotateIntegrationSecret: () => request.post(`${root}/settings/integration-secret`),
+  disableIntegrationSecret: () => request.delete(`${root}/settings/integration-secret`)
 };
 
 // Public requests never attach the administrator's JWT and cannot log them out.

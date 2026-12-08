@@ -138,7 +138,7 @@ func TestCardManagementValidationAndAtomicBatchDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blank, badKind := " ", "free"
+	blank, badKind := " ", "weekly"
 	past, _ := json.Marshal(now.Add(-time.Hour))
 	for _, patch := range []CardPatch{{}, {Name: &blank}, {Kind: &badKind}, {EndsAt: past}, {EndsAt: json.RawMessage(`"bad date"`)}} {
 		if err := s.UpdateCard(ctx, rows[0].ID, patch); err != Invalid {

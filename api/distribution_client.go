@@ -6,12 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"mime"
 	"net/http"
 	"path"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"sublink/config"
 	"sublink/models"
@@ -23,6 +27,147 @@ import (
 	"github.com/gin-gonic/gin"
 	"gopkg.in/yaml.v3"
 )
+
+const (
+	distributionCredRateMaxEntries  = 20000
+	distributionCredWindow1m        = time.Minute
+	distributionCredLimit1m         = 6
+	distributionCredWindow10m       = 10 * time.Minute
+	distributionCredLimit10m        = 12
+	distributionCredWindow24h       = 24 * time.Hour
+	distributionCredLimit24h        = 30
+	distributionIntervalPaidHours   = 12
+	distributionIntervalFreeHours   = 6
+	distributionIntervalNoticeHours = 2
+)
+
+type distributionCredRateEvent struct {
+	at  time.Time
+	seq uint64
+}
+
+type distributionCredRateBucket struct {
+	events []distributionCredRateEvent
+}
+
+type distributionCredLimiter struct {
+	mu      sync.Mutex
+	entries map[string]*distributionCredRateBucket
+	cleanAt time.Time
+	nextSeq uint64
+}
+
+var distributionCredentialRate = &distributionCredLimiter{
+	entries: make(map[string]*distributionCredRateBucket),
+}
+
+func (l *distributionCredLimiter) Acquire(key string, now time.Time) (uint64, int, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if now.After(l.cleanAt) || len(l.entries) >= distributionCredRateMaxEntries {
+		for k, bucket := range l.entries {
+			kept := bucket.events[:0]
+			for _, ev := range bucket.events {
+				if now.Sub(ev.at) < distributionCredWindow24h {
+					kept = append(kept, ev)
+				}
+			}
+			if len(kept) == 0 {
+				delete(l.entries, k)
+			} else {
+				bucket.events = kept
+			}
+		}
+		l.cleanAt = now.Add(time.Minute)
+	}
+
+	bucket, exists := l.entries[key]
+	if !exists && len(l.entries) >= distributionCredRateMaxEntries {
+		return 0, 60, false
+	}
+
+	if exists {
+		kept := bucket.events[:0]
+		for _, ev := range bucket.events {
+			if now.Sub(ev.at) < distributionCredWindow24h {
+				kept = append(kept, ev)
+			}
+		}
+		bucket.events = kept
+
+		windows := []struct {
+			dur   time.Duration
+			limit int
+		}{
+			{distributionCredWindow1m, distributionCredLimit1m},
+			{distributionCredWindow10m, distributionCredLimit10m},
+			{distributionCredWindow24h, distributionCredLimit24h},
+		}
+		maxRetry := 0
+		for _, w := range windows {
+			var inWindow []time.Time
+			for _, ev := range bucket.events {
+				if now.Sub(ev.at) < w.dur {
+					inWindow = append(inWindow, ev.at)
+				}
+			}
+			if len(inWindow) >= w.limit {
+				sort.Slice(inWindow, func(i, j int) bool { return inWindow[i].Before(inWindow[j]) })
+				oldest := inWindow[len(inWindow)-w.limit]
+				wait := oldest.Add(w.dur).Sub(now)
+				sec := int(math.Ceil(wait.Seconds()))
+				if sec < 1 {
+					sec = 1
+				}
+				if sec > maxRetry {
+					maxRetry = sec
+				}
+			}
+		}
+		if maxRetry > 0 {
+			return 0, maxRetry, false
+		}
+	}
+
+	l.nextSeq++
+	seq := l.nextSeq
+	if !exists {
+		bucket = &distributionCredRateBucket{}
+		l.entries[key] = bucket
+	}
+	bucket.events = append(bucket.events, distributionCredRateEvent{at: now, seq: seq})
+	return seq, 0, true
+}
+
+func (l *distributionCredLimiter) Release(key string, seq uint64) {
+	if seq == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	bucket, exists := l.entries[key]
+	if !exists {
+		return
+	}
+	for i := len(bucket.events) - 1; i >= 0; i-- {
+		if bucket.events[i].seq == seq {
+			bucket.events = append(bucket.events[:i], bucket.events[i+1:]...)
+			break
+		}
+	}
+	if len(bucket.events) == 0 {
+		delete(l.entries, key)
+	}
+}
+
+func (l *distributionCredLimiter) Reset() {
+	l.mu.Lock()
+	l.entries = make(map[string]*distributionCredRateBucket)
+	l.cleanAt = time.Time{}
+	l.nextSeq = 0
+	l.mu.Unlock()
+}
 
 // Buffer before activation and perform a final authorization check before any
 // resource bytes leave the process. An error, empty conversion or oversized
@@ -67,6 +212,74 @@ func distributionPortal(cfg distribution.Settings) string {
 		return cfg.PortalURL
 	}
 	return strings.TrimRight(config.GetWebBasePath(), "/") + "/"
+}
+
+func distributionPortalFullURL(c *gin.Context, cfg distribution.Settings) string {
+	portal := distributionPortal(cfg)
+	if strings.HasPrefix(portal, "/") {
+		scheme := "https"
+		if c.Request != nil && c.Request.TLS == nil && strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "http") {
+			scheme = "http"
+		}
+		host := ""
+		if c.Request != nil {
+			host = c.Request.Host
+		}
+		if host == "" && cfg.Domain != "" {
+			host = cfg.Domain
+		}
+		if host == "" {
+			return ""
+		}
+		portal = scheme + "://" + host + portal
+	}
+	if !strings.HasPrefix(portal, "http://") && !strings.HasPrefix(portal, "https://") {
+		return ""
+	}
+	if idx := strings.IndexByte(portal, '#'); idx >= 0 {
+		portal = portal[:idx]
+	}
+	return portal
+}
+
+func setDistributionWebPageURL(c *gin.Context, cfg distribution.Settings, cred *distribution.Credential, token string) {
+	if cred == nil || cred.Status == "revoked" || token == "" {
+		return
+	}
+	portal := distributionPortalFullURL(c, cfg)
+	if portal == "" {
+		return
+	}
+	c.Header("profile-web-page-url", portal+"#token="+token)
+}
+
+func distributionUpdateIntervalHours(cred distribution.Credential, now time.Time) int {
+	if cred.Permanent {
+		return distributionIntervalPaidHours
+	}
+	if cred.Plan == "free" {
+		return distributionIntervalFreeHours
+	}
+	if cred.ExpiresAt != nil {
+		if cred.ExpiresAt.Sub(now) <= 48*time.Hour {
+			return distributionIntervalFreeHours
+		}
+		return distributionIntervalPaidHours
+	}
+	if cred.ActivatedAt == nil && cred.TrialDays > 0 && time.Duration(cred.TrialDays)*24*time.Hour <= 48*time.Hour {
+		return distributionIntervalFreeHours
+	}
+	return distributionIntervalPaidHours
+}
+
+func distributionExpiryUserinfo(cred distribution.Credential) string {
+	if cred.Permanent {
+		return "upload=0; download=0; total=0"
+	}
+	if cred.ExpiresAt != nil {
+		return "upload=0; download=0; total=0; expire=" + strconv.FormatInt(cred.ExpiresAt.Unix(), 10)
+	}
+	return ""
 }
 func distributionClientType(c *gin.Context) string {
 	if c.Query("client") != "" {
@@ -120,10 +333,13 @@ func distributionPrepared(c *gin.Context, client string, subscriptionID int) (pr
 	prepared.Subscription.UpdateInterval = 24
 	return prepared, true
 }
-func distributionNotice(c *gin.Context, cfg distribution.Settings, client, name, message string, expired bool) {
-	portal := distributionPortal(cfg)
-	if strings.HasPrefix(portal, "/") {
-		portal = "https://" + c.Request.Host + portal
+func distributionNotice(c *gin.Context, cfg distribution.Settings, client, name, message string, expired bool, cred *distribution.Credential, token string) bool {
+	portal := distributionPortalFullURL(c, cfg)
+	if portal == "" {
+		portal = distributionPortal(cfg)
+		if strings.HasPrefix(portal, "/") {
+			portal = "https://" + c.Request.Host + portal
+		}
 	}
 	// Each built-in sentence and the portal occupy their own notice node, so
 	// narrow client cards do not hide the recovery action behind a long label.
@@ -169,12 +385,12 @@ func distributionNotice(c *gin.Context, cfg distribution.Settings, client, name,
 			}
 		}
 	}
-	prepared.Subscription.UpdateInterval = 24
+	prepared.Subscription.UpdateInterval = distributionIntervalNoticeHours
 	buffer := renderDistribution(c, prepared)
-	body, err := distributionBodyPolicy(c, buffer.body.Bytes(), client, cfg)
+	body, err := distributionBodyPolicyWithInterval(c, buffer.body.Bytes(), client, cfg, distributionIntervalNoticeHours)
 	if err != nil || buffer.failed || buffer.status != http.StatusOK {
 		c.String(http.StatusServiceUnavailable, "Subscription notice generation failed; please retry")
-		return
+		return false
 	}
 	for key, values := range buffer.headers {
 		for _, value := range values {
@@ -182,8 +398,16 @@ func distributionNotice(c *gin.Context, cfg distribution.Settings, client, name,
 		}
 	}
 	c.Header("Cache-Control", "no-store, private")
-	c.Header("profile-update-interval", "24")
+	c.Header("Referrer-Policy", "no-referrer")
+	c.Header("profile-update-interval", strconv.Itoa(distributionIntervalNoticeHours))
+	setDistributionWebPageURL(c, cfg, cred, token)
+	if cfg.ExposeExpiry && expired && cred != nil {
+		if userinfo := distributionExpiryUserinfo(*cred); userinfo != "" {
+			c.Header("subscription-userinfo", userinfo)
+		}
+	}
 	_, _ = c.Writer.Write(body)
+	return true
 }
 
 // Errors belong in notice nodes, never in the profile's persistent identity.
@@ -219,6 +443,13 @@ func renderDistribution(c *gin.Context, prepared preparedClientResponse) *distri
 }
 
 func distributionBodyPolicy(c *gin.Context, body []byte, client string, cfg distribution.Settings) ([]byte, error) {
+	return distributionBodyPolicyWithInterval(c, body, client, cfg, 24)
+}
+
+func distributionBodyPolicyWithInterval(c *gin.Context, body []byte, client string, cfg distribution.Settings, intervalHours int) ([]byte, error) {
+	if intervalHours <= 0 {
+		intervalHours = 24
+	}
 	body, err := distributionDirectRule(body, client, cfg.Domain)
 	if err != nil {
 		return nil, err
@@ -229,7 +460,7 @@ func distributionBodyPolicy(c *gin.Context, body []byte, client string, cfg dist
 		if cfg.Domain != "" {
 			origin = "https://" + cfg.Domain
 		}
-		managed := "#!MANAGED-CONFIG " + origin + c.Request.URL.RequestURI() + " interval=86400 strict=false"
+		managed := fmt.Sprintf("#!MANAGED-CONFIG %s%s interval=%d strict=false", origin, c.Request.URL.RequestURI(), intervalHours*3600)
 		body = []byte(managed + "\n" + regexp.MustCompile(`(?im)^#!MANAGED-CONFIG[^\r\n]*[\r\n]*`).ReplaceAllString(string(body), ""))
 	}
 	return body, nil
@@ -294,9 +525,30 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 		return
 	}
 	if credentialErr != nil {
-		distributionNotice(c, cfg, client, "订阅", "无效的订阅链接", false)
+		_ = distributionNotice(c, cfg, client, "订阅", "无效的订阅链接", false, nil, "")
 		return
 	}
+	parsedToken, _ := distribution.ParseToken(c.Param("token"))
+	now := time.Now()
+	if store.Now != nil {
+		now = store.Now()
+	}
+	rateKey := cred.TokenHash
+	if rateKey == "" {
+		rateKey = strconv.FormatUint(uint64(cred.ID), 10)
+	}
+	rateSeq, retryAfter, allowed := distributionCredentialRate.Acquire(rateKey, now)
+	if !allowed {
+		c.Header("Retry-After", strconv.Itoa(retryAfter))
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"code": 429, "i18nKey": "distribution.errors.too_frequent", "msg": "too_frequent"})
+		return
+	}
+	keepQuota := false
+	defer func() {
+		if !keepQuota {
+			distributionCredentialRate.Release(rateKey, rateSeq)
+		}
+	}()
 	var location geoip.CityLocation
 	var geoErr error
 	if cred.Status == "enabled" {
@@ -317,7 +569,7 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 	}()
 	decision, err := store.Check(c.Request.Context(), c.Param("token"), city, c.ClientIP())
 	if err != nil {
-		distributionNotice(c, cfg, client, "订阅", "无效的订阅链接", false)
+		keepQuota = distributionNotice(c, cfg, client, "订阅", "无效的订阅链接", false, nil, "")
 		return
 	}
 	credentialID = decision.Credential.ID
@@ -326,7 +578,8 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 	}
 	if decision.Result != "allowed" {
 		result = decision.Result
-		distributionNotice(c, cfg, client, decision.Credential.Name, distributionDecisionMessage(result, city, cfg), result == "expired")
+		noticeCred := decision.Credential
+		keepQuota = distributionNotice(c, cfg, client, decision.Credential.Name, distributionDecisionMessage(result, city, cfg), result == "expired", &noticeCred, parsedToken)
 		return
 	}
 	prepared, ok := distributionPrepared(c, client, decision.Credential.SubscriptionID)
@@ -334,13 +587,18 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 		c.String(http.StatusServiceUnavailable, "Subscription resources unavailable")
 		return
 	}
+	intervalHours := distributionUpdateIntervalHours(decision.Credential, now)
+	prepared.Subscription.UpdateInterval = intervalHours
+	if cfg.ExposeExpiry {
+		prepared.Subscription.RefreshUsageOnRequest = false
+	}
 	setDistributionName(&prepared, decision.Credential.Name)
 	buffer := renderDistribution(c, prepared)
 	if buffer.failed || buffer.status != http.StatusOK || !validDistributionOutput(buffer.body.Bytes(), client) {
 		c.String(http.StatusServiceUnavailable, "Subscription generation failed; please retry")
 		return
 	}
-	body, err := distributionBodyPolicy(c, buffer.body.Bytes(), client, cfg)
+	body, err := distributionBodyPolicyWithInterval(c, buffer.body.Bytes(), client, cfg, intervalHours)
 	if err != nil {
 		c.String(http.StatusServiceUnavailable, "Subscription generation failed; please retry")
 		return
@@ -352,8 +610,16 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 	}
 	if decision.Result != "allowed" {
 		result = decision.Result
-		distributionNotice(c, cfg, client, decision.Credential.Name, distributionDecisionMessage(result, city, cfg), result == "expired")
+		noticeCred := decision.Credential
+		keepQuota = distributionNotice(c, cfg, client, decision.Credential.Name, distributionDecisionMessage(result, city, cfg), result == "expired", &noticeCred, parsedToken)
 		return
+	}
+	if finalInterval := distributionUpdateIntervalHours(decision.Credential, now); finalInterval != intervalHours {
+		updatedBody, policyErr := distributionBodyPolicyWithInterval(c, buffer.body.Bytes(), client, cfg, finalInterval)
+		if policyErr == nil {
+			body = updatedBody
+			intervalHours = finalInterval
+		}
 	}
 	for key, values := range buffer.headers {
 		for _, value := range values {
@@ -362,8 +628,14 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 	}
 	c.Header("Cache-Control", "no-store, private")
 	c.Header("Referrer-Policy", "no-referrer")
-	c.Header("profile-update-interval", "24")
-	if prepared.Subscription.RefreshUsageOnRequest {
+	c.Header("profile-update-interval", strconv.Itoa(intervalHours))
+	setDistributionWebPageURL(c, cfg, &decision.Credential, parsedToken)
+	if cfg.ExposeExpiry {
+		c.Writer.Header().Del("subscription-userinfo")
+		if userinfo := distributionExpiryUserinfo(decision.Credential); userinfo != "" {
+			c.Header("subscription-userinfo", userinfo)
+		}
+	} else if prepared.Subscription.RefreshUsageOnRequest {
 		// Traffic follows the resource pool; expiry belongs to this recipient,
 		// not the airport. Never recreate a header when usage display is off.
 		usage := regexp.MustCompile(`(?:^|;\s*)expire=\d+`).ReplaceAllString(c.Writer.Header().Get("subscription-userinfo"), "")
@@ -378,6 +650,7 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 		result = "allowed"
 	}
 	_, _ = c.Writer.Write(body)
+	keepQuota = true
 }
 
 func validDistributionOutput(body []byte, client string) bool {
@@ -456,6 +729,51 @@ func distributionDirectRule(body []byte, client, domain string) ([]byte, error) 
 			text += "\n[Rule]\n" + rule
 		}
 		return []byte(text), nil
+	case "sing-box", "singbox":
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.UseNumber()
+		var cfg map[string]any
+		if err := dec.Decode(&cfg); err != nil {
+			return nil, err
+		}
+		if cfg == nil {
+			return body, nil
+		}
+		outbounds, _ := cfg["outbounds"].([]any)
+		directTag := ""
+		for _, item := range outbounds {
+			outbound, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			kind, _ := outbound["type"].(string)
+			tag, _ := outbound["tag"].(string)
+			if kind == "direct" && strings.TrimSpace(tag) != "" {
+				directTag = tag
+				break
+			}
+		}
+		if directTag == "" {
+			return body, nil
+		}
+		var route map[string]any
+		if existing, exists := cfg["route"]; exists && existing != nil {
+			var ok bool
+			route, ok = existing.(map[string]any)
+			if !ok {
+				return body, nil
+			}
+		} else {
+			route = make(map[string]any)
+		}
+		rules, _ := route["rules"].([]any)
+		rule := map[string]any{
+			"domain":   []string{domain},
+			"outbound": directTag,
+		}
+		route["rules"] = append([]any{rule}, rules...)
+		cfg["route"] = route
+		return json.Marshal(cfg)
 	default:
 		return body, nil // node-only formats cannot express routing policy
 	}

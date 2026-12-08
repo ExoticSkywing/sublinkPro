@@ -69,6 +69,20 @@ import { useRegionRequests } from './RegionRequestContext';
 const resources = ['credentials', 'cards', 'region-requests', 'redemptions', 'visits', 'settings'];
 const tabKeys = ['credentials', 'cards', 'regionApplications', 'redemptions', 'visits', 'settings'];
 
+function formatRedemptionReward(row, t) {
+  if (row.gacha_tier > 0) {
+    return row.capped
+      ? t('distribution.redemptionGachaCapped', { tier: row.gacha_tier, days: row.granted_days ?? 0 })
+      : t('distribution.redemptionGacha', { tier: row.gacha_tier, days: row.granted_days ?? 0 });
+  }
+  if (row.granted_days > 0 || row.capped) {
+    return row.capped
+      ? t('distribution.redemptionDaysCapped', { days: row.granted_days ?? 0 })
+      : t('distribution.redemptionDays', { days: row.granted_days });
+  }
+  return '';
+}
+
 export default function DistributionManagement() {
   const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -119,9 +133,12 @@ export default function DistributionManagement() {
   }, [t]);
   useEffect(() => {
     if (resources[tab] === 'visits') {
-      distributionAPI.visitStats().then((res) => {
-        setVisitStats(res.data);
-      }).catch(() => {});
+      distributionAPI
+        .visitStats()
+        .then((res) => {
+          setVisitStats(res.data);
+        })
+        .catch(() => {});
     }
   }, [tab, revision]);
 
@@ -840,6 +857,11 @@ export default function DistributionManagement() {
                             </TableCell>
                             <TableCell>
                               <StatusChip value={credentialState(r)} />
+                              {r.plan && (
+                                <Typography variant="caption" display="block" color="text.secondary" sx={{ mt: 0.5 }}>
+                                  {t(`distribution.plans.${r.plan}`, { defaultValue: r.plan })}
+                                </Typography>
+                              )}
                             </TableCell>
                             <TableCell>{subscriptions.find((s) => s.ID === r.subscription_id)?.Name || `#${r.subscription_id}`}</TableCell>
                             <TableCell>{r.permanent ? t('distribution.states.permanent') : dateText(r.expires_at)}</TableCell>
@@ -891,7 +913,18 @@ export default function DistributionManagement() {
                                 #{r.id} · {r.batch}
                               </Typography>
                             </TableCell>
-                            <TableCell>{t(`distribution.plans.${r.kind}`)}</TableCell>
+                            <TableCell>
+                              <Typography variant="body2">{t(`distribution.plans.${r.kind}`, { defaultValue: r.kind })}</Typography>
+                              {r.kind === 'free' && (
+                                <Typography variant="caption" display="block" color="text.secondary">
+                                  {r.cycle
+                                    ? t('distribution.freeCycleTag')
+                                    : r.days > 0
+                                      ? t('distribution.freeFixedDaysTag', { days: r.days })
+                                      : t('distribution.freeGachaTag')}
+                                </Typography>
+                              )}
+                            </TableCell>
                             <TableCell>
                               <StatusChip value={r.enabled ? 'enabled' : 'disabled'} />
                             </TableCell>
@@ -1019,10 +1052,17 @@ export default function DistributionManagement() {
                                 }
                               />
                             </TableCell>
-                            <TableCell>{t(`distribution.plans.${r.kind}`)}</TableCell>
+                            <TableCell>
+                              <Typography variant="body2">{t(`distribution.plans.${r.kind}`, { defaultValue: r.kind })}</Typography>
+                              {formatRedemptionReward(r, t) && (
+                                <Typography variant="caption" display="block" color="text.secondary">
+                                  {formatRedemptionReward(r, t)}
+                                </Typography>
+                              )}
+                            </TableCell>
                             <TableCell>{dateText(r.before)}</TableCell>
                             <TableCell>{r.permanent ? t('distribution.states.permanent') : dateText(r.after)}</TableCell>
-                            <TableCell>{r.source}</TableCell>
+                            <TableCell>{t(`distribution.sources.${r.source}`, { defaultValue: r.source })}</TableCell>
                             <TableCell>{dateText(r.created_at)}</TableCell>
                           </>
                         )}
@@ -1118,6 +1158,7 @@ export default function DistributionManagement() {
       {issue && (
         <IssueDialog
           kind={resources[tab]}
+          settings={settings}
           subscriptions={subscriptions}
           onClose={() => setIssue(false)}
           onCreated={(rows) => {

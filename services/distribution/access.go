@@ -188,16 +188,18 @@ func (s *Store) RecordVisit(ctx context.Context, v Visit) error {
 }
 
 type PublicStatus struct {
-	ID          uint            `json:"id"`
-	Status      string          `json:"status"`
-	Plan        string          `json:"plan"`
-	ActivatedAt *time.Time      `json:"activated_at"`
-	ExpiresAt   *time.Time      `json:"expires_at"`
-	Permanent   bool            `json:"permanent"`
-	Regions     []Region        `json:"regions"`
-	RegionLimit int             `json:"region_limit"`
-	Candidates  []Visit         `json:"candidates"`
-	Requests    []RegionRequest `json:"requests"`
+	ID                  uint            `json:"id"`
+	Status              string          `json:"status"`
+	Plan                string          `json:"plan"`
+	ActivatedAt         *time.Time      `json:"activated_at"`
+	ExpiresAt           *time.Time      `json:"expires_at"`
+	Permanent           bool            `json:"permanent"`
+	Regions             []Region        `json:"regions"`
+	RegionLimit         int             `json:"region_limit"`
+	FreeMaxCapDays      int             `json:"free_max_cap_days"`
+	FreeRenewWindowDays int             `json:"free_renew_window_days"`
+	Candidates          []Visit         `json:"candidates"`
+	Requests            []RegionRequest `json:"requests"`
 }
 
 func (s *Store) PublicStatus(ctx context.Context, token string) (PublicStatus, error) {
@@ -212,6 +214,7 @@ func (s *Store) PublicStatus(ctx context.Context, token string) (PublicStatus, e
 		return out, err
 	}
 	out.RegionLimit = cfg.RegionLimit
+	out.FreeMaxCapDays, out.FreeRenewWindowDays = freePolicyBounds(cfg)
 	if err := tx.Where("credential_id = ?", c.ID).Order("id").Find(&out.Regions).Error; err != nil {
 		return out, err
 	}

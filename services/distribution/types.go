@@ -20,6 +20,13 @@ type Settings struct {
 	Domain                 string    `json:"domain"`
 	AllowedUA              string    `json:"allowed_ua"`
 	FallbackSubscriptionID int       `json:"fallback_subscription_id"`
+	FreeSubscriptionID     int       `json:"free_subscription_id"`
+	PaidSubscriptionID     int       `json:"paid_subscription_id"`
+	FreeMaxCapDays         int       `gorm:"not null;default:10" json:"free_max_cap_days"`
+	FreeRenewWindowDays    int       `gorm:"not null;default:3" json:"free_renew_window_days"`
+	ExposeExpiry           bool      `gorm:"not null;default:false" json:"expose_expiry"`
+	IntegrationSecret      string    `gorm:"type:text" json:"-"`
+	IntegrationEnabled     bool      `gorm:"-" json:"integration_enabled"`
 	ExpiredMessage         string    `json:"expired_message"`
 	ExpiredMessages        []string  `gorm:"serializer:json;type:text" json:"expired_messages"`
 }
@@ -27,29 +34,32 @@ type Settings struct {
 func (Settings) TableName() string { return "distribution_settings" }
 
 type Credential struct {
-	ID             uint       `gorm:"primaryKey" json:"id"`
-	Name           string     `gorm:"size:100" json:"name"`
-	Batch          string     `gorm:"size:100;index" json:"batch"`
-	SubscriptionID int        `gorm:"index" json:"subscription_id"`
-	Secret         string     `gorm:"type:text" json:"-"`
-	TokenHash      string     `gorm:"size:64;uniqueIndex" json:"-"`
-	Token          string     `gorm:"-" json:"token,omitempty"`
-	Status         string     `gorm:"size:20;index" json:"status"`
-	Plan           string     `gorm:"size:20" json:"plan"`
-	TrialDays      int        `json:"trial_days"`
-	ActivatedAt    *time.Time `json:"activated_at"`
-	ExpiresAt      *time.Time `json:"expires_at"`
-	Permanent      bool       `json:"permanent"`
-	LastAccessAt   *time.Time `json:"last_access_at"`
-	AccessCount    int64      `json:"access_count"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	Regions        []Region   `gorm:"-" json:"regions,omitempty"`
+	ID              uint       `gorm:"primaryKey" json:"id"`
+	Name            string     `gorm:"size:100" json:"name"`
+	Batch           string     `gorm:"size:100;index" json:"batch"`
+	SubscriptionID  int        `gorm:"index" json:"subscription_id"`
+	Secret          string     `gorm:"type:text" json:"-"`
+	TokenHash       string     `gorm:"size:64;uniqueIndex" json:"-"`
+	Token           string     `gorm:"-" json:"token,omitempty"`
+	Status          string     `gorm:"size:20;index" json:"status"`
+	Plan            string     `gorm:"size:20" json:"plan"`
+	TrialDays       int        `json:"trial_days"`
+	ActivatedAt     *time.Time `json:"activated_at"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+	Permanent       bool       `json:"permanent"`
+	LastAccessAt    *time.Time `json:"last_access_at"`
+	AccessCount     int64      `json:"access_count"`
+	FreeDrawCount   int        `gorm:"not null;default:0" json:"free_draw_count"`
+	FreePityCount   int        `gorm:"not null;default:0" json:"free_pity_count"`
+	FreeNextMinFour bool       `gorm:"not null;default:false" json:"-"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	Regions         []Region   `gorm:"-" json:"regions,omitempty"`
 }
 
 func (Credential) TableName() string { return "distribution_credentials" }
 func (c Credential) Active(now time.Time) bool {
-	return c.Status == "enabled" && (c.ActivatedAt == nil || c.Permanent || (c.ExpiresAt != nil && now.Before(*c.ExpiresAt)))
+	return c.Status == "enabled" && ((c.ActivatedAt == nil && c.TrialDays > 0) || c.Permanent || (c.ExpiresAt != nil && now.Before(*c.ExpiresAt)))
 }
 
 type City struct {
@@ -99,6 +109,10 @@ type Redemption struct {
 	Before       *time.Time `json:"before"`
 	After        *time.Time `json:"after"`
 	Permanent    bool       `json:"permanent"`
+	GrantedDays  int        `json:"granted_days"`
+	GachaTier    int        `json:"gacha_tier,omitempty"`
+	GachaShots   []int      `gorm:"serializer:json;type:text" json:"gacha_shots,omitempty"`
+	Capped       bool       `json:"capped"`
 	Source       string     `gorm:"size:20" json:"source"`
 	CreatedAt    time.Time  `json:"created_at"`
 	// Response-only: an idempotent retry did not grant another benefit.
@@ -158,6 +172,7 @@ const (
 	Conflict            Problem = "conflict"
 	TooFrequent         Problem = "too_frequent"
 	RegionLimitConflict Problem = "region_limit_conflict"
+	FreeWindowNotOpen   Problem = "free_window_not_open"
 )
 
 // AccessGrant is a short-lived, administrator-approved exception for a

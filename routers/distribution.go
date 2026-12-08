@@ -10,6 +10,8 @@ func Distribution(r *gin.Engine) {
 	admin := r.Group("/api/v1/distribution", api.DistributionPrivateHeaders, middlewares.AuthToken)
 	admin.GET("/settings", api.DistributionSettings)
 	admin.PUT("/settings", api.DistributionSaveSettings)
+	admin.POST("/settings/integration-secret", api.DistributionRotateIntegrationSecret)
+	admin.DELETE("/settings/integration-secret", api.DistributionDisableIntegrationSecret)
 	admin.GET("/credentials", api.DistributionCredentials)
 	admin.POST("/credentials/search", api.DistributionSearchCredentials)
 	admin.GET("/credentials/:id", api.DistributionCredential)
@@ -42,6 +44,9 @@ func Distribution(r *gin.Engine) {
 	public.POST("/status", api.DistributionStatus)
 	public.POST("/redeem", api.DistributionRedeem)
 	public.POST("/region-requests", api.DistributionApply)
+	integration := r.Group("/api/v1/integration/distribution", api.DistributionPrivateHeaders, api.DistributionIntegrationAuth)
+	integration.POST("/eligibility", api.DistributionIntegrationEligibility)
+	integration.POST("/redeem", api.DistributionIntegrationRedeem)
 	r.GET("/d/:token", api.DistributionPublicHeaders, api.DistributionClient)
 	r.HEAD("/d/:token", api.DistributionPublicHeaders, api.DistributionClient)
 }

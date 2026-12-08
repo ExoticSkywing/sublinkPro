@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"sublink/services/geoip"
 	"sublink/utils"
@@ -304,12 +305,17 @@ func (s *Store) VisitStats(ctx context.Context, credentialID uint) (VisitStats, 
 	ipISPMap := make(map[string]string)
 
 	hwidCounts := make(map[string]int64)
+	since24h := s.Now().UTC().Add(-24 * time.Hour)
+	recentClients := make(map[string]struct{})
+	var recentAllowedCount int
+	var recentAllowedCN []Visit
 	for _, v := range visits {
 		stats.Results[v.Result]++
 		if v.HWID != "" {
 			hwidCounts[v.HWID]++
 		}
-		if v.Result == "allowed" || v.Result == "emergency_allowed" {
+		isAllowed := v.Result == "allowed" || v.Result == "emergency_allowed"
+		if isAllowed {
 			stats.AllowedVisits++
 		} else {
 			stats.DeniedVisits++
@@ -317,6 +323,18 @@ func (s *Store) VisitStats(ctx context.Context, credentialID uint) (VisitStats, 
 
 		client := utils.ParseClientFromUA(v.UA)
 		clientCounts[client]++
+
+		if !v.CreatedAt.Before(since24h) {
+			if strings.TrimSpace(v.UA) != "" {
+				recentClients[client] = struct{}{}
+			}
+			if isAllowed {
+				recentAllowedCount++
+			}
+			if v.Result == "allowed" && v.Country == "CN" && v.CityKey != "" {
+				recentAllowedCN = append(recentAllowedCN, v)
+			}
+		}
 
 		if v.Country == "CN" {
 			stats.DomesticVisits++
@@ -383,8 +401,21 @@ func (s *Store) VisitStats(ctx context.Context, credentialID uint) (VisitStats, 
 	sort.Slice(stats.HWIDs, func(i, j int) bool {
 		return stats.HWIDs[i].Count > stats.HWIDs[j].Count
 	})
-	if credentialID > 0 && stats.UniqueHWIDs > 2 {
-		stats.SuspiciousShare = true
+	if credentialID > 0 {
+		if stats.UniqueHWIDs > 2 || len(recentClients) >= 5 || recentAllowedCount >= 20 {
+			stats.SuspiciousShare = true
+		} else if len(recentAllowedCN) >= 2 {
+			sort.Slice(recentAllowedCN, func(i, j int) bool {
+				return recentAllowedCN[i].CreatedAt.Before(recentAllowedCN[j].CreatedAt)
+			})
+			for i := 1; i < len(recentAllowedCN); i++ {
+				if recentAllowedCN[i].CityKey != recentAllowedCN[i-1].CityKey &&
+					recentAllowedCN[i].CreatedAt.Sub(recentAllowedCN[i-1].CreatedAt) <= time.Hour {
+					stats.SuspiciousShare = true
+					break
+				}
+			}
+		}
 	}
 
 	return stats, nil

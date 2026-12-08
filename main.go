@@ -417,6 +417,7 @@ func Run() {
 	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{Skip: func(c *gin.Context) bool {
 		return strings.HasPrefix(c.Request.URL.Path, "/d/")
 	}}), gin.Recovery())
+	r.RemoteIPHeaders = []string{"X-Real-IP", "X-Forwarded-For"}
 	trustedProxies := cfg.TrustedProxies
 	if len(trustedProxies) == 0 {
 		trustedProxies = nil
