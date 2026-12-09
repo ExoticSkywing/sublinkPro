@@ -253,6 +253,26 @@ func (s *SubscriptionShare) Find() error {
 	return database.DB.First(s, s.ID).Error
 }
 
+// GetSubscriptionShareByID 根据 ID 查找分享（优先走缓存）
+func GetSubscriptionShareByID(id int) (*SubscriptionShare, error) {
+	if id <= 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	if cached, ok := subscriptionShareCache.Get(id); ok {
+		share := cached
+		return &share, nil
+	}
+	if database.DB == nil {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var share SubscriptionShare
+	if err := database.DB.First(&share, id).Error; err != nil {
+		return nil, err
+	}
+	subscriptionShareCache.Set(share.ID, share)
+	return &share, nil
+}
+
 // GetByToken 根据 token 查找分享
 func GetSubscriptionShareByToken(token string) (*SubscriptionShare, error) {
 	shares := subscriptionShareCache.GetByIndex("token", token)

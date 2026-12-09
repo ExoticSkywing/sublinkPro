@@ -13,6 +13,7 @@ import (
 	"sublink/models"
 	"sublink/node"
 	"sublink/node/protocol"
+	"sublink/services/decoy"
 	"sublink/services/substore"
 	"sublink/utils"
 	"sync"
@@ -43,13 +44,14 @@ const (
 )
 
 type preparedClientResponse struct {
-	ClientType       string
-	Mode             clientResponseMode
-	Subscription     models.Subcription
-	SubName          string
-	ShareID          int
-	FallbackName     string
-	FallbackIdentity fallbackIdentityPolicy
+	ClientType               string
+	Mode                     clientResponseMode
+	Subscription             models.Subcription
+	SubName                  string
+	ShareID                  int
+	FallbackName             string
+	FallbackIdentity         fallbackIdentityPolicy
+	DecoyUpdateIntervalHours int
 }
 
 type resolvedPreparedResponse struct {
@@ -200,6 +202,12 @@ func GetLegacyParaspaceClient(c *gin.Context) {
 			var fallbackSub models.Subcription
 			fallbackSub.ID = 1
 			if err := fallbackSub.Find(); err == nil {
+				if p, matched := maybeBuildDecoyResponse(c, fallbackSub, clientType, 0); matched {
+					setResolvedSubscriptionName(c, p.SubName)
+					c.Set("shareID", p.ShareID)
+					dispatchPreparedClientResponse(c, p)
+					return
+				}
 				if p, okSub := buildPreparedResponseFromSubscription(fallbackSub, clientType, 0); okSub {
 					setResolvedSubscriptionName(c, p.SubName)
 					dispatchPreparedClientResponse(c, p)
@@ -259,11 +267,59 @@ func prepareClientResponse(c *gin.Context, clientType, token string) (preparedCl
 
 	// 异步更新访问统计，避免订阅生成热路径等待数据库写入。
 	share.RecordAccessAsync()
+	if prepared, matched := maybeBuildDecoyResponse(c, sub, clientType, share.ID); matched {
+		return prepared, true
+	}
 	prepared, ok := buildPreparedResponseFromSubscription(sub, clientType, share.ID)
 	if !ok {
 		return preparedClientResponse{}, false
 	}
 	return prepared, true
+}
+
+// maybeBuildDecoyResponse 仅针对传统分享订阅（/c/、/paraspace/*）评估定向诱饵分流规则。
+// 命中时直接构造诱饵响应（不重载原订阅节点），并向 gin.Context 写入日志打标键。
+func maybeBuildDecoyResponse(c *gin.Context, originalSub models.Subcription, clientType string, shareID int) (preparedClientResponse, bool) {
+	ip := c.ClientIP()
+	ua := c.GetHeader("User-Agent")
+	currentLogCount := models.GetSubLogCount(originalSub.ID, shareID, ip)
+	decision, matched := decoy.Evaluate(decoy.EvalInput{
+		IP:              ip,
+		UA:              ua,
+		SubscriptionID:  originalSub.ID,
+		ShareID:         shareID,
+		CurrentLogCount: currentLogCount,
+	})
+	if !matched || decision == nil {
+		return preparedClientResponse{}, false
+	}
+	c.Set(decoy.ContextKeyRuleID, decision.RuleID)
+	c.Set(decoy.ContextKeyLabel, decision.Label)
+	decoySub := decoy.ResolveTarget(decision, originalSub, clientType)
+	return buildPreparedDecoyResponse(decoySub, originalSub.Name, clientType, shareID, decision.UpdateIntervalHours), true
+}
+
+// buildPreparedDecoyResponse 直接使用诱饵解析后的节点与模板构造响应，严禁调用 GetSub() 重载原订阅节点。
+func buildPreparedDecoyResponse(decoySub models.Subcription, originalSubName, clientType string, shareID, updateIntervalHours int) preparedClientResponse {
+	decoySub.Name = originalSubName
+	decoySub.RefreshUsageOnRequest = false
+	if updateIntervalHours > 0 {
+		decoySub.UpdateInterval = updateIntervalHours
+	}
+	if strings.TrimSpace(decoySub.Config) == "" || !json.Valid([]byte(decoySub.Config)) {
+		if fallbackCfg, err := buildSyntheticFallbackConfig(); err == nil {
+			decoySub.Config = fallbackCfg
+		}
+	}
+	return preparedClientResponse{
+		ClientType:               clientType,
+		Mode:                     clientResponseNormal,
+		Subscription:             decoySub,
+		SubName:                  originalSubName,
+		ShareID:                  shareID,
+		FallbackIdentity:         fallbackIdentityOriginalEnvelope,
+		DecoyUpdateIntervalHours: updateIntervalHours,
+	}
 }
 
 func resolveSubscriptionClient(c *gin.Context) string {
@@ -536,6 +592,9 @@ func prepareRendererResponse(c *gin.Context, prepared preparedClientResponse) (r
 	if prepared.ClientType == "clash" {
 		c.Writer.Header().Set("profile-update-interval", strconv.Itoa(resolveSubscriptionUpdateIntervalHours(sub.UpdateInterval)))
 		c.Writer.Header().Set("profile-title", url.QueryEscape(resolved.SubName))
+	}
+	if prepared.DecoyUpdateIntervalHours > 0 {
+		c.Writer.Header().Set("profile-update-interval", strconv.Itoa(resolveSubscriptionUpdateIntervalHours(prepared.DecoyUpdateIntervalHours)))
 	}
 	c.Set("subname", resolved.SubName)
 	if c.Request.Method == "HEAD" {

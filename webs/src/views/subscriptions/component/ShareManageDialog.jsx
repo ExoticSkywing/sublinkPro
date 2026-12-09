@@ -143,6 +143,7 @@ export default function ShareManageDialog({ open, subscription, onClose, showMes
   const [logsLoading, setLogsLoading] = useState(false);
   const [logs, setLogs] = useState([]);
   const [logsShareName, setLogsShareName] = useState('');
+  const [logsShareId, setLogsShareId] = useState(0);
 
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmInfo, setConfirmInfo] = useState({ title: '', content: '', onConfirm: null });
@@ -410,13 +411,11 @@ export default function ShareManageDialog({ open, subscription, onClose, showMes
     setConfirmOpen(true);
   };
 
-  const handleViewLogs = async (share, e) => {
-    e?.stopPropagation();
-    setLogsShareName(share.name || t('subscriptions.share.unnamed'));
+  const fetchShareLogsById = async (shareId) => {
+    if (!shareId) return;
     setLogsLoading(true);
-    setLogsOpen(true);
     try {
-      const res = await getShareLogs(share.id);
+      const res = await getShareLogs(shareId);
       setLogs(res.data || []);
     } catch (error) {
       console.error('Failed to get logs:', error);
@@ -424,6 +423,14 @@ export default function ShareManageDialog({ open, subscription, onClose, showMes
     } finally {
       setLogsLoading(false);
     }
+  };
+
+  const handleViewLogs = async (share, e) => {
+    e?.stopPropagation();
+    setLogsShareName(share.name || t('subscriptions.share.unnamed'));
+    setLogsShareId(share.id || 0);
+    setLogsOpen(true);
+    await fetchShareLogsById(share.id);
   };
 
   const handleQrCode = (url, title) => {
@@ -1260,6 +1267,10 @@ export default function ShareManageDialog({ open, subscription, onClose, showMes
         logs={logs}
         loading={logsLoading}
         title={t('subscriptions.share.logsTitle', { name: logsShareName })}
+        subscriptionId={subscription?.ID || 0}
+        shareId={logsShareId}
+        onRefreshLogs={() => fetchShareLogsById(logsShareId)}
+        showMessage={showMessage}
         onClose={() => setLogsOpen(false)}
       />
 

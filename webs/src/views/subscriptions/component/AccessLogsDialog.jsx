@@ -1,13 +1,15 @@
 import Tooltip from '@mui/material/Tooltip';
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { useTheme } from '@mui/material/styles';
 import { useTranslation } from 'react-i18next';
 import useMediaQuery from '@mui/material/useMediaQuery';
+import Alert from '@mui/material/Alert';
 import Dialog from '@mui/material/Dialog';
 import DialogTitle from '@mui/material/DialogTitle';
 import DialogContent from '@mui/material/DialogContent';
 import DialogActions from '@mui/material/DialogActions';
 import Popover from '@mui/material/Popover';
+import Snackbar from '@mui/material/Snackbar';
 import Button from '@mui/material/Button';
 import Table from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
@@ -45,9 +47,16 @@ import CellTowerIcon from '@mui/icons-material/CellTower';
 import SignalCellularAltIcon from '@mui/icons-material/SignalCellularAlt';
 import HubIcon from '@mui/icons-material/Hub';
 import RouterIcon from '@mui/icons-material/Router';
+import ShieldOutlinedIcon from '@mui/icons-material/ShieldOutlined';
+import SwapHorizIcon from '@mui/icons-material/SwapHoriz';
+import UndoIcon from '@mui/icons-material/Undo';
+import { getDecoyOptions, getDecoyRules, quickRemoveDecoy } from 'api/decoy';
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 import { getReadableTextTokens, getSurfaceTokens } from 'themes/surfaceTokens';
 import { withAlpha } from 'utils/colorUtils';
+import DecoyRulesDialog from './DecoyRulesDialog';
+import QuickDecoyPopover from './QuickDecoyPopover';
+import { findMatchingIpRule, formatDecoyTargetLabel } from './decoyUtils';
 
 const SORT_FIELDS = {
   ip: 'ip',
@@ -132,7 +141,6 @@ const parseDomesticInfo = (addr) => {
   };
 };
 
-
 const DomesticRegionPopover = memo(function DomesticRegionPopover({
   open,
   anchorEl,
@@ -142,7 +150,7 @@ const DomesticRegionPopover = memo(function DomesticRegionPopover({
   onSelectRegion
 }) {
   const theme = useTheme();
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const { isDark } = useResolvedColorScheme();
   const { palette, dialogSurface, dialogSurfaceGradient, panelBorder } = getSurfaceTokens(theme, isDark);
   const { primaryText, secondaryText, tertiaryText } = getReadableTextTokens(theme, isDark);
@@ -163,8 +171,6 @@ const DomesticRegionPopover = memo(function DomesticRegionPopover({
     if (!q) return items;
     return items.filter((item) => item.name.toLowerCase().includes(q));
   }, [domesticStats?.regionItems, regionFilterQuery]);
-
-
 
   return (
     <Popover
@@ -338,7 +344,17 @@ const DomesticRegionPopover = memo(function DomesticRegionPopover({
   );
 });
 
-export default function AccessLogsDialog({ open, logs = [], onClose, loading = false, title }) {
+export default function AccessLogsDialog({
+  open,
+  logs = [],
+  onClose,
+  loading = false,
+  title,
+  subscriptionId = 0,
+  shareId = 0,
+  onRefreshLogs,
+  showMessage
+}) {
   const theme = useTheme();
   const { t, i18n } = useTranslation();
   const safeLogs = useMemo(() => (Array.isArray(logs) ? logs : []), [logs]);
@@ -350,12 +366,132 @@ export default function AccessLogsDialog({ open, logs = [], onClose, loading = f
   const isRegionPopoverOpen = Boolean(regionAnchorEl);
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(20);
+  const [decoyRules, setDecoyRules] = useState([]);
+  const [decoyOptions, setDecoyOptions] = useState({ groups: [], subscriptions: [], defaultBareUAs: [] });
+  const [decoyRulesOpen, setDecoyRulesOpen] = useState(false);
+  const [quickPopover, setQuickPopover] = useState({
+    open: false,
+    anchorEl: null,
+    ip: '',
+    client: '',
+    region: '',
+    replaceExisting: false
+  });
+  const [removingIp, setRemovingIp] = useState('');
+  const [clearedIps, setClearedIps] = useState({});
+  const [localToast, setLocalToast] = useState({ open: false, message: '', severity: 'success' });
   const { isDark } = useResolvedColorScheme();
   const { palette, dialogSurface, dialogSurfaceGradient, mutedPanelSurface, nestedPanelSurface, panelBorder } = getSurfaceTokens(
     theme,
     isDark
   );
   const { primaryText, secondaryText, tertiaryText } = getReadableTextTokens(theme, isDark);
+
+  const notify = useCallback(
+    (message, severity = 'success') => {
+      if (showMessage) {
+        showMessage(message, severity);
+      } else {
+        setLocalToast({ open: true, message, severity });
+      }
+    },
+    [showMessage]
+  );
+
+  const loadDecoyState = useCallback(async () => {
+    try {
+      const [rulesRes, optionsRes] = await Promise.all([getDecoyRules(), getDecoyOptions()]);
+      setDecoyRules(Array.isArray(rulesRes?.data) ? rulesRes.data : []);
+      const opt = optionsRes?.data || {};
+      setDecoyOptions({
+        groups: Array.isArray(opt.groups) ? opt.groups : [],
+        subscriptions: Array.isArray(opt.subscriptions) ? opt.subscriptions : [],
+        defaultBareUAs: Array.isArray(opt.defaultBareUAs) ? opt.defaultBareUAs : []
+      });
+    } catch {
+      // Keep access logs functional even if decoy metadata fails to load
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open) {
+      setClearedIps({});
+      loadDecoyState();
+    }
+  }, [open, loadDecoyState]);
+
+  useEffect(() => {
+    setClearedIps({});
+  }, [safeLogs]);
+
+  const activeIpRules = useMemo(() => decoyRules.filter((rule) => rule && rule.enabled && rule.matchType === 'ip_cidr'), [decoyRules]);
+
+  const amberMain = theme.palette.warning.main;
+  const amberText = isDark ? theme.palette.warning.light : theme.palette.warning.dark;
+
+  const getRowDecoyInfo = useCallback(
+    (log) => {
+      const matchedIpRule = findMatchingIpRule(log?.IP, decoyRules, subscriptionId, shareId);
+      if (matchedIpRule) {
+        return {
+          isDecoy: true,
+          label: formatDecoyTargetLabel(matchedIpRule, decoyOptions.subscriptions, t),
+          matchedIpRule
+        };
+      }
+      if (log?.decoyLabel && !clearedIps[log.IP]) {
+        return {
+          isDecoy: true,
+          label: log.decoyLabel,
+          matchedIpRule: null
+        };
+      }
+      return { isDecoy: false, label: '', matchedIpRule: null };
+    },
+    [decoyRules, decoyOptions.subscriptions, subscriptionId, shareId, clearedIps, t]
+  );
+
+  const handleOpenQuickPopover = (event, log, replaceExisting = false) => {
+    setQuickPopover({
+      open: true,
+      anchorEl: event.currentTarget,
+      ip: log.IP || '',
+      client: log.Client || log.UA || '',
+      region: log.Addr || '',
+      replaceExisting
+    });
+  };
+
+  const handleQuickRemove = async (log) => {
+    const ip = log?.IP;
+    if (!ip || removingIp) return;
+    setRemovingIp(ip);
+    try {
+      const res = await quickRemoveDecoy({
+        ip,
+        subscriptionId: Number(subscriptionId || 0),
+        shareId: Number(shareId || 0),
+        ua: log?.UA || ''
+      });
+      const data = res?.data || {};
+      if (!data.stillMatchedAutoRule) {
+        setClearedIps((prev) => ({ ...prev, [ip]: true }));
+      }
+      await loadDecoyState();
+      onRefreshLogs?.();
+      if (data.stillMatchedAutoRule) {
+        notify(t('subscriptions.decoy.messages.removedStillAuto', { ip }), 'warning');
+      } else if (Number(data.removedCount || 0) > 0) {
+        notify(t('subscriptions.decoy.messages.removed', { ip }), 'success');
+      } else {
+        notify(t('subscriptions.decoy.messages.removedNone', { ip }), 'info');
+      }
+    } catch (error) {
+      notify(error?.message || t('subscriptions.decoy.messages.removeFailed'), 'error');
+    } finally {
+      setRemovingIp('');
+    }
+  };
 
   const rowHoverSurface = withAlpha(palette.primary.main, isDark ? 0.12 : 0.05);
   const rowBorder = isDark ? withAlpha(palette.divider, 0.58) : withAlpha(palette.divider, 0.78);
@@ -387,8 +523,9 @@ export default function AccessLogsDialog({ open, logs = [], onClose, loading = f
       const ip = String(log?.IP || '').toLowerCase();
       const client = String(log?.Client || log?.UA || '').toLowerCase();
       const region = String(log?.Addr || unknownSourceLabel).toLowerCase();
+      const decoy = String(log?.decoyLabel || '').toLowerCase();
 
-      return ip.includes(keyword) || client.includes(keyword) || region.includes(keyword);
+      return ip.includes(keyword) || client.includes(keyword) || region.includes(keyword) || decoy.includes(keyword);
     });
   }, [safeLogs, searchKeyword, unknownSourceLabel]);
 
@@ -717,7 +854,10 @@ export default function AccessLogsDialog({ open, logs = [], onClose, loading = f
         color: telecomColor,
         textColor: telecomTextColor,
         active: isTelecomFiltered,
-        onClick: () => { setSearchKeyword((prev) => (prev.trim() === '电信' ? '' : '电信')); setPage(0); }
+        onClick: () => {
+          setSearchKeyword((prev) => (prev.trim() === '电信' ? '' : '电信'));
+          setPage(0);
+        }
       },
       {
         key: 'mobile',
@@ -731,7 +871,10 @@ export default function AccessLogsDialog({ open, logs = [], onClose, loading = f
         color: mobileColor,
         textColor: mobileTextColor,
         active: isMobileFiltered,
-        onClick: () => { setSearchKeyword((prev) => (prev.trim() === '移动' ? '' : '移动')); setPage(0); }
+        onClick: () => {
+          setSearchKeyword((prev) => (prev.trim() === '移动' ? '' : '移动'));
+          setPage(0);
+        }
       },
       {
         key: 'unicom',
@@ -745,7 +888,10 @@ export default function AccessLogsDialog({ open, logs = [], onClose, loading = f
         color: unicomColor,
         textColor: unicomTextColor,
         active: isUnicomFiltered,
-        onClick: () => { setSearchKeyword((prev) => (prev.trim() === '联通' ? '' : '联通')); setPage(0); }
+        onClick: () => {
+          setSearchKeyword((prev) => (prev.trim() === '联通' ? '' : '联通'));
+          setPage(0);
+        }
       }
     ];
 
@@ -796,7 +942,10 @@ export default function AccessLogsDialog({ open, logs = [], onClose, loading = f
           {hasSearchKeyword && (
             <Typography
               variant="caption"
-              onClick={() => { setSearchKeyword(''); setPage(0); }}
+              onClick={() => {
+                setSearchKeyword('');
+                setPage(0);
+              }}
               sx={{
                 color: palette.primary.main,
                 fontWeight: 500,
@@ -839,7 +988,10 @@ export default function AccessLogsDialog({ open, logs = [], onClose, loading = f
       fullWidth
       size="small"
       value={searchKeyword}
-      onChange={(event) => { setSearchKeyword(event.target.value); setPage(0); }}
+      onChange={(event) => {
+        setSearchKeyword(event.target.value);
+        setPage(0);
+      }}
       placeholder={t('subscriptions.accessLogs.search.placeholder')}
       sx={searchFieldSx}
       slotProps={{
@@ -857,7 +1009,10 @@ export default function AccessLogsDialog({ open, logs = [], onClose, loading = f
               <IconButton
                 size="small"
                 edge="end"
-                onClick={() => { setSearchKeyword(''); setPage(0); }}
+                onClick={() => {
+                  setSearchKeyword('');
+                  setPage(0);
+                }}
                 aria-label={t('subscriptions.accessLogs.search.clear')}
               >
                 <ClearIcon fontSize="small" />
@@ -988,6 +1143,68 @@ export default function AccessLogsDialog({ open, logs = [], onClose, loading = f
     </Box>
   );
 
+  const renderDecoyControls = (log) => {
+    const info = getRowDecoyInfo(log);
+    const isRemoving = removingIp === log.IP;
+    if (info.isDecoy) {
+      return (
+        <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+          <Chip
+            size="small"
+            icon={<ShieldOutlinedIcon sx={{ fontSize: '14px !important', color: `${amberText} !important` }} />}
+            label={t('subscriptions.decoy.badgePrefix', { label: info.label })}
+            sx={{
+              height: 24,
+              fontSize: '0.72rem',
+              fontWeight: 600,
+              bgcolor: withAlpha(amberMain, isDark ? 0.22 : 0.14),
+              color: amberText,
+              border: '1px solid',
+              borderColor: withAlpha(amberMain, 0.42),
+              maxWidth: 180,
+              '& .MuiChip-label': { overflow: 'hidden', textOverflow: 'ellipsis' }
+            }}
+          />
+          <Button
+            size="small"
+            variant="outlined"
+            color="inherit"
+            startIcon={<UndoIcon sx={{ fontSize: 14 }} />}
+            disabled={isRemoving}
+            onClick={() => handleQuickRemove(log)}
+            sx={{ minWidth: 'auto', px: 1, py: 0.25, fontSize: '0.72rem', lineHeight: 1.4 }}
+          >
+            {t('subscriptions.decoy.restoreNormal')}
+          </Button>
+          <Button
+            size="small"
+            variant="text"
+            color="warning"
+            startIcon={<SwapHorizIcon sx={{ fontSize: 14 }} />}
+            disabled={isRemoving}
+            onClick={(event) => handleOpenQuickPopover(event, log, true)}
+            sx={{ minWidth: 'auto', px: 0.75, py: 0.25, fontSize: '0.72rem', lineHeight: 1.4 }}
+          >
+            {t('subscriptions.decoy.switchTarget')}
+          </Button>
+        </Stack>
+      );
+    }
+
+    return (
+      <Button
+        size="small"
+        variant="outlined"
+        color="warning"
+        startIcon={<ShieldOutlinedIcon sx={{ fontSize: 14 }} />}
+        onClick={(event) => handleOpenQuickPopover(event, log, false)}
+        sx={{ minWidth: 'auto', px: 1, py: 0.25, fontSize: '0.74rem', lineHeight: 1.4, whiteSpace: 'nowrap' }}
+      >
+        {t('subscriptions.decoy.feedDecoy')}
+      </Button>
+    );
+  };
+
   const MobileLogCard = ({ log }) => (
     <Card
       sx={{
@@ -1049,6 +1266,8 @@ export default function AccessLogsDialog({ open, logs = [], onClose, loading = f
               {log.Date}
             </Typography>
           </Box>
+
+          <Box sx={{ pt: 0.75, borderTop: '1px dashed', borderColor: rowBorder }}>{renderDecoyControls(log)}</Box>
         </Stack>
       </CardContent>
     </Card>
@@ -1111,6 +1330,9 @@ export default function AccessLogsDialog({ open, logs = [], onClose, loading = f
                 minWidth: 160,
                 color: secondaryText
               })}
+              <TableCell sx={{ fontWeight: 600, minWidth: 190, whiteSpace: 'nowrap', color: secondaryText }}>
+                {t('subscriptions.decoy.columnAction')}
+              </TableCell>
             </TableRow>
           </TableHead>
           <TableBody>
@@ -1140,6 +1362,7 @@ export default function AccessLogsDialog({ open, logs = [], onClose, loading = f
                     {log.Date}
                   </Typography>
                 </TableCell>
+                <TableCell>{renderDecoyControls(log)}</TableCell>
               </TableRow>
             ))}
           </TableBody>
@@ -1180,130 +1403,190 @@ export default function AccessLogsDialog({ open, logs = [], onClose, loading = f
   );
 
   return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      maxWidth="md"
-      fullWidth
-      fullScreen={isMobile}
-      slotProps={{
-        paper: {
-          sx: dialogPaperSx
-        }
-      }}
-    >
-      <DialogTitle sx={titleSx}>
-        <Stack direction="row" alignItems="center" spacing={1}>
-          <TouchAppIcon sx={{ color: palette.primary.main }} />
-          <Typography variant="h6" sx={{ color: primaryText }}>
-            {title || t('subscriptions.accessLogs.title')}
-          </Typography>
-          {!loading && safeLogs.length > 0 && (
-            <Chip
-              size="small"
-              label={
-                hasSearchKeyword
-                  ? t('subscriptions.accessLogs.filteredTotal', { filtered: sortedLogs.length, total: safeLogs.length })
-                  : t('subscriptions.accessLogs.total', { count: safeLogs.length })
-              }
-              sx={countChipSx}
-            />
-          )}
-        </Stack>
-      </DialogTitle>
-      <DialogContent
-        sx={{
-          px: isMobile ? 1.5 : 2,
-          pt: isMobile ? 2 : 2.5,
-          pb: isMobile ? 1.5 : 2,
-          bgcolor: dialogSurface,
-          '&&': {
-            pt: isMobile ? 2 : 2.5
+    <>
+      <Dialog
+        open={open}
+        onClose={onClose}
+        maxWidth="lg"
+        fullWidth
+        fullScreen={isMobile}
+        slotProps={{
+          paper: {
+            sx: dialogPaperSx
           }
         }}
       >
-        {loading ? (
-          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', py: 8 }}>
-            <CircularProgress size={28} />
-          </Box>
-        ) : safeLogs.length === 0 ? (
-          <Box
-            sx={{
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-              justifyContent: 'center',
-              py: 8,
-              borderRadius: 2.5,
-              bgcolor: nestedPanelSurface,
-              border: '1px solid',
-              borderColor: rowBorder,
-              color: secondaryText
-            }}
-          >
-            <TouchAppIcon sx={{ fontSize: 48, mb: 2, opacity: 0.5, color: tertiaryText }} />
-            <Typography sx={{ color: secondaryText }}>{t('subscriptions.accessLogs.empty')}</Typography>
-          </Box>
-        ) : isMobile ? (
-          <Box>
-            {renderStatsSummary()}
-            {renderSearchField()}
-            <MobileSortControls />
-            {sortedLogs.length > 0 ? (
-              <>
-                {paginatedLogs.map((log) => (
-                  <MobileLogCard key={log.ID} log={log} />
-                ))}
-                <TablePagination
-                  component="div"
-                  count={sortedLogs.length}
-                  page={page}
-                  onPageChange={(_, newPage) => setPage(newPage)}
-                  rowsPerPage={rowsPerPage}
-                  onRowsPerPageChange={(event) => {
-                    setRowsPerPage(parseInt(event.target.value, 10));
-                    setPage(0);
-                  }}
-                  rowsPerPageOptions={[10, 20, 50, 100]}
-                  labelRowsPerPage=""
-                  labelDisplayedRows={({ from, to, count }) =>
-                    i18n?.language?.startsWith('zh')
-                      ? `${from}–${to} / 共 ${count !== -1 ? count : `> ${to}`} 条`
-                      : `${from}–${to} of ${count !== -1 ? count : `more than ${to}`}`
+        <DialogTitle sx={titleSx}>
+          <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1} flexWrap="wrap" useFlexGap>
+            <Stack direction="row" alignItems="center" spacing={1}>
+              <TouchAppIcon sx={{ color: palette.primary.main }} />
+              <Typography variant="h6" sx={{ color: primaryText }}>
+                {title || t('subscriptions.accessLogs.title')}
+              </Typography>
+              {!loading && safeLogs.length > 0 && (
+                <Chip
+                  size="small"
+                  label={
+                    hasSearchKeyword
+                      ? t('subscriptions.accessLogs.filteredTotal', { filtered: sortedLogs.length, total: safeLogs.length })
+                      : t('subscriptions.accessLogs.total', { count: safeLogs.length })
                   }
-                  sx={{
-                    display: 'flex',
-                    justifyContent: 'center',
-                    mt: 1,
-                    color: secondaryText,
-                    '& .MuiTablePagination-toolbar': {
-                      px: 0.5,
-                      minHeight: 48
-                    },
-                    '& .MuiTablePagination-selectLabel, & .MuiTablePagination-displayedRows': {
-                      fontSize: '0.78rem',
-                      color: secondaryText
-                    }
-                  }}
+                  sx={countChipSx}
                 />
-              </>
-            ) : (
-              <FilteredEmptyState />
-            )}
-          </Box>
-        ) : (
-          <Box>
-            {renderStatsSummary()}
-            {renderSearchField()}
-            {sortedLogs.length > 0 ? <DesktopTable /> : <FilteredEmptyState />}
-          </Box>
-        )}
-      </DialogContent>
-      <DialogActions sx={actionsSx}>
-        <Button onClick={onClose} variant="outlined">
-          {t('common.close')}
-        </Button>
-      </DialogActions>
-    </Dialog>
+              )}
+            </Stack>
+            <Button
+              size="small"
+              variant="outlined"
+              color="warning"
+              startIcon={<ShieldOutlinedIcon fontSize="small" />}
+              onClick={() => setDecoyRulesOpen(true)}
+            >
+              {t('subscriptions.decoy.manageRules')}
+            </Button>
+          </Stack>
+        </DialogTitle>
+        <DialogContent
+          sx={{
+            px: isMobile ? 1.5 : 2,
+            pt: isMobile ? 2 : 2.5,
+            pb: isMobile ? 1.5 : 2,
+            bgcolor: dialogSurface,
+            '&&': {
+              pt: isMobile ? 2 : 2.5
+            }
+          }}
+        >
+          {loading ? (
+            <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', py: 8 }}>
+              <CircularProgress size={28} />
+            </Box>
+          ) : safeLogs.length === 0 ? (
+            <Box
+              sx={{
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                py: 8,
+                borderRadius: 2.5,
+                bgcolor: nestedPanelSurface,
+                border: '1px solid',
+                borderColor: rowBorder,
+                color: secondaryText
+              }}
+            >
+              <TouchAppIcon sx={{ fontSize: 48, mb: 2, opacity: 0.5, color: tertiaryText }} />
+              <Typography sx={{ color: secondaryText }}>{t('subscriptions.accessLogs.empty')}</Typography>
+            </Box>
+          ) : isMobile ? (
+            <Box>
+              {renderStatsSummary()}
+              {renderSearchField()}
+              <MobileSortControls />
+              {sortedLogs.length > 0 ? (
+                <>
+                  {paginatedLogs.map((log) => (
+                    <MobileLogCard key={log.ID} log={log} />
+                  ))}
+                  <TablePagination
+                    component="div"
+                    count={sortedLogs.length}
+                    page={page}
+                    onPageChange={(_, newPage) => setPage(newPage)}
+                    rowsPerPage={rowsPerPage}
+                    onRowsPerPageChange={(event) => {
+                      setRowsPerPage(parseInt(event.target.value, 10));
+                      setPage(0);
+                    }}
+                    rowsPerPageOptions={[10, 20, 50, 100]}
+                    labelRowsPerPage=""
+                    labelDisplayedRows={({ from, to, count }) =>
+                      i18n?.language?.startsWith('zh')
+                        ? `${from}–${to} / 共 ${count !== -1 ? count : `> ${to}`} 条`
+                        : `${from}–${to} of ${count !== -1 ? count : `more than ${to}`}`
+                    }
+                    sx={{
+                      display: 'flex',
+                      justifyContent: 'center',
+                      mt: 1,
+                      color: secondaryText,
+                      '& .MuiTablePagination-toolbar': {
+                        px: 0.5,
+                        minHeight: 48
+                      },
+                      '& .MuiTablePagination-selectLabel, & .MuiTablePagination-displayedRows': {
+                        fontSize: '0.78rem',
+                        color: secondaryText
+                      }
+                    }}
+                  />
+                </>
+              ) : (
+                <FilteredEmptyState />
+              )}
+            </Box>
+          ) : (
+            <Box>
+              {renderStatsSummary()}
+              {renderSearchField()}
+              {sortedLogs.length > 0 ? <DesktopTable /> : <FilteredEmptyState />}
+            </Box>
+          )}
+        </DialogContent>
+        <DialogActions sx={actionsSx}>
+          <Button onClick={onClose} variant="outlined">
+            {t('common.close')}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <QuickDecoyPopover
+        open={quickPopover.open}
+        anchorEl={quickPopover.anchorEl}
+        onClose={() => setQuickPopover((prev) => ({ ...prev, open: false, anchorEl: null }))}
+        ip={quickPopover.ip}
+        client={quickPopover.client}
+        region={quickPopover.region}
+        subscriptionId={subscriptionId}
+        shareId={shareId}
+        existingIpRules={activeIpRules}
+        options={decoyOptions}
+        replaceExisting={quickPopover.replaceExisting}
+        onAssigned={() => {
+          setClearedIps((prev) => {
+            const next = { ...prev };
+            delete next[quickPopover.ip];
+            return next;
+          });
+          loadDecoyState();
+          onRefreshLogs?.();
+        }}
+        showMessage={notify}
+      />
+
+      <DecoyRulesDialog
+        open={decoyRulesOpen}
+        onClose={() => setDecoyRulesOpen(false)}
+        onChanged={() => {
+          loadDecoyState();
+          onRefreshLogs?.();
+        }}
+        showMessage={notify}
+        defaultSubscriptionId={subscriptionId}
+        defaultShareId={shareId}
+      />
+
+      {!showMessage && (
+        <Snackbar
+          open={localToast.open}
+          autoHideDuration={3500}
+          onClose={() => setLocalToast((prev) => ({ ...prev, open: false }))}
+          anchorOrigin={{ vertical: 'top', horizontal: 'center' }}
+        >
+          <Alert severity={localToast.severity}>{localToast.message}</Alert>
+        </Snackbar>
+      )}
+    </>
   );
 }

@@ -876,6 +876,20 @@ func (sub *Subcription) List() ([]Subcription, error) {
 	return subs, nil
 }
 
+// ListAllSubcriptionsBasic 获取所有未删除订阅的基础记录（按 ID 升序，优先数据库保证在缓存未初始化场景下也准确）。
+func ListAllSubcriptionsBasic() ([]Subcription, error) {
+	if database.DB != nil {
+		var subs []Subcription
+		if err := database.DB.Order("id ASC").Find(&subs).Error; err != nil {
+			return nil, err
+		}
+		return subs, nil
+	}
+	return subcriptionCache.GetAllSorted(func(a, b Subcription) bool {
+		return a.ID < b.ID
+	}), nil
+}
+
 // ListPaginated 分页获取订阅列表（从缓存分页，批量加载关联数据）
 func (sub *Subcription) ListPaginated(page, pageSize int) ([]Subcription, int64, error) {
 	// 从缓存获取所有订阅并排序

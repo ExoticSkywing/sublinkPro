@@ -203,6 +203,7 @@ func RunMigrations() error {
 		{name: "GroupAirportSort", model: &GroupAirportSort{}},
 		{name: "NodeCheckProfile", model: &NodeCheckProfile{}},
 		{name: "CountryRule", model: &CountryRule{}},
+		{name: "DecoyRule", model: &DecoyRule{}},
 	}
 
 	for _, table := range baseTables {
@@ -413,6 +414,26 @@ func RunMigrations() error {
 		return nil
 	}); err != nil {
 		utils.Error("执行迁移 0040_add_remote_probe_executor 失败: %v", err)
+	}
+
+	// 0041_add_decoy_rules_and_sub_logs_columns - 新增诱饵分流规则表并为订阅访问日志补充诱饵追踪字段
+	if err := database.RunCustomMigration("0041_add_decoy_rules_and_sub_logs_columns", func() error {
+		if err := db.AutoMigrate(&DecoyRule{}); err != nil {
+			return err
+		}
+		if !db.Migrator().HasColumn(&SubLogs{}, "decoy_rule_id") {
+			if err := db.Migrator().AddColumn(&SubLogs{}, "decoy_rule_id"); err != nil {
+				return err
+			}
+		}
+		if !db.Migrator().HasColumn(&SubLogs{}, "decoy_label") {
+			if err := db.Migrator().AddColumn(&SubLogs{}, "decoy_label"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		utils.Error("执行迁移 0041_add_decoy_rules_and_sub_logs_columns 失败: %v", err)
 	}
 
 	if err := database.RunCustomMigration("0024_migrate_legacy_webhook_settings", func() error {

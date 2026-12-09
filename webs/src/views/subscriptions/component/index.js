@@ -2,6 +2,8 @@ export { default as ConfirmDialog } from './ConfirmDialog';
 export { default as QrCodeDialog } from './QrCodeDialog';
 export { default as ClientUrlsDialog } from './ClientUrlsDialog';
 export { default as AccessLogsDialog } from './AccessLogsDialog';
+export { default as DecoyRulesDialog } from './DecoyRulesDialog';
+export { default as QuickDecoyPopover } from './QuickDecoyPopover';
 export { default as SortableNodeList } from './SortableNodeList';
 export { default as SortToolbar } from './SortToolbar';
 export { default as SubscriptionMobileCard } from './SubscriptionMobileCard';

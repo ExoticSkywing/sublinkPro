@@ -42,6 +42,20 @@ func GetIp(c *gin.Context) {
 			shareID = sid
 		}
 
+		// 获取本次请求的诱饵分流上下文（正常未命中时显式归零/清空，确保日志实时反映最新投喂态）
+		decoyRuleID := 0
+		if rawID, ok := c.Get("decoyRuleID"); ok {
+			if id, ok := rawID.(int); ok && id > 0 {
+				decoyRuleID = id
+			}
+		}
+		decoyLabel := ""
+		if rawLabel, ok := c.Get("decoyLabel"); ok {
+			if label, ok := rawLabel.(string); ok {
+				decoyLabel = label
+			}
+		}
+
 		var iplog models.SubLogs
 		iplog.IP = ip
 
@@ -56,6 +70,8 @@ func GetIp(c *gin.Context) {
 			iplog.UA = ua
 			iplog.Client = clientName
 			iplog.Count = 1
+			iplog.DecoyRuleID = decoyRuleID
+			iplog.DecoyLabel = decoyLabel
 			err = iplog.Add()
 			if err != nil {
 				utils.Error("Failed to add new IP log: %v", err)
@@ -70,6 +86,8 @@ func GetIp(c *gin.Context) {
 				iplog.UA = ua
 				iplog.Client = clientName
 			}
+			iplog.DecoyRuleID = decoyRuleID
+			iplog.DecoyLabel = decoyLabel
 			err = iplog.Update()
 			if err != nil {
 				utils.Error("更新IP日志失败: %s", err.Error())

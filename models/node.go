@@ -2668,6 +2668,100 @@ func GetNodeGroupStats() map[string]int {
 	return stats
 }
 
+// GetNonEmptyNodeGroupStats 获取所有非空节点分组及其节点数量（优先从数据库读取以确保准确，DB 未初始化时回退缓存）。
+func GetNonEmptyNodeGroupStats() map[string]int {
+	stats := make(map[string]int)
+	if database.DB != nil {
+		var nodes []Node
+		if err := database.DB.Table("nodes").
+			Where(clause.Neq{Column: clause.Column{Table: "nodes", Name: "group"}, Value: ""}).
+			Find(&nodes).Error; err == nil {
+			for _, n := range nodes {
+				group := strings.TrimSpace(n.Group)
+				if group != "" {
+					stats[group]++
+				}
+			}
+			return stats
+		}
+	}
+	for _, n := range nodeCache.GetAll() {
+		group := strings.TrimSpace(n.Group)
+		if group != "" {
+			stats[group]++
+		}
+	}
+	return stats
+}
+
+// ListNodesByGroups 按给定分组列表拉取节点（按分组顺序、同组按机场排序并按有效名去重）。
+func ListNodesByGroups(groups []string) ([]Node, error) {
+	if len(groups) == 0 {
+		return []Node{}, nil
+	}
+	cleanGroups := make([]string, 0, len(groups))
+	seenGroup := make(map[string]struct{}, len(groups))
+	for _, g := range groups {
+		trimmed := strings.TrimSpace(g)
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seenGroup[trimmed]; exists {
+			continue
+		}
+		seenGroup[trimmed] = struct{}{}
+		cleanGroups = append(cleanGroups, trimmed)
+	}
+	if len(cleanGroups) == 0 {
+		return []Node{}, nil
+	}
+
+	result := make([]Node, 0)
+	seenName := make(map[string]struct{})
+	seenID := make(map[int]struct{})
+
+	for _, group := range cleanGroups {
+		var groupNodes []Node
+		if database.DB != nil {
+			if err := database.DB.Table("nodes").
+				Where(clause.Eq{Column: clause.Column{Table: "nodes", Name: "group"}, Value: group}).
+				Order("nodes.id ASC").
+				Find(&groupNodes).Error; err != nil {
+				return nil, err
+			}
+		} else {
+			groupNodes = nodeCache.GetByIndex("group", group)
+			sort.Slice(groupNodes, func(i, j int) bool {
+				return groupNodes[i].ID < groupNodes[j].ID
+			})
+		}
+
+		airportSortMap := GetGroupAirportSortMap(group)
+		groupNodes = SortNodesByAirport(groupNodes, airportSortMap)
+
+		for _, n := range groupNodes {
+			if n.ID > 0 {
+				if _, ok := seenID[n.ID]; ok {
+					continue
+				}
+			}
+			nameKey := n.EffectiveName()
+			if nameKey != "" {
+				if _, ok := seenName[nameKey]; ok {
+					continue
+				}
+				seenName[nameKey] = struct{}{}
+			}
+			if n.ID > 0 {
+				seenID[n.ID] = struct{}{}
+			}
+			result = append(result, n)
+		}
+	}
+
+	return result, nil
+}
+
 // GetNodeSourceStats 获取按来源统计的节点数量
 func GetNodeSourceStats() map[string]int {
 	stats := make(map[string]int)

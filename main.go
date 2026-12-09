@@ -553,6 +553,9 @@ func Run() {
 	if err := models.InitSubscriptionShareCache(); err != nil {
 		utils.Error("加载订阅分享到缓存失败: %v", err)
 	}
+	if err := models.InitDecoyRulesCache(); err != nil {
+		utils.Error("加载诱饵分流规则到缓存失败: %v", err)
+	}
 	if err := models.InitChainRuleCache(); err != nil {
 		utils.Error("加载链式代理规则到缓存失败: %v", err)
 	}
@@ -683,6 +686,7 @@ func Run() {
 	routers.GeoIP(r)
 	routers.Host(r)
 	routers.Share(r)
+	routers.Decoy(r)
 	routers.Distribution(r)
 	routers.Airport(r)
 	routers.GroupSort(r)

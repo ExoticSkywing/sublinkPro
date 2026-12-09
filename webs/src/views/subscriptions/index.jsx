@@ -18,6 +18,7 @@ import CircularProgress from '@mui/material/CircularProgress';
 import AddIcon from '@mui/icons-material/Add';
 import RefreshIcon from '@mui/icons-material/Refresh';
 import CategoryIcon from '@mui/icons-material/Category';
+import ShieldOutlinedIcon from '@mui/icons-material/ShieldOutlined';
 import SearchIcon from '@mui/icons-material/Search';
 import ClearIcon from '@mui/icons-material/Clear';
 
@@ -66,7 +67,8 @@ import {
   NodePreviewDialog,
   ShareManageDialog,
   ChainProxyDialog,
-  GroupSortDialog
+  GroupSortDialog,
+  DecoyRulesDialog
 } from './component';
 
 // ==============================|| 订阅管理 ||============================== //
@@ -173,6 +175,10 @@ export default function SubscriptionList() {
   // 访问记录对话框
   const [logsDialogOpen, setLogsDialogOpen] = useState(false);
   const [currentLogs, setCurrentLogs] = useState([]);
+  const [logsDialogSubId, setLogsDialogSubId] = useState(0);
+
+  // 诱饵分流规则对话框
+  const [decoyDialogOpen, setDecoyDialogOpen] = useState(false);
 
   // 排序模式
   const [sortingSubId, setSortingSubId] = useState(null);
@@ -965,8 +971,15 @@ export default function SubscriptionList() {
   };
 
   // === 访问记录 ===
+  const activeDialogLogs = useMemo(() => {
+    if (!logsDialogSubId) return currentLogs;
+    const matched = subscriptions.find((item) => item.ID === logsDialogSubId);
+    return matched?.SubLogs || currentLogs;
+  }, [currentLogs, logsDialogSubId, subscriptions]);
+
   const handleLogs = (sub) => {
     setCurrentLogs(sub.SubLogs || []);
+    setLogsDialogSubId(sub.ID || 0);
     setLogsDialogOpen(true);
   };
 
@@ -1141,6 +1154,11 @@ export default function SubscriptionList() {
       secondary={
         matchDownMd ? (
           <Stack direction="row" spacing={1}>
+            <Tooltip title={t('subscriptions.decoy.toolbarButton')}>
+              <IconButton color="warning" onClick={() => setDecoyDialogOpen(true)} size="small">
+                <ShieldOutlinedIcon />
+              </IconButton>
+            </Tooltip>
             <Tooltip title={t('subscriptions.page.actions.groupSort')}>
               <IconButton onClick={() => setGroupSortOpen(true)} size="small">
                 <CategoryIcon />
@@ -1152,6 +1170,9 @@ export default function SubscriptionList() {
           </Stack>
         ) : (
           <Stack direction="row" spacing={1}>
+            <Button variant="outlined" color="warning" startIcon={<ShieldOutlinedIcon />} onClick={() => setDecoyDialogOpen(true)}>
+              {t('subscriptions.decoy.toolbarButton')}
+            </Button>
             <Button variant="outlined" startIcon={<CategoryIcon />} onClick={() => setGroupSortOpen(true)}>
               {t('subscriptions.page.actions.groupSort')}
             </Button>
@@ -1366,7 +1387,14 @@ export default function SubscriptionList() {
       <QrCodeDialog open={qrDialogOpen} title={qrTitle} url={qrUrl} onClose={() => setQrDialogOpen(false)} onCopy={copyToClipboard} />
 
       {/* 访问记录对话框 */}
-      <AccessLogsDialog open={logsDialogOpen} logs={currentLogs} onClose={() => setLogsDialogOpen(false)} />
+      <AccessLogsDialog
+        open={logsDialogOpen}
+        logs={activeDialogLogs}
+        subscriptionId={logsDialogSubId}
+        onRefreshLogs={() => fetchSubscriptions(page, rowsPerPage)}
+        showMessage={showMessage}
+        onClose={() => setLogsDialogOpen(false)}
+      />
 
       {/* 提示消息 */}
       <Snackbar
@@ -1412,6 +1440,9 @@ export default function SubscriptionList() {
 
       {/* 链式代理配置对话框 */}
       <ChainProxyDialog open={chainProxyOpen} subscription={chainProxySub} onClose={() => setChainProxyOpen(false)} />
+
+      {/* 诱饵分流规则对话框 */}
+      <DecoyRulesDialog open={decoyDialogOpen} onClose={() => setDecoyDialogOpen(false)} showMessage={showMessage} />
     </MainCard>
   );
 }
