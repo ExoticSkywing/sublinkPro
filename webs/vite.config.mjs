@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import jsconfigPaths from 'vite-jsconfig-paths';
@@ -43,7 +44,8 @@ export default defineConfig(({ mode }) => {
     },
     resolve: {
       alias: {
-        '@tabler/icons-react': '@tabler/icons-react/dist/esm/icons/index.mjs'
+        '@tabler/icons-react': '@tabler/icons-react/dist/esm/icons/index.mjs',
+        '@monaco-editor/loader': fileURLToPath(new URL('./src/utils/monacoSetup.js', import.meta.url))
       }
     },
     base: API_URL,
@@ -54,9 +56,9 @@ export default defineConfig(({ mode }) => {
         registerType: 'autoUpdate',
         includeAssets: ['images/favicon.ico', 'images/favicon.svg'],
         manifest: {
-          name: 'Sublink Pro',
-          short_name: 'Sublink',
-          description: '支持更多协议和高度自定义的开源订阅转换管理工具',
+          name: 'ParaSpace',
+          short_name: 'ParaSpace',
+          description: '',
           theme_color: '#2296f3',
           background_color: '#ffffff',
           display: 'fullscreen',
@@ -82,9 +84,10 @@ export default defineConfig(({ mode }) => {
         },
         workbox: {
           // 依赖升级后主入口包可能略超 3 MiB，保持预缓存覆盖并避免 CI 构建失败。
-          maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
+          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           // 缓存静态资源（排除 html，因为后端会动态注入配置）
           globPatterns: ['**/*.{js,css,ico,png,svg,woff,woff2}'],
+          globIgnores: ['**/*monaco*', '**/*.worker*.js'],
           // 导航请求使用 NetworkFirst 策略
           // 这样每次都会尝试从服务器获取最新的 index.html（带配置注入）
           navigateFallback: null, // 禁用默认的导航回退
@@ -99,30 +102,6 @@ export default defineConfig(({ mode }) => {
                 expiration: {
                   maxEntries: 10,
                   maxAgeSeconds: 60 * 60 // 1小时
-                }
-              }
-            },
-            {
-              // 缓存 Google Fonts
-              urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'google-fonts-cache',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365 // 1年
-                }
-              }
-            },
-            {
-              // 缓存 Google Fonts 资源
-              urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'gstatic-fonts-cache',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365 // 1年
                 }
               }
             }

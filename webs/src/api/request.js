@@ -70,7 +70,7 @@ request.interceptors.response.use(
 
         localStorage.removeItem('accessToken');
 
-        const basePath = window.__SUBLINK_CONFIG__?.basePath || import.meta.env.VITE_APP_BASE_NAME || '/';
+        const basePath = window.__APP_CONFIG__?.basePath || import.meta.env.VITE_APP_BASE_NAME || '/';
         const loginPath = basePath.replace(/\/+$/, '') + '/admin/login';
 
         if (window.location.pathname !== loginPath) {

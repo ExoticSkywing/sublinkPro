@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link as RouterLink } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useColorScheme } from '@mui/material/styles';
 import { Alert, Box, Button, Chip, Container, Divider, MenuItem, Paper, Stack, Tab, Tabs, TextField, Typography } from '@mui/material';
@@ -407,11 +406,6 @@ export default function DistributionPortal() {
             )}
           </Stack>
         </Paper>
-        <Stack direction="row" justifyContent="center" sx={{ mt: 3 }}>
-          <Button component={RouterLink} to="/admin/login" size="small">
-            {t('distribution.adminEntry')}
-          </Button>
-        </Stack>
       </Container>
     </Box>
   );

@@ -194,7 +194,7 @@ func TestSaveTelegramEventKeysNormalizesCatalogOrder(t *testing.T) {
 }
 
 func TestSendWebhookSupportsPUTAndTemplates(t *testing.T) {
-	var gotMethod, gotContentType, gotHeader string
+	var gotMethod, gotContentType, gotHeader, gotUA string
 	var gotBody map[string]any
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -202,6 +202,7 @@ func TestSendWebhookSupportsPUTAndTemplates(t *testing.T) {
 		gotMethod = r.Method
 		gotContentType = r.Header.Get("Content-Type")
 		gotHeader = r.Header.Get("X-Test")
+		gotUA = r.Header.Get("User-Agent")
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Fatalf("read request body: %v", err)
@@ -217,8 +218,8 @@ func TestSendWebhookSupportsPUTAndTemplates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("send webhook: %v", err)
 	}
-	if gotMethod != http.MethodPut || gotContentType != "application/json" || gotHeader != "abc" {
-		t.Fatalf("unexpected request metadata: method=%s contentType=%s header=%s", gotMethod, gotContentType, gotHeader)
+	if gotMethod != http.MethodPut || gotContentType != "application/json" || gotHeader != "abc" || gotUA != "ParaSpace-Webhook/1.0" {
+		t.Fatalf("unexpected request metadata: method=%s contentType=%s header=%s ua=%s", gotMethod, gotContentType, gotHeader, gotUA)
 	}
 	payload, ok := gotBody["payload"].(map[string]any)
 	if !ok || payload["event"] != "task.speed_test_completed" {

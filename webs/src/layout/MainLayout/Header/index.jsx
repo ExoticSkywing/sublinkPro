@@ -13,7 +13,6 @@ import ThemeModeSection from './ThemeModeSection';
 import LanguageSection from './LanguageSection';
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 import { getHeaderTriggerTokens } from './headerPopoverTokens';
-import { donationConfig } from 'config/donation';
 
 import { handlerDrawerOpen, useGetMenuMaster } from 'api/menu';
 
@@ -29,7 +28,7 @@ export default function Header() {
 
   const { menuMaster } = useGetMenuMaster();
   const drawerOpen = menuMaster.isDashboardDrawerOpened;
-  const sidebarAccent = theme.palette[donationConfig.headerIconColor].main;
+  const sidebarAccent = theme.palette.primary.main;
   const { triggerColor, triggerSurface, triggerBorder, activeSurface, activeBorder } = getHeaderTriggerTokens(
     theme,
     isDark,

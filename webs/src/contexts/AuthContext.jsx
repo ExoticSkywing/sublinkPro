@@ -186,11 +186,12 @@ export function AuthProvider({ children }) {
 
       // 清理token并跳转到登录页
       localStorage.removeItem('accessToken');
+      window.dispatchEvent(new Event('app-auth-changed'));
       setUser(null);
       setIsAuthenticated(false);
 
       // 使用window.location.href确保完全刷新（与request.js保持一致）
-      const basePath = window.__SUBLINK_CONFIG__?.basePath || import.meta.env.VITE_APP_BASE_NAME || '/';
+      const basePath = window.__APP_CONFIG__?.basePath || import.meta.env.VITE_APP_BASE_NAME || '/';
       const loginPath = basePath.replace(/\/+$/, '') + '/login';
 
       if (window.location.pathname !== loginPath) {
@@ -288,6 +289,7 @@ export function AuthProvider({ children }) {
       const userResponse = await getUserInfo();
       setUser(userResponse.data);
       setIsAuthenticated(true);
+      window.dispatchEvent(new Event('app-auth-changed'));
       connectSSE();
     },
     [connectSSE]
@@ -424,6 +426,7 @@ export function AuthProvider({ children }) {
       console.error('登出API调用失败:', error);
     } finally {
       localStorage.removeItem('accessToken');
+      window.dispatchEvent(new Event('app-auth-changed'));
       setUser(null);
       setIsAuthenticated(false);
       disconnectSSE();

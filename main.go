@@ -74,11 +74,36 @@ func getContentType(filePath string) string {
 	return "application/octet-stream"
 }
 
+const robotsTxtBody = "User-agent: *\nDisallow: /\n"
+
+// serveRobotsTxt 返回禁止所有爬虫抓取的 robots.txt 响应。
+func serveRobotsTxt(c *gin.Context) {
+	c.Header("X-Robots-Tag", api.RobotsNoIndexHeader)
+	c.Header("Cache-Control", "no-store")
+	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(robotsTxtBody))
+}
+
+// registerRobotsRoute 挂载根目录 robots.txt 路由，确保无论站点路径或构建模式都稳定返回。
+func registerRobotsRoute(r *gin.Engine) {
+	r.GET("/robots.txt", serveRobotsTxt)
+	r.HEAD("/robots.txt", serveRobotsTxt)
+}
+
+// servePublicHTML 向正常浏览器输出注入前端配置的 HTML，并对链接预览爬虫返回空 404。
+func servePublicHTML(c *gin.Context, data []byte, contentType string, basePath string) {
+	if api.RejectPreviewCrawler(c) {
+		return
+	}
+	c.Header("X-Robots-Tag", api.RobotsNoIndexHeader)
+	html := injectConfigToHTML(string(data), basePath)
+	c.Data(http.StatusOK, contentType, []byte(html))
+}
+
 // injectConfigToHTML 在 HTML 的 <head> 中注入前端配置脚本
-// 配置通过 window.__SUBLINK_CONFIG__ 暴露给前端
+// 配置通过 window.__APP_CONFIG__ 暴露给前端
 func injectConfigToHTML(html string, basePath string) string {
 	// 构建配置脚本
-	configScript := fmt.Sprintf(`<script>window.__SUBLINK_CONFIG__={basePath:"%s"}</script>`, basePath)
+	configScript := fmt.Sprintf(`<script>window.__APP_CONFIG__={basePath:"%s"}</script>`, basePath)
 	// 在 <head> 标签后注入
 	return strings.Replace(html, "<head>", "<head>\n  "+configScript, 1)
 }
@@ -452,9 +477,9 @@ func Run() {
 		utils.Warn("初始化 GeoIP 数据库失败: %v", err)
 	}
 
-	// 如果 GeoIP 数据库不可用，异步尝试自动下载
+	// 启动时不自动静默外联下载 GeoIP 数据库；如需更新可由管理员在后台手动触发
 	if !geoip.IsAvailable() {
-		go api.AutoDownloadGeoIP()
+		utils.Warn("GeoIP 数据库不可用，可在管理后台手动配置下载")
 	}
 
 	// 启动 AccessKey 清理定时任务
@@ -594,6 +619,9 @@ func Run() {
 		utils.Info("前端基础路径: %s", webBasePath)
 	}
 
+	// 始终返回禁止收录的 robots.txt
+	registerRobotsRoute(r)
+
 	// 设置静态资源路径
 	// 生产环境才启用内嵌静态文件服务
 	if StaticFiles != nil {
@@ -603,14 +631,15 @@ func Run() {
 		} else {
 			// 创建注入配置的 index.html 处理函数
 			serveIndexHTML := func(c *gin.Context) {
+				if api.RejectPreviewCrawler(c) {
+					return
+				}
 				data, err := fs.ReadFile(staticFiles, "index.html")
 				if err != nil {
 					_ = c.Error(err)
 					return
 				}
-				// 注入配置脚本到 HTML
-				html := injectConfigToHTML(string(data), webBasePath)
-				c.Data(200, "text/html; charset=utf-8", []byte(html))
+				servePublicHTML(c, data, "text/html; charset=utf-8", webBasePath)
 			}
 
 			// 静态资源始终挂载到根路径
@@ -663,6 +692,9 @@ func Run() {
 	// 处理前端路由 (SPA History Mode) 和静态文件
 	// 必须在所有 backend 路由注册之后注册
 	r.NoRoute(func(c *gin.Context) {
+		if api.RejectPreviewCrawler(c) {
+			return
+		}
 		path := c.Request.URL.Path
 
 		// API 请求直接返回 404
@@ -723,8 +755,7 @@ func Run() {
 				}
 				// 如果是 HTML 文件，注入配置
 				if strings.HasSuffix(filePath, ".html") {
-					html := injectConfigToHTML(string(data), webBasePath)
-					c.Data(200, contentType, []byte(html))
+					servePublicHTML(c, data, contentType, webBasePath)
 				} else if filePath == "manifest.webmanifest" {
 					// PWA manifest 特殊处理：修改 start_url
 					manifest := injectBasePathToManifest(string(data), webBasePath)
@@ -741,11 +772,10 @@ func Run() {
 				c.String(404, "Index file not found")
 				return
 			}
-			// 注入配置到 SPA fallback
-			html := injectConfigToHTML(string(data), webBasePath)
-			c.Data(200, "text/html; charset=utf-8", []byte(html))
+			servePublicHTML(c, data, "text/html; charset=utf-8", webBasePath)
 		} else {
 			// 开发环境 fallback
+			c.Header("X-Robots-Tag", api.RobotsNoIndexHeader)
 			c.File("./static/index.html")
 		}
 	})

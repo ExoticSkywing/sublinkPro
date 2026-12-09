@@ -11,7 +11,7 @@ import ErrorBoundary from './ErrorBoundary';
 // ==============================|| ROUTING RENDER ||============================== //
 
 // 从后端注入的配置中获取 basePath，回退到环境变量或根路径
-const basePath = window.__SUBLINK_CONFIG__?.basePath || import.meta.env.VITE_APP_BASE_NAME || '/';
+const basePath = window.__APP_CONFIG__?.basePath || import.meta.env.VITE_APP_BASE_NAME || '/';
 const DistributionPortal = Loadable(lazy(() => import('views/distribution/Portal')));
 
 // Keep upstream bookmarks and internal links working without moving their source files.

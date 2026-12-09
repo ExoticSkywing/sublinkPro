@@ -1,10 +1,7 @@
 package geoip
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/netip"
 	"os"
 	"strings"
@@ -16,7 +13,6 @@ import (
 
 	"github.com/lionsoul2014/ip2region/binding/golang/service"
 	"github.com/oschwald/geoip2-golang/v2"
-	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -197,55 +193,6 @@ func getOfflineIp2Region() *service.Ip2Region {
 }
 
 // formatCNRegion 规整中国省市格式（自动剔除直辖市/自治区后缀冗余）
-
-type coffeeGeoResponse struct {
-	Country     string `json:"country"`
-	Region      string `json:"region"`
-	City        string `json:"city"`
-	ISP         string `json:"isp"`
-	CountryCode string `json:"country_code"`
-}
-
-var (
-	coffeeClient = &http.Client{Timeout: 1500 * time.Millisecond}
-	coffeeFlight singleflight.Group
-)
-
-// fetchCoffeeGeo 当本地数据库无法定位城市或运营商时，作为在线备用源查询 ip.net.coffee
-func fetchCoffeeGeo(ip string) *coffeeGeoResponse {
-	val, err, _ := coffeeFlight.Do(ip, func() (any, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		defer cancel()
-
-		req, err := http.NewRequestWithContext(ctx, "GET", "https://ip.net.coffee/api/geoip/"+ip, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-		req.Header.Set("Referer", "https://ip.net.coffee/")
-
-		resp, err := coffeeClient.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("status: %d", resp.StatusCode)
-		}
-
-		var data coffeeGeoResponse
-		if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-			return nil, err
-		}
-		return &data, nil
-	})
-	if err != nil || val == nil {
-		return nil
-	}
-	return val.(*coffeeGeoResponse)
-}
-
 func formatCNRegion(prov, city string) string {
 	cleanProv := prov
 	for _, suffix := range []string{"特别行政区", "壮族自治区", "回族自治区", "维吾尔自治区", "自治区", "省", "市"} {
@@ -332,27 +279,6 @@ func GetLocation(ipStr string) (string, error) {
 				if isp == "" && rISP != "0" {
 					isp = rISP
 				}
-			}
-		}
-	}
-
-	// 若仍缺少城市或运营商信息，尝试从 ip.net.coffee 补充
-	if (city == "" && prov == "") || isp == "" {
-		if cGeo := fetchCoffeeGeo(ipStr); cGeo != nil {
-			if isocode == "" && cGeo.CountryCode != "" {
-				isocode = strings.ToUpper(cGeo.CountryCode)
-			}
-			if country == "" && cGeo.Country != "" {
-				country = cGeo.Country
-			}
-			if prov == "" && cGeo.Region != "" {
-				prov = cGeo.Region
-			}
-			if city == "" && cGeo.City != "" {
-				city = cGeo.City
-			}
-			if isp == "" && cGeo.ISP != "" {
-				isp = cGeo.ISP
 			}
 		}
 	}

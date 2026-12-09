@@ -494,6 +494,9 @@ func DistributionClient(c *gin.Context) {
 // Dependencies are arguments so HTTP tests can use isolated data and locations.
 // Production uses the trusted client IP and the bounded city fallback chain.
 func distributionClient(c *gin.Context, store *distribution.Store, locate func(string) (geoip.CityLocation, error)) {
+	if RejectPreviewCrawler(c) {
+		return
+	}
 	cfg, err := store.Settings(c.Request.Context())
 	if err != nil {
 		c.Status(http.StatusServiceUnavailable)

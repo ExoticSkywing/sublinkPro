@@ -42,7 +42,8 @@ import Pagination from 'components/Pagination';
 import { getScripts, addScript, updateScript, deleteScript, getScriptUsage } from 'api/scripts';
 import { formatDateTime } from 'i18n/locales';
 
-// Monaco Editor
+// Monaco Editor (local bundled, zero CDN requests)
+import 'utils/monacoSetup';
 import Editor from '@monaco-editor/react';
 
 const buildDefaultScript = (t) => `// ${t('scripts.template.modifyNodes')}
@@ -244,7 +245,7 @@ export default function ScriptList() {
             <Link
               href="https://github.com/ZeroDeng01/sublinkPro/blob/main/docs/script_support.md"
               target="_blank"
-              rel="noopener"
+              rel="noopener noreferrer"
               sx={{ display: 'flex', alignItems: 'center' }}
             >
               <HelpOutlineIcon sx={{ mr: 0.5 }} fontSize="small" />
@@ -265,7 +266,7 @@ export default function ScriptList() {
           <Link
             href="https://github.com/ZeroDeng01/sublinkPro/blob/main/docs/script_support.md"
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             sx={{ display: 'flex', alignItems: 'center' }}
           >
             <HelpOutlineIcon sx={{ mr: 0.5 }} fontSize="small" />

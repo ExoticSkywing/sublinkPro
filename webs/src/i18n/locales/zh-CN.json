@@ -4327,7 +4327,7 @@
       "hiddenHint": "还有 {{count}} 项未显示"
     },
     "starGuide": {
-      "title": "支持 Sublink Pro",
+      "title": "关于 ParaSpace",
       "descriptionPrefix": "如果这个项目对你有帮助，欢迎在 GitHub 点一个 Star。",
       "descriptionSuffix": "你的支持会帮助项目持续改进。",
       "dontShowAgain": "不再提示",

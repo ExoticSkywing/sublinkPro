@@ -22,7 +22,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 
-# 把前端构建产物复制到 static 目录
+# 清理可能残留的旧静态目录，再复制前端构建产物
+RUN rm -rf ./static
 COPY --from=frontend-builder /frontend/webs/dist ./static
 
 RUN CGO_ENABLED=0 go build -tags=prod -ldflags="-s -w" -o sublinkPro

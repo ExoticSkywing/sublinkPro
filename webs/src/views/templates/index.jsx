@@ -70,7 +70,8 @@ import { getNodes } from 'api/nodes';
 import { withAlpha } from 'utils/colorUtils';
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 
-// Monaco Editor
+// Monaco Editor (local bundled, zero CDN requests)
+import 'utils/monacoSetup';
 import Editor, { DiffEditor } from '@monaco-editor/react';
 
 const createEmptyTemplateAIAssistant = () => ({

@@ -16,7 +16,16 @@ export default function CardSecondaryAction({ title, link, icon }) {
     <Tooltip title={title || 'Reference'} placement="left">
       <ButtonBase disableRipple>
         {!icon && (
-          <Avatar component={Link} href={link} aria-label="redirect pages" target="_blank" alt="MUI Logo" size="badge" outline>
+          <Avatar
+            component={Link}
+            href={link}
+            aria-label="redirect pages"
+            target="_blank"
+            rel="noopener noreferrer"
+            alt="MUI Logo"
+            size="badge"
+            outline
+          >
             <svg width="500" height="500" viewBox="0 0 500 500" fill="none" xmlns="http://www.w3.org/2000/svg">
               <g clipPath="url(#clip0)">
                 <path d="M100 260.9V131L212.5 195.95V239.25L137.5 195.95V282.55L100 260.9Z" fill={theme.vars.palette.primary[800]} />
@@ -39,7 +48,16 @@ export default function CardSecondaryAction({ title, link, icon }) {
           </Avatar>
         )}
         {icon && (
-          <Avatar component={Link} href={link} target="_blank" size="badge" color="primary" outline aria-label="material-ui">
+          <Avatar
+            component={Link}
+            href={link}
+            target="_blank"
+            rel="noopener noreferrer"
+            size="badge"
+            color="primary"
+            outline
+            aria-label="material-ui"
+          >
             {icon}
           </Avatar>
         )}

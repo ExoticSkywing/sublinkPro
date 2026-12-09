@@ -20,6 +20,9 @@ import (
 // 默认下载地址
 const DefaultGeoIPDownloadURL = "https://git.io/GeoLite2-City.mmdb"
 
+// defaultGeoIPUserAgent 使用中性标准浏览器 UA，避免出站下载暴露面板身份。
+const defaultGeoIPUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 // 下载状态
 var (
 	downloadMu       sync.Mutex
@@ -248,7 +251,7 @@ func downloadGeoIPFile(url string, useProxy bool, proxyLink string) error {
 	if err != nil {
 		return fmt.Errorf("创建请求失败: %v", err)
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; SublinkPro/1.0)")
+	req.Header.Set("User-Agent", defaultGeoIPUserAgent)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -474,7 +477,7 @@ func downloadGeoIPFileWithProgress(url string, useProxy bool, proxyLink string, 
 	if err != nil {
 		return fmt.Errorf("创建请求失败: %v", err)
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; SublinkPro/1.0)")
+	req.Header.Set("User-Agent", defaultGeoIPUserAgent)
 
 	resp, err := client.Do(req)
 	if err != nil {

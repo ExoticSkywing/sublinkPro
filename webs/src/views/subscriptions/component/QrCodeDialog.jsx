@@ -114,7 +114,7 @@ export default function QrCodeDialog({ open, title, url, onClose, onCopy }) {
         }}
       >
         <Button onClick={() => onCopy(url)}>{t('common.copy')}</Button>
-        <Button onClick={() => window.open(url)}>{t('common.open')}</Button>
+        <Button onClick={() => window.open(url, '_blank', 'noopener,noreferrer')}>{t('common.open')}</Button>
         <Button onClick={onClose} variant="outlined">
           {t('common.close')}
         </Button>

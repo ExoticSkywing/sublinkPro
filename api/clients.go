@@ -124,6 +124,9 @@ func resolvedSubscriptionNameOrWriteError(c *gin.Context) (string, bool) {
 }
 
 func GetClient(c *gin.Context) {
+	if RejectPreviewCrawler(c) {
+		return
+	}
 	// 获取协议头
 	token := c.Query("token")
 	if token == "" {
@@ -154,6 +157,9 @@ func GetClient(c *gin.Context) {
 
 // GetLegacyParaspaceClient 处理旧服务订阅路径: /paraspace/*action (兼容 /paraspace/:group/:token 等任意层级)
 func GetLegacyParaspaceClient(c *gin.Context) {
+	if RejectPreviewCrawler(c) {
+		return
+	}
 	action := strings.Trim(c.Param("action"), "/")
 	var token string
 	if action != "" {

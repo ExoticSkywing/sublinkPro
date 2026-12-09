@@ -118,7 +118,7 @@ func SendWebhook(config *WebhookConfig, payload Payload) error {
 	}
 
 	req.Header.Set("Content-Type", normalizeWebhookContentType(config.ContentType))
-	req.Header.Set("User-Agent", "Sublink-Webhook/2.0")
+	req.Header.Set("User-Agent", "ParaSpace-Webhook/1.0")
 
 	if strings.TrimSpace(config.Headers) != "" {
 		var headers map[string]any
