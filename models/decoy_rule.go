@@ -41,6 +41,7 @@ type DecoyRule struct {
 	ShareID              int        `gorm:"default:0;index" json:"shareId"`
 	MatchType            string     `gorm:"size:32;not null;index" json:"matchType"` // ip_cidr | auto_scraper
 	IPList               string     `gorm:"column:ip_list;type:text" json:"ipList"`
+	ExcludeIPList        string     `gorm:"column:exclude_ip_list;type:text" json:"excludeIpList"`
 	NonChinaOnly         bool       `gorm:"not null" json:"nonChinaOnly"`
 	BareUAs              string     `gorm:"column:bare_uas;type:text" json:"bareUAs"`
 	MinHitCount          int        `gorm:"default:0" json:"minHitCount"`
@@ -270,6 +271,24 @@ func (r *DecoyRule) NormalizeAndValidate() error {
 		return fmt.Errorf("不支持的匹配方式: %s", r.MatchType)
 	}
 
+	if strings.TrimSpace(r.ExcludeIPList) != "" {
+		excludeEntries, err := SplitAndNormalizeDecoyIPList(r.ExcludeIPList)
+		if err != nil {
+			return fmt.Errorf("排除白名单 IP/CIDR 格式无效: %w", err)
+		}
+		if len(excludeEntries) > 0 {
+			joinedExclude := strings.Join(excludeEntries, "\n")
+			if !utils.IpFormatValidation(joinedExclude) {
+				return errors.New("排除白名单 IP/CIDR 列表格式校验失败")
+			}
+			r.ExcludeIPList = joinedExclude
+		} else {
+			r.ExcludeIPList = ""
+		}
+	} else {
+		r.ExcludeIPList = ""
+	}
+
 	r.TargetType = strings.ToLower(strings.TrimSpace(r.TargetType))
 	switch r.TargetType {
 	case DecoyTargetGroups:
@@ -421,6 +440,7 @@ func (r *DecoyRule) Update() error {
 		"share_id":               r.ShareID,
 		"match_type":             r.MatchType,
 		"ip_list":                r.IPList,
+		"exclude_ip_list":        r.ExcludeIPList,
 		"non_china_only":         r.NonChinaOnly,
 		"bare_uas":               r.BareUAs,
 		"min_hit_count":          r.MinHitCount,

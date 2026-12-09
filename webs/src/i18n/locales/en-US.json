@@ -2652,6 +2652,10 @@
       "feedDecoy": "Feed Decoy",
       "restoreNormal": "Restore",
       "switchTarget": "Switch Target",
+      "excludeWhitelistBadge": "Excludes {{count}} whitelisted",
+      "whitelistedBadge": "Whitelisted",
+      "whitelistAllow": "Whitelist",
+      "cancelWhitelist": "Remove Whitelist",
       "columns": {
         "name": "Rule Name",
         "enabled": "Enabled",
@@ -2673,6 +2677,8 @@
         "matchType": "Match Type",
         "ipList": "IP / CIDR List",
         "ipListHint": "Supports individual IPv4/IPv6 addresses or CIDR blocks, separated by commas or newlines",
+        "excludeIpList": "Whitelist Exclude IP / CIDR (Bypass Rule)",
+        "excludeIpListHint": "Supports individual IPv4/IPv6 addresses or CIDR blocks, separated by commas or newlines; self-hosted services or trusted IPs listed here never trigger this decoy rule and always receive real nodes",
         "nonChinaOnly": "Non-Mainland China IPs only (automatically skips Mainland CN & private IPs)",
         "bareUAs": "Bare Scraper User-Agents",
         "bareUAsHint": "Comma or newline separated; entries without '/' match exactly (e.g. clash.meta, never hitting clash-verge/ or FlClash/), entries ending with '/' match by prefix (e.g. curl/, python-requests/)",
@@ -2714,7 +2720,13 @@
         "removed": "Restored normal feed for {{ip}}",
         "removedNone": "{{ip}} was not found in manual IP decoy rules",
         "removedStillAuto": "Removed manual IP rule for {{ip}}, but it still matches an auto-scraper decoy rule",
-        "removeFailed": "Failed to restore normal feed"
+        "removeFailed": "Failed to restore normal feed",
+        "excluded": "Whitelisted {{ip}} (updated {{count}} rules)",
+        "excludedNone": "No active decoy rules in scope to whitelist {{ip}}",
+        "excludeFailed": "Failed to whitelist IP",
+        "unexcluded": "Removed {{ip}} from whitelist (updated {{count}} rules)",
+        "unexcludedNone": "Exact IP {{ip}} not found in scoped whitelists (if matched via CIDR, edit the rule directly)",
+        "unexcludeFailed": "Failed to remove IP from whitelist"
       },
       "validation": {
         "nameRequired": "Please enter a rule name",

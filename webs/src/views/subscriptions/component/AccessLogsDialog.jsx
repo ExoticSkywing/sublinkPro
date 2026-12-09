@@ -50,13 +50,14 @@ import RouterIcon from '@mui/icons-material/Router';
 import ShieldOutlinedIcon from '@mui/icons-material/ShieldOutlined';
 import SwapHorizIcon from '@mui/icons-material/SwapHoriz';
 import UndoIcon from '@mui/icons-material/Undo';
-import { getDecoyOptions, getDecoyRules, quickRemoveDecoy } from 'api/decoy';
+import VerifiedUserOutlinedIcon from '@mui/icons-material/VerifiedUserOutlined';
+import { getDecoyOptions, getDecoyRules, quickExcludeDecoyIP, quickRemoveDecoy, quickUnexcludeDecoyIP } from 'api/decoy';
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 import { getReadableTextTokens, getSurfaceTokens } from 'themes/surfaceTokens';
 import { withAlpha } from 'utils/colorUtils';
 import DecoyRulesDialog from './DecoyRulesDialog';
 import QuickDecoyPopover from './QuickDecoyPopover';
-import { findMatchingIpRule, formatDecoyTargetLabel } from './decoyUtils';
+import { findExcludedRulesForIp, findMatchingIpRule, formatDecoyTargetLabel, hasActiveAutoScraperRule } from './decoyUtils';
 
 const SORT_FIELDS = {
   ip: 'ip',
@@ -378,6 +379,7 @@ export default function AccessLogsDialog({
     replaceExisting: false
   });
   const [removingIp, setRemovingIp] = useState('');
+  const [excludingIp, setExcludingIp] = useState('');
   const [clearedIps, setClearedIps] = useState({});
   const [localToast, setLocalToast] = useState({ open: false, message: '', severity: 'success' });
   const { isDark } = useResolvedColorScheme();
@@ -425,28 +427,40 @@ export default function AccessLogsDialog({
   }, [safeLogs]);
 
   const activeIpRules = useMemo(() => decoyRules.filter((rule) => rule && rule.enabled && rule.matchType === 'ip_cidr'), [decoyRules]);
+  const hasAutoScraperRules = useMemo(
+    () => hasActiveAutoScraperRule(decoyRules, subscriptionId, shareId),
+    [decoyRules, subscriptionId, shareId]
+  );
 
   const amberMain = theme.palette.warning.main;
   const amberText = isDark ? theme.palette.warning.light : theme.palette.warning.dark;
+  const successMain = theme.palette.success.main;
+  const successText = isDark ? theme.palette.success.light : theme.palette.success.dark;
 
   const getRowDecoyInfo = useCallback(
     (log) => {
+      const excludedRules = findExcludedRulesForIp(log?.IP, decoyRules, subscriptionId, shareId);
+      const isExcluded = excludedRules.length > 0;
       const matchedIpRule = findMatchingIpRule(log?.IP, decoyRules, subscriptionId, shareId);
       if (matchedIpRule) {
         return {
           isDecoy: true,
           label: formatDecoyTargetLabel(matchedIpRule, decoyOptions.subscriptions, t),
-          matchedIpRule
+          matchedIpRule,
+          isExcluded,
+          excludedRules
         };
       }
-      if (log?.decoyLabel && !clearedIps[log.IP]) {
+      if (!isExcluded && log?.decoyLabel && !clearedIps[log.IP]) {
         return {
           isDecoy: true,
           label: log.decoyLabel,
-          matchedIpRule: null
+          matchedIpRule: null,
+          isExcluded: false,
+          excludedRules
         };
       }
-      return { isDecoy: false, label: '', matchedIpRule: null };
+      return { isDecoy: false, label: '', matchedIpRule: null, isExcluded, excludedRules };
     },
     [decoyRules, decoyOptions.subscriptions, subscriptionId, shareId, clearedIps, t]
   );
@@ -464,7 +478,7 @@ export default function AccessLogsDialog({
 
   const handleQuickRemove = async (log) => {
     const ip = log?.IP;
-    if (!ip || removingIp) return;
+    if (!ip || removingIp || excludingIp) return;
     setRemovingIp(ip);
     try {
       const res = await quickRemoveDecoy({
@@ -490,6 +504,62 @@ export default function AccessLogsDialog({
       notify(error?.message || t('subscriptions.decoy.messages.removeFailed'), 'error');
     } finally {
       setRemovingIp('');
+    }
+  };
+
+  const handleQuickExclude = async (log) => {
+    const ip = log?.IP;
+    if (!ip || excludingIp || removingIp) return;
+    setExcludingIp(ip);
+    try {
+      const res = await quickExcludeDecoyIP({
+        ip,
+        subscriptionId: Number(subscriptionId || 0),
+        shareId: Number(shareId || 0),
+        ua: log?.UA || ''
+      });
+      const data = res?.data || {};
+      const affectedCount = Number(data.affectedCount || 0);
+      if (affectedCount > 0) {
+        setClearedIps((prev) => ({ ...prev, [ip]: true }));
+      }
+      await loadDecoyState();
+      onRefreshLogs?.();
+      if (affectedCount > 0) {
+        notify(t('subscriptions.decoy.messages.excluded', { ip, count: affectedCount }), 'success');
+      } else {
+        notify(t('subscriptions.decoy.messages.excludedNone', { ip }), 'info');
+      }
+    } catch (error) {
+      notify(error?.message || t('subscriptions.decoy.messages.excludeFailed'), 'error');
+    } finally {
+      setExcludingIp('');
+    }
+  };
+
+  const handleQuickUnexclude = async (log) => {
+    const ip = log?.IP;
+    if (!ip || excludingIp || removingIp) return;
+    setExcludingIp(ip);
+    try {
+      const res = await quickUnexcludeDecoyIP({
+        ip,
+        subscriptionId: Number(subscriptionId || 0),
+        shareId: Number(shareId || 0)
+      });
+      const data = res?.data || {};
+      const removedCount = Number(data.removedCount || 0);
+      await loadDecoyState();
+      onRefreshLogs?.();
+      if (removedCount > 0) {
+        notify(t('subscriptions.decoy.messages.unexcluded', { ip, count: removedCount }), 'success');
+      } else {
+        notify(t('subscriptions.decoy.messages.unexcludedNone', { ip }), 'info');
+      }
+    } catch (error) {
+      notify(error?.message || t('subscriptions.decoy.messages.unexcludeFailed'), 'error');
+    } finally {
+      setExcludingIp('');
     }
   };
 
@@ -1145,7 +1215,9 @@ export default function AccessLogsDialog({
 
   const renderDecoyControls = (log) => {
     const info = getRowDecoyInfo(log);
-    const isRemoving = removingIp === log.IP;
+    const isBusy = removingIp === log.IP || excludingIp === log.IP;
+    const excludedTooltip = info.excludedRules.map((rule) => rule.name).join(', ');
+
     if (info.isDecoy) {
       return (
         <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
@@ -1168,20 +1240,33 @@ export default function AccessLogsDialog({
           <Button
             size="small"
             variant="outlined"
-            color="inherit"
-            startIcon={<UndoIcon sx={{ fontSize: 14 }} />}
-            disabled={isRemoving}
-            onClick={() => handleQuickRemove(log)}
-            sx={{ minWidth: 'auto', px: 1, py: 0.25, fontSize: '0.72rem', lineHeight: 1.4 }}
+            color="success"
+            startIcon={<VerifiedUserOutlinedIcon sx={{ fontSize: 14 }} />}
+            disabled={isBusy}
+            onClick={() => handleQuickExclude(log)}
+            sx={{ minWidth: 'auto', px: 1, py: 0.25, fontSize: '0.72rem', lineHeight: 1.4, whiteSpace: 'nowrap' }}
           >
-            {t('subscriptions.decoy.restoreNormal')}
+            {t('subscriptions.decoy.whitelistAllow')}
           </Button>
+          {info.matchedIpRule && (
+            <Button
+              size="small"
+              variant="outlined"
+              color="inherit"
+              startIcon={<UndoIcon sx={{ fontSize: 14 }} />}
+              disabled={isBusy}
+              onClick={() => handleQuickRemove(log)}
+              sx={{ minWidth: 'auto', px: 1, py: 0.25, fontSize: '0.72rem', lineHeight: 1.4 }}
+            >
+              {t('subscriptions.decoy.restoreNormal')}
+            </Button>
+          )}
           <Button
             size="small"
             variant="text"
             color="warning"
             startIcon={<SwapHorizIcon sx={{ fontSize: 14 }} />}
-            disabled={isRemoving}
+            disabled={isBusy}
             onClick={(event) => handleOpenQuickPopover(event, log, true)}
             sx={{ minWidth: 'auto', px: 0.75, py: 0.25, fontSize: '0.72rem', lineHeight: 1.4 }}
           >
@@ -1191,17 +1276,67 @@ export default function AccessLogsDialog({
       );
     }
 
+    if (info.isExcluded) {
+      return (
+        <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+          <Tooltip title={excludedTooltip} arrow>
+            <Chip
+              size="small"
+              icon={<VerifiedUserOutlinedIcon sx={{ fontSize: '14px !important', color: `${successText} !important` }} />}
+              label={t('subscriptions.decoy.whitelistedBadge')}
+              sx={{
+                height: 24,
+                fontSize: '0.72rem',
+                fontWeight: 600,
+                bgcolor: withAlpha(successMain, isDark ? 0.22 : 0.14),
+                color: successText,
+                border: '1px solid',
+                borderColor: withAlpha(successMain, 0.42)
+              }}
+            />
+          </Tooltip>
+          <Button
+            size="small"
+            variant="outlined"
+            color="inherit"
+            startIcon={<UndoIcon sx={{ fontSize: 14 }} />}
+            disabled={isBusy}
+            onClick={() => handleQuickUnexclude(log)}
+            sx={{ minWidth: 'auto', px: 1, py: 0.25, fontSize: '0.72rem', lineHeight: 1.4, whiteSpace: 'nowrap' }}
+          >
+            {t('subscriptions.decoy.cancelWhitelist')}
+          </Button>
+        </Stack>
+      );
+    }
+
     return (
-      <Button
-        size="small"
-        variant="outlined"
-        color="warning"
-        startIcon={<ShieldOutlinedIcon sx={{ fontSize: 14 }} />}
-        onClick={(event) => handleOpenQuickPopover(event, log, false)}
-        sx={{ minWidth: 'auto', px: 1, py: 0.25, fontSize: '0.74rem', lineHeight: 1.4, whiteSpace: 'nowrap' }}
-      >
-        {t('subscriptions.decoy.feedDecoy')}
-      </Button>
+      <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+        <Button
+          size="small"
+          variant="outlined"
+          color="warning"
+          startIcon={<ShieldOutlinedIcon sx={{ fontSize: 14 }} />}
+          disabled={isBusy}
+          onClick={(event) => handleOpenQuickPopover(event, log, false)}
+          sx={{ minWidth: 'auto', px: 1, py: 0.25, fontSize: '0.74rem', lineHeight: 1.4, whiteSpace: 'nowrap' }}
+        >
+          {t('subscriptions.decoy.feedDecoy')}
+        </Button>
+        {hasAutoScraperRules && (
+          <Button
+            size="small"
+            variant="outlined"
+            color="success"
+            startIcon={<VerifiedUserOutlinedIcon sx={{ fontSize: 14 }} />}
+            disabled={isBusy}
+            onClick={() => handleQuickExclude(log)}
+            sx={{ minWidth: 'auto', px: 1, py: 0.25, fontSize: '0.74rem', lineHeight: 1.4, whiteSpace: 'nowrap' }}
+          >
+            {t('subscriptions.decoy.whitelistAllow')}
+          </Button>
+        )}
+      </Stack>
     );
   };
 

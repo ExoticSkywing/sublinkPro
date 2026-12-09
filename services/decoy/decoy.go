@@ -141,6 +141,34 @@ type QuickRemoveResult struct {
 	StillMatchedAutoRule bool  `json:"stillMatchedAutoRule"`
 }
 
+// QuickExcludeInput 访问日志一键放行（加入排除白名单）请求参数。
+type QuickExcludeInput struct {
+	IP             string `json:"ip"`
+	SubscriptionID int    `json:"subscriptionId"`
+	ShareID        int    `json:"shareId"`
+	UA             string `json:"ua,omitempty"`
+	RuleIDs        []int  `json:"ruleIds,omitempty"`
+}
+
+// QuickExcludeResult 访问日志一键放行响应结果。
+type QuickExcludeResult struct {
+	ExcludedRuleIDs []int `json:"excludedRuleIds"`
+	AffectedCount   int   `json:"affectedCount"`
+}
+
+// QuickUnexcludeInput 访问日志一键取消放行（移出排除白名单）请求参数。
+type QuickUnexcludeInput struct {
+	IP             string `json:"ip"`
+	SubscriptionID int    `json:"subscriptionId"`
+	ShareID        int    `json:"shareId"`
+}
+
+// QuickUnexcludeResult 访问日志一键取消放行响应结果。
+type QuickUnexcludeResult struct {
+	AffectedRuleIDs []int `json:"affectedRuleIds"`
+	RemovedCount    int   `json:"removedCount"`
+}
+
 // Evaluate 按 priority ASC, id ASC 评估启用的诱饵规则；命中时异步记录命中统计并返回决策。
 func Evaluate(in EvalInput) (*Decision, bool) {
 	return evaluate(in, true)
@@ -200,6 +228,10 @@ func ruleMatchesScope(rule models.DecoyRule, subscriptionID, shareID int) bool {
 }
 
 func matchRule(rule models.DecoyRule, normalizedIP, ua string, currentLogCount int) (string, bool) {
+	// 排除白名单最高优先级：命中 excludeIpList 时当前规则直接跳过放行。
+	if normalizedIP != "" && strings.TrimSpace(rule.ExcludeIPList) != "" && utils.IsIpInCidr(normalizedIP, rule.ExcludeIPList) {
+		return "", false
+	}
 	switch rule.MatchType {
 	case models.DecoyMatchIPCIDR:
 		if normalizedIP == "" || strings.TrimSpace(rule.IPList) == "" {
@@ -743,4 +775,202 @@ func matchesAnyAutoScraperRule(normalizedIP, ua string, subscriptionID, shareID,
 		}
 	}
 	return false
+}
+
+func matchesAnyEnabledRuleInScope(normalizedIP, ua string, subscriptionID, shareID, currentLogCount int) bool {
+	rules := models.ListDecoyRules()
+	for _, rule := range rules {
+		if !rule.Enabled {
+			continue
+		}
+		if subscriptionID > 0 || shareID > 0 {
+			if !ruleMatchesScope(rule, subscriptionID, shareID) {
+				continue
+			}
+		}
+		if _, matched := matchRule(rule, normalizedIP, ua, currentLogCount); matched {
+			return true
+		}
+	}
+	return false
+}
+
+// QuickExcludeIP 将指定 IP 加入命中的诱饵规则（或指定 ruleIds / 当前作用域已启用的 auto_scraper 规则）的排除白名单，并清除访问日志诱饵标记。
+func QuickExcludeIP(in QuickExcludeInput) (*QuickExcludeResult, error) {
+	rawIP := strings.TrimSpace(in.IP)
+	if rawIP == "" {
+		return nil, errors.New("IP 地址不能为空")
+	}
+	if strings.ContainsAny(rawIP, ",;\n\r，") {
+		return nil, errors.New("一键放行仅支持单个 IP 或 CIDR")
+	}
+	normIP, err := models.NormalizeDecoyIPEntry(rawIP)
+	if err != nil {
+		return nil, err
+	}
+
+	resolvedSubID := in.SubscriptionID
+	if in.ShareID > 0 && resolvedSubID <= 0 {
+		if share, err := models.GetSubscriptionShareByID(in.ShareID); err == nil && share != nil {
+			resolvedSubID = share.SubscriptionID
+		}
+	}
+
+	ua := strings.TrimSpace(in.UA)
+	logCount := 0
+	var subLog *models.SubLogs
+	if found, ok := models.FindSubLog(resolvedSubID, in.ShareID, normIP); ok && found != nil {
+		subLog = found
+		if ua == "" {
+			ua = found.UA
+		}
+		logCount = found.Count
+	}
+
+	var targetRules []models.DecoyRule
+	if len(in.RuleIDs) > 0 {
+		seenID := make(map[int]struct{}, len(in.RuleIDs))
+		for _, id := range in.RuleIDs {
+			if id <= 0 {
+				continue
+			}
+			if _, exists := seenID[id]; exists {
+				continue
+			}
+			seenID[id] = struct{}{}
+			rule, err := models.GetDecoyRuleByID(id)
+			if err != nil {
+				return nil, fmt.Errorf("未找到目标规则(id=%d): %w", id, err)
+			}
+			targetRules = append(targetRules, *rule)
+		}
+	} else {
+		allRules := models.ListDecoyRules()
+		enabledInScope := make([]models.DecoyRule, 0, len(allRules))
+		for _, rule := range allRules {
+			if !rule.Enabled {
+				continue
+			}
+			if !ruleAppliesToRemoveScope(rule, resolvedSubID, in.ShareID) {
+				continue
+			}
+			enabledInScope = append(enabledInScope, rule)
+		}
+
+		// 第一轮：收集当前会命中该 IP/UA（或日志上仍标记着该规则）的启用规则
+		for _, rule := range enabledInScope {
+			_, matched := matchRule(rule, normIP, ua, logCount)
+			taggedInLog := subLog != nil && subLog.DecoyRuleID == rule.ID &&
+				!(strings.TrimSpace(rule.ExcludeIPList) != "" && utils.IsIpInCidr(normIP, rule.ExcludeIPList))
+			if matched || taggedInLog {
+				targetRules = append(targetRules, rule)
+			}
+		}
+
+		// 第二轮兜底：若当前未命中任何规则，则默认加入当前作用域内所有已启用的 auto_scraper 规则的排除白名单，方便提前放行可信海外机器
+		if len(targetRules) == 0 {
+			for _, rule := range enabledInScope {
+				if rule.MatchType == models.DecoyMatchAutoScraper {
+					targetRules = append(targetRules, rule)
+				}
+			}
+		}
+	}
+
+	result := &QuickExcludeResult{
+		ExcludedRuleIDs: []int{},
+	}
+
+	for _, rule := range targetRules {
+		existing, err := models.SplitAndNormalizeDecoyIPList(rule.ExcludeIPList)
+		if err != nil {
+			return nil, err
+		}
+		alreadyPresent := false
+		for _, entry := range existing {
+			if entry == normIP {
+				alreadyPresent = true
+				break
+			}
+		}
+		if alreadyPresent {
+			continue
+		}
+		existing = append(existing, normIP)
+		rule.ExcludeIPList = strings.Join(existing, "\n")
+		if err := rule.Update(); err != nil {
+			return nil, err
+		}
+		result.ExcludedRuleIDs = append(result.ExcludedRuleIDs, rule.ID)
+		result.AffectedCount++
+	}
+
+	// 同步清理访问日志上的诱饵标记：若该 IP 在本作用域内已不再命中任何启用规则则全量清理，否则清理本次放行的规则标记
+	if !matchesAnyEnabledRuleInScope(normIP, ua, resolvedSubID, in.ShareID, logCount) {
+		if err := models.ClearSubLogsDecoy(normIP, resolvedSubID, in.ShareID, nil); err != nil {
+			utils.Warn("清理访问日志诱饵标记失败(ip=%s): %v", normIP, err)
+		}
+	} else if len(result.ExcludedRuleIDs) > 0 {
+		if err := models.ClearSubLogsDecoy(normIP, resolvedSubID, in.ShareID, result.ExcludedRuleIDs); err != nil {
+			utils.Warn("清理访问日志诱饵标记失败(ip=%s): %v", normIP, err)
+		}
+	}
+
+	return result, nil
+}
+
+// QuickUnexcludeIP 从当前作用域内包含指定精确 IP 的规则的排除白名单中移除它。
+func QuickUnexcludeIP(in QuickUnexcludeInput) (*QuickUnexcludeResult, error) {
+	rawIP := strings.TrimSpace(in.IP)
+	if rawIP == "" {
+		return nil, errors.New("IP 地址不能为空")
+	}
+	normIP, err := models.NormalizeDecoyIPEntry(rawIP)
+	if err != nil {
+		return nil, err
+	}
+
+	resolvedSubID := in.SubscriptionID
+	if in.ShareID > 0 && resolvedSubID <= 0 {
+		if share, err := models.GetSubscriptionShareByID(in.ShareID); err == nil && share != nil {
+			resolvedSubID = share.SubscriptionID
+		}
+	}
+
+	result := &QuickUnexcludeResult{
+		AffectedRuleIDs: []int{},
+	}
+
+	rules := models.ListDecoyRules()
+	for _, rule := range rules {
+		if !ruleAppliesToRemoveScope(rule, resolvedSubID, in.ShareID) {
+			continue
+		}
+		entries, err := models.SplitAndNormalizeDecoyIPList(rule.ExcludeIPList)
+		if err != nil || len(entries) == 0 {
+			continue
+		}
+
+		remaining := make([]string, 0, len(entries))
+		removed := false
+		for _, entry := range entries {
+			if ipEntryMatchesRemoval(entry, normIP) {
+				removed = true
+				continue
+			}
+			remaining = append(remaining, entry)
+		}
+		if !removed {
+			continue
+		}
+
+		rule.ExcludeIPList = strings.Join(remaining, "\n")
+		if err := rule.Update(); err != nil {
+			return nil, err
+		}
+		result.RemovedCount++
+		result.AffectedRuleIDs = append(result.AffectedRuleIDs, rule.ID)
+	}
+
+	return result, nil
 }

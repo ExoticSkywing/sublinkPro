@@ -170,7 +170,7 @@ func TestDecoyRuleCRUDCacheZeroValuesAndJSONContract(t *testing.T) {
 	}
 	for _, key := range []string{
 		"id", "name", "enabled", "priority", "scopeType", "subscriptionId", "shareId",
-		"matchType", "ipList", "nonChinaOnly", "bareUAs", "minHitCount", "targetType",
+		"matchType", "ipList", "excludeIpList", "nonChinaOnly", "bareUAs", "minHitCount", "targetType",
 		"targetGroups", "targetSubscriptionId", "updateIntervalHours", "hitCount",
 		"lastHitAt", "remark", "createdAt", "updatedAt",
 	} {
@@ -362,5 +362,150 @@ func TestSubLogsUpdateClearsDecoyFieldsWithoutClobberingSiblingShare(t *testing.
 	}
 	if int(m["decoyRuleId"].(float64)) != 9 || m["decoyLabel"].(string) != "订阅: 垃圾池" {
 		t.Fatalf("unexpected SubLogs JSON decoy fields: %s", string(b))
+	}
+}
+
+func TestDecoyMigration0042AddsExcludeIPListWithoutDataLoss(t *testing.T) {
+	oldDB := database.DB
+	oldDialect := database.Dialect
+	oldInitialized := database.IsInitialized
+
+	db, err := gorm.Open(sqlite.Open(testutil.UniqueMemoryDSN(t, "decoy_migration_0042_test")), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	database.DB = db
+	database.Dialect = database.DialectSQLite
+	database.IsInitialized = false
+	ResetDecoyRulesCache()
+	t.Cleanup(func() {
+		database.DB = oldDB
+		database.Dialect = oldDialect
+		database.IsInitialized = oldInitialized
+		ResetDecoyRulesCache()
+		testutil.CloseDB(t, db)
+	})
+
+	// 模拟已运行 0041 迁移、尚无 exclude_ip_list 列的旧 decoy_rules 表及已有规则
+	if err := db.Exec(`
+		CREATE TABLE decoy_rules (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			enabled NUMERIC NOT NULL,
+			priority INTEGER NOT NULL,
+			scope_type TEXT DEFAULT 'all',
+			subscription_id INTEGER DEFAULT 0,
+			share_id INTEGER DEFAULT 0,
+			match_type TEXT NOT NULL,
+			ip_list TEXT,
+			non_china_only NUMERIC NOT NULL,
+			bare_uas TEXT,
+			min_hit_count INTEGER DEFAULT 0,
+			target_type TEXT NOT NULL,
+			target_groups_json TEXT,
+			target_subscription_id INTEGER DEFAULT 0,
+			update_interval_hours INTEGER NOT NULL,
+			hit_count INTEGER DEFAULT 0,
+			last_hit_at DATETIME,
+			remark TEXT,
+			created_at DATETIME,
+			updated_at DATETIME
+		)
+	`).Error; err != nil {
+		t.Fatalf("create legacy decoy_rules table: %v", err)
+	}
+	if err := db.Exec(`
+		INSERT INTO decoy_rules (
+			name, enabled, priority, scope_type, match_type, non_china_only, bare_uas,
+			min_hit_count, target_type, target_groups_json, update_interval_hours, hit_count
+		) VALUES (
+			'overseas-auto', 1, 50, 'all', 'auto_scraper', 1, 'clash.meta',
+			0, 'groups', '["蜜罐池"]', 72, 15
+		)
+	`).Error; err != nil {
+		t.Fatalf("insert legacy decoy_rule row: %v", err)
+	}
+
+	// 执行与 0042_add_decoy_rule_exclude_ip_list 一致的迁移逻辑（并验证幂等）
+	for i := 0; i < 2; i++ {
+		if !db.Migrator().HasColumn(&DecoyRule{}, "exclude_ip_list") {
+			if err := db.Migrator().AddColumn(&DecoyRule{}, "exclude_ip_list"); err != nil {
+				t.Fatalf("add exclude_ip_list column (pass %d): %v", i, err)
+			}
+		}
+	}
+
+	if err := InitDecoyRulesCache(); err != nil {
+		t.Fatalf("init decoy rules cache after 0042: %v", err)
+	}
+	rules := ListDecoyRules()
+	if len(rules) != 1 {
+		t.Fatalf("expected 1 preserved rule after 0042 migration, got %d", len(rules))
+	}
+	if rules[0].Name != "overseas-auto" || rules[0].HitCount != 15 || rules[0].ExcludeIPList != "" {
+		t.Fatalf("unexpected migrated rule state: %+v", rules[0])
+	}
+
+	// 确认迁移后可正常写入和清空 exclude_ip_list
+	rules[0].ExcludeIPList = "185.200.65.84"
+	if err := rules[0].Update(); err != nil {
+		t.Fatalf("update exclude_ip_list after migration: %v", err)
+	}
+	got, err := GetDecoyRuleByID(rules[0].ID)
+	if err != nil || got.ExcludeIPList != "185.200.65.84" || got.HitCount != 15 {
+		t.Fatalf("unexpected updated rule after migration: %+v err=%v", got, err)
+	}
+}
+
+func TestDecoyRuleExcludeIPListValidationNormalizationAndClear(t *testing.T) {
+	setupDecoyModelTestDB(t)
+
+	// 非法排除白名单应校验失败
+	badRule := &DecoyRule{
+		Name:          "bad-exclude",
+		Enabled:       true,
+		ScopeType:     DecoyScopeAll,
+		MatchType:     DecoyMatchAutoScraper,
+		NonChinaOnly:  true,
+		BareUAs:       "clash.meta",
+		ExcludeIPList: "185.200.65.84, invalid-cidr",
+		TargetType:    DecoyTargetGroups,
+		TargetGroups:  []string{"蜜罐池"},
+	}
+	if err := badRule.Create(); err == nil {
+		t.Fatalf("expected validation error for invalid excludeIpList")
+	}
+
+	// 合法白名单应规范化、去重并支持 Update 清空
+	rule := &DecoyRule{
+		Name:          "auto-with-exclude",
+		Enabled:       true,
+		Priority:      50,
+		ScopeType:     DecoyScopeAll,
+		MatchType:     DecoyMatchAutoScraper,
+		NonChinaOnly:  true,
+		BareUAs:       "clash.meta",
+		ExcludeIPList: "::ffff:185.200.65.84, 185.200.65.84, 10.20.30.5/24",
+		TargetType:    DecoyTargetGroups,
+		TargetGroups:  []string{"蜜罐池"},
+	}
+	if err := rule.Create(); err != nil {
+		t.Fatalf("create rule with excludeIpList: %v", err)
+	}
+	if rule.ExcludeIPList != "185.200.65.84\n10.20.30.0/24" {
+		t.Fatalf("unexpected normalized ExcludeIPList: %q", rule.ExcludeIPList)
+	}
+
+	// 清空 ExcludeIPList 必须落库并同步缓存
+	rule.ExcludeIPList = ""
+	if err := rule.Update(); err != nil {
+		t.Fatalf("clear excludeIpList: %v", err)
+	}
+	if err := InitDecoyRulesCache(); err != nil {
+		t.Fatalf("reload decoy cache: %v", err)
+	}
+	reloaded, err := GetDecoyRuleByID(rule.ID)
+	if err != nil || reloaded.ExcludeIPList != "" {
+		t.Fatalf("expected cleared ExcludeIPList after reload, got %+v err=%v", reloaded, err)
 	}
 }

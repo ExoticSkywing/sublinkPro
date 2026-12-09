@@ -436,6 +436,18 @@ func RunMigrations() error {
 		utils.Error("执行迁移 0041_add_decoy_rules_and_sub_logs_columns 失败: %v", err)
 	}
 
+	// 0042_add_decoy_rule_exclude_ip_list - 为诱饵分流规则表补充排除白名单 IP/CIDR 字段
+	if err := database.RunCustomMigration("0042_add_decoy_rule_exclude_ip_list", func() error {
+		if !db.Migrator().HasColumn(&DecoyRule{}, "exclude_ip_list") {
+			if err := db.Migrator().AddColumn(&DecoyRule{}, "exclude_ip_list"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		utils.Error("执行迁移 0042_add_decoy_rule_exclude_ip_list 失败: %v", err)
+	}
+
 	if err := database.RunCustomMigration("0024_migrate_legacy_webhook_settings", func() error {
 		legacyURL, _ := GetSetting("webhook_url")
 		legacyMethod, _ := GetSetting("webhook_method")

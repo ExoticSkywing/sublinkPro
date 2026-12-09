@@ -19,5 +19,7 @@ func Decoy(r *gin.Engine) {
 		decoyGroup.GET("/options", api.DecoyOptions)
 		decoyGroup.POST("/quick-assign", api.DecoyQuickAssign)
 		decoyGroup.POST("/quick-remove", api.DecoyQuickRemove)
+		decoyGroup.POST("/quick-exclude", api.DecoyQuickExclude)
+		decoyGroup.POST("/quick-unexclude", api.DecoyQuickUnexclude)
 	}
 }

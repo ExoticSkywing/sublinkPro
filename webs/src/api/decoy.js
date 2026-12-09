@@ -55,6 +55,22 @@ export function quickRemoveDecoy(data) {
   });
 }
 
+export function quickExcludeDecoyIP(data) {
+  return request({
+    url: `${root}/quick-exclude`,
+    method: 'post',
+    data
+  });
+}
+
+export function quickUnexcludeDecoyIP(data) {
+  return request({
+    url: `${root}/quick-unexclude`,
+    method: 'post',
+    data
+  });
+}
+
 export const decoyAPI = {
   getRules: getDecoyRules,
   createRule: createDecoyRule,
@@ -62,5 +78,7 @@ export const decoyAPI = {
   deleteRule: deleteDecoyRule,
   getOptions: getDecoyOptions,
   quickAssign: quickAssignDecoy,
-  quickRemove: quickRemoveDecoy
+  quickRemove: quickRemoveDecoy,
+  quickExclude: quickExcludeDecoyIP,
+  quickUnexclude: quickUnexcludeDecoyIP
 };

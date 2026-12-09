@@ -781,3 +781,304 @@ func TestMiddlewareGetIpRecordsAndClearsDecoyFields(t *testing.T) {
 		t.Fatalf("expected DB decoy fields cleared, got %+v", dbLog)
 	}
 }
+
+func TestEvaluateExcludeIPListBypassesAutoScraperAndCIDR(t *testing.T) {
+	setupDecoyServiceTestDB(t)
+
+	restoreGeo := decoy.SetGeoLocationLookupForTest(func(ip string) (string, error) {
+		return "🇯🇵日本东京", nil
+	})
+	defer restoreGeo()
+
+	// 1. auto_scraper 规则排除用户自建东京机器 185.200.65.84
+	autoRule := &models.DecoyRule{
+		Name:                "auto-scraper-tokyo-exclude",
+		Enabled:             true,
+		Priority:            50,
+		ScopeType:           models.DecoyScopeAll,
+		MatchType:           models.DecoyMatchAutoScraper,
+		NonChinaOnly:        true,
+		BareUAs:             "clash.meta\ncurl/",
+		ExcludeIPList:       "185.200.65.84",
+		TargetType:          models.DecoyTargetGroups,
+		TargetGroups:        []string{"蜜罐池"},
+		UpdateIntervalHours: 72,
+	}
+	if err := autoRule.Create(); err != nil {
+		t.Fatalf("create auto rule: %v", err)
+	}
+
+	// 185.200.65.84 即使使用裸 clash.meta UA 也必须直接放行
+	if dec, hit := decoy.EvaluateDryRun(decoy.EvalInput{
+		IP:             "185.200.65.84",
+		UA:             "clash.meta",
+		SubscriptionID: 1,
+		ShareID:        4,
+	}); hit || dec != nil {
+		t.Fatalf("expected excluded IP 185.200.65.84 to bypass auto_scraper, got %+v", dec)
+	}
+	// IPv4-mapped IPv6 形式也应同样被排除放行
+	if dec, hit := decoy.EvaluateDryRun(decoy.EvalInput{
+		IP:             "::ffff:185.200.65.84",
+		UA:             "curl/8.5.0",
+		SubscriptionID: 1,
+		ShareID:        4,
+	}); hit || dec != nil {
+		t.Fatalf("expected mapped excluded IP to bypass auto_scraper, got %+v", dec)
+	}
+	// 同机房其他未在白名单的 IP 仍正常命中 auto_scraper
+	if dec, hit := decoy.EvaluateDryRun(decoy.EvalInput{
+		IP:             "185.200.65.99",
+		UA:             "clash.meta",
+		SubscriptionID: 1,
+		ShareID:        4,
+	}); !hit || dec == nil || dec.RuleID != autoRule.ID {
+		t.Fatalf("expected non-excluded Tokyo IP to still hit auto_scraper, got hit=%v dec=%+v", hit, dec)
+	}
+
+	// 2. CIDR 排除白名单测试：ip_cidr 规则覆盖 /16，excludeIpList 放行 /24
+	cidrRule := &models.DecoyRule{
+		Name:                "cidr-with-subnet-exclude",
+		Enabled:             true,
+		Priority:            10,
+		ScopeType:           models.DecoyScopeAll,
+		MatchType:           models.DecoyMatchIPCIDR,
+		IPList:              "185.200.0.0/16",
+		ExcludeIPList:       "185.200.65.0/24",
+		TargetType:          models.DecoyTargetGroups,
+		TargetGroups:        []string{"垃圾池"},
+		UpdateIntervalHours: 72,
+	}
+	if err := cidrRule.Create(); err != nil {
+		t.Fatalf("create cidr rule: %v", err)
+	}
+
+	// 185.200.65.84 同时被两条规则排除，最终完全放行
+	if dec, hit := decoy.EvaluateDryRun(decoy.EvalInput{
+		IP:             "185.200.65.84",
+		UA:             "clash.meta",
+		SubscriptionID: 1,
+		ShareID:        4,
+	}); hit || dec != nil {
+		t.Fatalf("expected 185.200.65.84 to bypass both cidr and auto rules, got %+v", dec)
+	}
+	// 185.200.65.99 被高优先级 cidrRule (/24 白名单) 跳过，但仍落入低优先级 autoRule
+	if dec, hit := decoy.EvaluateDryRun(decoy.EvalInput{
+		IP:             "185.200.65.99",
+		UA:             "clash.meta",
+		SubscriptionID: 1,
+		ShareID:        4,
+	}); !hit || dec == nil || dec.RuleID != autoRule.ID {
+		t.Fatalf("expected 185.200.65.99 to skip cidrRule and match autoRule, got hit=%v dec=%+v", hit, dec)
+	}
+	// 185.200.66.10 不在 /24 排除网段中，优先命中高优先级 cidrRule
+	if dec, hit := decoy.EvaluateDryRun(decoy.EvalInput{
+		IP:             "185.200.66.10",
+		UA:             "FlClash/0.8.76",
+		SubscriptionID: 1,
+		ShareID:        4,
+	}); !hit || dec == nil || dec.RuleID != cidrRule.ID {
+		t.Fatalf("expected 185.200.66.10 to hit cidrRule, got hit=%v dec=%+v", hit, dec)
+	}
+}
+
+func TestQuickExcludeAndQuickUnexcludeIP(t *testing.T) {
+	setupDecoyServiceTestDB(t)
+
+	restoreGeo := decoy.SetGeoLocationLookupForTest(func(ip string) (string, error) {
+		return "🇯🇵日本东京", nil
+	})
+	defer restoreGeo()
+
+	autoRule := &models.DecoyRule{
+		Name:                "auto-scraper-global",
+		Enabled:             true,
+		Priority:            100,
+		ScopeType:           models.DecoyScopeAll,
+		MatchType:           models.DecoyMatchAutoScraper,
+		NonChinaOnly:        true,
+		BareUAs:             "clash.meta",
+		ExcludeIPList:       "198.51.100.0/24", // 已有宽网段白名单，后续取消单个 IP 放行时不应误删
+		TargetType:          models.DecoyTargetGroups,
+		TargetGroups:        []string{"蜜罐池"},
+		UpdateIntervalHours: 72,
+	}
+	if err := autoRule.Create(); err != nil {
+		t.Fatalf("create autoRule: %v", err)
+	}
+
+	cidrRule := &models.DecoyRule{
+		Name:                "cidr-sub1",
+		Enabled:             true,
+		Priority:            50,
+		ScopeType:           models.DecoyScopeSubscription,
+		SubscriptionID:      1,
+		MatchType:           models.DecoyMatchIPCIDR,
+		IPList:              "185.200.65.0/24",
+		TargetType:          models.DecoyTargetGroups,
+		TargetGroups:        []string{"垃圾池"},
+		UpdateIntervalHours: 72,
+	}
+	if err := cidrRule.Create(); err != nil {
+		t.Fatalf("create cidrRule: %v", err)
+	}
+
+	otherSubAuto := &models.DecoyRule{
+		Name:                "auto-sub2",
+		Enabled:             true,
+		Priority:            80,
+		ScopeType:           models.DecoyScopeSubscription,
+		SubscriptionID:      2,
+		MatchType:           models.DecoyMatchAutoScraper,
+		NonChinaOnly:        true,
+		BareUAs:             "clash.meta",
+		TargetType:          models.DecoyTargetGroups,
+		TargetGroups:        []string{"蜜罐池"},
+		UpdateIntervalHours: 72,
+	}
+	if err := otherSubAuto.Create(); err != nil {
+		t.Fatalf("create otherSubAuto: %v", err)
+	}
+
+	// 记录访问日志（模拟 185.200.65.84 刚被诱饵规则命中打标）
+	subLog := &models.SubLogs{
+		IP:            "185.200.65.84",
+		SubcriptionID: 1,
+		ShareID:       4,
+		Count:         2,
+		UA:            "clash.meta",
+		DecoyRuleID:   autoRule.ID,
+		DecoyLabel:    "分组: 蜜罐池",
+	}
+	if err := subLog.Add(); err != nil {
+		t.Fatalf("add subLog: %v", err)
+	}
+
+	// 1. 一键放行（未指定 ruleIds）：自动命中作用域内的 cidrRule + autoRule，不影响 otherSubAuto，且清零 SubLogs 诱饵标签
+	exRes, err := decoy.QuickExcludeIP(decoy.QuickExcludeInput{
+		IP:             "185.200.65.84",
+		SubscriptionID: 1,
+		ShareID:        4,
+		UA:             "clash.meta",
+	})
+	if err != nil {
+		t.Fatalf("quick exclude ip: %v", err)
+	}
+	if exRes.AffectedCount != 2 || len(exRes.ExcludedRuleIDs) != 2 {
+		t.Fatalf("expected 2 excluded rules (cidrRule + autoRule), got %+v", exRes)
+	}
+
+	// 验证放行后立即绕过所有规则且 SubLogs 诱饵标签已清空
+	if dec, hit := decoy.EvaluateDryRun(decoy.EvalInput{
+		IP:             "185.200.65.84",
+		UA:             "clash.meta",
+		SubscriptionID: 1,
+		ShareID:        4,
+	}); hit || dec != nil {
+		t.Fatalf("expected 185.200.65.84 bypassed after QuickExcludeIP, got %+v", dec)
+	}
+	reloadedLog, ok := models.FindSubLog(1, 4, "185.200.65.84")
+	if !ok || reloadedLog.DecoyRuleID != 0 || reloadedLog.DecoyLabel != "" {
+		t.Fatalf("expected SubLogs decoy markers cleared after QuickExcludeIP, got ok=%v log=%+v", ok, reloadedLog)
+	}
+	// otherSubAuto 不在订阅 1 作用域内，不应被修改
+	reloadedOther, err := models.GetDecoyRuleByID(otherSubAuto.ID)
+	if err != nil || reloadedOther.ExcludeIPList != "" {
+		t.Fatalf("expected otherSubAuto untouched, got %+v err=%v", reloadedOther, err)
+	}
+
+	// 2. 提前一键放行未命中的可信海外机器（UA 为正常 FlClash，且不在 cidrRule 网段）：默认加入作用域内已启用的 auto_scraper 规则
+	proactiveRes, err := decoy.QuickExcludeIP(decoy.QuickExcludeInput{
+		IP:             "45.76.88.99",
+		SubscriptionID: 1,
+		ShareID:        4,
+		UA:             "FlClash/0.8.76",
+	})
+	if err != nil {
+		t.Fatalf("proactive quick exclude: %v", err)
+	}
+	if proactiveRes.AffectedCount != 1 || len(proactiveRes.ExcludedRuleIDs) != 1 || proactiveRes.ExcludedRuleIDs[0] != autoRule.ID {
+		t.Fatalf("expected proactive exclude to add to autoRule only, got %+v", proactiveRes)
+	}
+
+	// 3. 重复点击幂等去重
+	dupRes, err := decoy.QuickExcludeIP(decoy.QuickExcludeInput{
+		IP:             "45.76.88.99",
+		SubscriptionID: 1,
+		ShareID:        4,
+		RuleIDs:        []int{autoRule.ID},
+	})
+	if err != nil {
+		t.Fatalf("duplicate quick exclude: %v", err)
+	}
+	if dupRes.AffectedCount != 0 || len(dupRes.ExcludedRuleIDs) != 0 {
+		t.Fatalf("expected idempotent duplicate exclude affectedCount=0, got %+v", dupRes)
+	}
+
+	// 4. 验证 QuickRemoveIP 联动：当 185.200.65.84 已在 autoRule.ExcludeIPList 中时，StillMatchedAutoRule 必须为 false
+	singleIPRule, err := decoy.QuickAssignIP(decoy.QuickAssignInput{
+		IP:             "185.200.65.84",
+		Mode:           decoy.QuickAssignModeNewRule,
+		ScopeType:      models.DecoyScopeShare,
+		SubscriptionID: 1,
+		ShareID:        4,
+		TargetType:     models.DecoyTargetGroups,
+		TargetGroups:   []string{"蜜罐池"},
+	})
+	if err != nil {
+		t.Fatalf("quick assign single rule: %v", err)
+	}
+	remRes, err := decoy.QuickRemoveIP(decoy.QuickRemoveInput{
+		IP:             "185.200.65.84",
+		SubscriptionID: 1,
+		ShareID:        4,
+		UA:             "clash.meta",
+	})
+	if err != nil {
+		t.Fatalf("quick remove ip: %v", err)
+	}
+	if remRes.RemovedCount != 1 || len(remRes.AffectedRuleIDs) != 1 || remRes.AffectedRuleIDs[0] != singleIPRule.ID {
+		t.Fatalf("expected singleIPRule removed, got %+v", remRes)
+	}
+	if remRes.StillMatchedAutoRule {
+		t.Fatalf("expected StillMatchedAutoRule=false when IP is in autoRule.ExcludeIPList")
+	}
+
+	// 5. 取消放行 QuickUnexcludeIP：仅移除 185.200.65.84，保留 45.76.88.99 与宽网段 198.51.100.0/24，绝不删除规则本身
+	unexRes, err := decoy.QuickUnexcludeIP(decoy.QuickUnexcludeInput{
+		IP:             "185.200.65.84",
+		SubscriptionID: 1,
+		ShareID:        4,
+	})
+	if err != nil {
+		t.Fatalf("quick unexclude ip: %v", err)
+	}
+	if unexRes.RemovedCount != 2 || len(unexRes.AffectedRuleIDs) != 2 {
+		t.Fatalf("expected 2 rules updated on QuickUnexcludeIP, got %+v", unexRes)
+	}
+
+	afterAuto, err := models.GetDecoyRuleByID(autoRule.ID)
+	if err != nil {
+		t.Fatalf("reload autoRule: %v", err)
+	}
+	if afterAuto.ExcludeIPList != "198.51.100.0/24\n45.76.88.99" {
+		t.Fatalf("unexpected autoRule ExcludeIPList after unexclude: %q", afterAuto.ExcludeIPList)
+	}
+	afterCidr, err := models.GetDecoyRuleByID(cidrRule.ID)
+	if err != nil {
+		t.Fatalf("reload cidrRule: %v", err)
+	}
+	if afterCidr.ExcludeIPList != "" {
+		t.Fatalf("expected cidrRule ExcludeIPList cleared without deleting rule, got %q", afterCidr.ExcludeIPList)
+	}
+
+	// 取消放行后 185.200.65.84 恢复命中规则
+	if dec, hit := decoy.EvaluateDryRun(decoy.EvalInput{
+		IP:             "185.200.65.84",
+		UA:             "clash.meta",
+		SubscriptionID: 1,
+		ShareID:        4,
+	}); !hit || dec == nil {
+		t.Fatalf("expected 185.200.65.84 to match again after QuickUnexcludeIP")
+	}
+}

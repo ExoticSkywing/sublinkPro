@@ -22,6 +22,7 @@ type decoyRuleInput struct {
 	ShareID              *int      `json:"shareId"`
 	MatchType            *string   `json:"matchType"`
 	IPList               *string   `json:"ipList"`
+	ExcludeIPList        *string   `json:"excludeIpList"`
 	NonChinaOnly         *bool     `json:"nonChinaOnly"`
 	BareUAs              *string   `json:"bareUAs"`
 	MinHitCount          *int      `json:"minHitCount"`
@@ -56,6 +57,9 @@ func applyDecoyRuleInput(rule *models.DecoyRule, in decoyRuleInput) {
 	}
 	if in.IPList != nil {
 		rule.IPList = *in.IPList
+	}
+	if in.ExcludeIPList != nil {
+		rule.ExcludeIPList = *in.ExcludeIPList
 	}
 	if in.NonChinaOnly != nil {
 		rule.NonChinaOnly = *in.NonChinaOnly
@@ -261,4 +265,34 @@ func DecoyQuickRemove(c *gin.Context) {
 		return
 	}
 	utils.OkDetailed(c, "已恢复正常", res)
+}
+
+// DecoyQuickExclude 访问日志一键将指定 IP 加入规则排除白名单，并同步清理日志诱饵标记。
+func DecoyQuickExclude(c *gin.Context) {
+	var in decoy.QuickExcludeInput
+	if err := c.ShouldBindJSON(&in); err != nil {
+		utils.FailWithCode(c, http.StatusBadRequest, "参数格式错误")
+		return
+	}
+	res, err := decoy.QuickExcludeIP(in)
+	if err != nil {
+		utils.FailWithCode(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	utils.OkDetailed(c, "已加入白名单放行", res)
+}
+
+// DecoyQuickUnexclude 访问日志一键将指定 IP 从规则排除白名单中移除。
+func DecoyQuickUnexclude(c *gin.Context) {
+	var in decoy.QuickUnexcludeInput
+	if err := c.ShouldBindJSON(&in); err != nil {
+		utils.FailWithCode(c, http.StatusBadRequest, "参数格式错误")
+		return
+	}
+	res, err := decoy.QuickUnexcludeIP(in)
+	if err != nil {
+		utils.FailWithCode(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	utils.OkDetailed(c, "已取消白名单放行", res)
 }

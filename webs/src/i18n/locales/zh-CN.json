@@ -2650,6 +2650,10 @@
       "feedDecoy": "投喂诱饵",
       "restoreNormal": "恢复正常",
       "switchTarget": "切换目标",
+      "excludeWhitelistBadge": "排除 {{count}} 条白名单",
+      "whitelistedBadge": "白名单放行",
+      "whitelistAllow": "白名单放行",
+      "cancelWhitelist": "取消放行",
       "columns": {
         "name": "规则名称",
         "enabled": "启用",
@@ -2671,6 +2675,8 @@
         "matchType": "匹配方式",
         "ipList": "IP / CIDR 列表",
         "ipListHint": "支持单个 IPv4/IPv6 或 CIDR，逗号或换行分隔",
+        "excludeIpList": "排除白名单 IP / CIDR（命中直接放行）",
+        "excludeIpListHint": "支持单个 IPv4/IPv6 或 CIDR，逗号或换行分隔；填在此处的自建服务或可信 IP 永不命中本条诱饵规则，始终返回真实节点",
         "nonChinaOnly": "仅非中国大陆 IP 触发（自动跳过大陆与内网 IP）",
         "bareUAs": "裸程序 User-Agent 列表",
         "bareUAsHint": "逗号或换行分隔；无斜杠项按精确匹配（如 clash.meta，绝不误伤 clash-verge/ 或 FlClash/），带 / 项按前缀匹配（如 curl/、python-requests/）",
@@ -2712,7 +2718,13 @@
         "removed": "已将 {{ip}} 恢复为正常节点",
         "removedNone": "未在手动 IP 规则中找到 {{ip}}",
         "removedStillAuto": "已移除 {{ip}} 的手动 IP 规则，但该 IP 仍可能命中自动爬虫规则，如需放行请调整自动规则",
-        "removeFailed": "恢复正常失败"
+        "removeFailed": "恢复正常失败",
+        "excluded": "已将 {{ip}} 加入排除白名单（已更新 {{count}} 条规则）",
+        "excludedNone": "当前作用域暂无可加入排除白名单的启用诱饵规则（{{ip}}）",
+        "excludeFailed": "加入排除白名单失败",
+        "unexcluded": "已取消 {{ip}} 的白名单放行（已更新 {{count}} 条规则）",
+        "unexcludedNone": "未在当前作用域白名单中找到精确 IP {{ip}}（若由 CIDR 网段放行，请编辑规则）",
+        "unexcludeFailed": "取消白名单放行失败"
       },
       "validation": {
         "nameRequired": "请输入规则名称",

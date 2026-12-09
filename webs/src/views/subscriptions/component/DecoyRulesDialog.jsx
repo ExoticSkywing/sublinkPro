@@ -57,6 +57,7 @@ const createInitialForm = (options, defaultSubscriptionId = 0, defaultShareId = 
     shareId: defaultShareId || 0,
     matchType: 'ip_cidr',
     ipList: '',
+    excludeIpList: '',
     nonChinaOnly: true,
     bareUAs: defaultBareUAs,
     minHitCount: 0,
@@ -171,6 +172,7 @@ export default function DecoyRulesDialog({ open, onClose, onChanged, showMessage
       shareId: Number(rule.shareId || 0),
       matchType: rule.matchType || 'ip_cidr',
       ipList: rule.ipList || '',
+      excludeIpList: rule.excludeIpList || '',
       nonChinaOnly: rule.nonChinaOnly !== undefined ? Boolean(rule.nonChinaOnly) : true,
       bareUAs: formatBareUAs(rule.bareUAs),
       minHitCount: Number(rule.minHitCount || 0),
@@ -196,6 +198,7 @@ export default function DecoyRulesDialog({ open, onClose, onChanged, showMessage
         shareId: Number(rule.shareId || 0),
         matchType: rule.matchType || 'ip_cidr',
         ipList: rule.ipList || '',
+        excludeIpList: rule.excludeIpList || '',
         nonChinaOnly: Boolean(rule.nonChinaOnly),
         bareUAs: formatBareUAs(rule.bareUAs),
         minHitCount: Number(rule.minHitCount || 0),
@@ -265,6 +268,7 @@ export default function DecoyRulesDialog({ open, onClose, onChanged, showMessage
       shareId: form.scopeType === 'share' ? Number(form.shareId || 0) : 0,
       matchType: form.matchType,
       ipList: form.matchType === 'ip_cidr' ? form.ipList.trim() : '',
+      excludeIpList: form.excludeIpList.trim(),
       nonChinaOnly: form.matchType === 'auto_scraper' ? Boolean(form.nonChinaOnly) : false,
       bareUAs: form.matchType === 'auto_scraper' ? form.bareUAs.trim() : '',
       minHitCount: form.matchType === 'auto_scraper' ? Math.max(0, Number(form.minHitCount || 0)) : 0,
@@ -337,7 +341,31 @@ export default function DecoyRulesDialog({ open, onClose, onChanged, showMessage
 
   const amberMain = theme.palette.warning.main;
   const amberText = isDark ? theme.palette.warning.light : theme.palette.warning.dark;
+  const successMain = theme.palette.success.main;
+  const successText = isDark ? theme.palette.success.light : theme.palette.success.dark;
   const rowBorder = isDark ? withAlpha(palette.divider, 0.58) : withAlpha(palette.divider, 0.78);
+
+  const renderExcludeChip = (rule) => {
+    const excluded = parseIpEntries(rule.excludeIpList);
+    if (excluded.length === 0) return null;
+    return (
+      <Tooltip title={excluded.join(', ')} arrow>
+        <Chip
+          size="small"
+          label={t('subscriptions.decoy.excludeWhitelistBadge', { count: excluded.length })}
+          sx={{
+            height: 20,
+            fontSize: '0.7rem',
+            fontWeight: 600,
+            bgcolor: withAlpha(successMain, isDark ? 0.22 : 0.12),
+            color: successText,
+            border: '1px solid',
+            borderColor: withAlpha(successMain, 0.38)
+          }}
+        />
+      </Tooltip>
+    );
+  };
 
   const dialogPaperSx = {
     borderRadius: isMobile ? 0 : 3,
@@ -470,6 +498,7 @@ export default function DecoyRulesDialog({ open, onClose, onChanged, showMessage
                               fontWeight: 600
                             }}
                           />
+                          {renderExcludeChip(rule)}
                         </Stack>
                         <Typography variant="caption" sx={{ color: secondaryText, wordBreak: 'break-all' }}>
                           {formatMatchSummary(rule)}
@@ -550,17 +579,20 @@ export default function DecoyRulesDialog({ open, onClose, onChanged, showMessage
                         </TableCell>
                         <TableCell sx={{ maxWidth: 260 }}>
                           <Stack spacing={0.5} alignItems="flex-start">
-                            <Chip
-                              size="small"
-                              color={rule.matchType === 'auto_scraper' ? 'secondary' : 'primary'}
-                              variant="outlined"
-                              label={t(
-                                rule.matchType === 'auto_scraper'
-                                  ? 'subscriptions.decoy.matchAutoScraper'
-                                  : 'subscriptions.decoy.matchIpCidr'
-                              )}
-                              sx={{ height: 20, fontSize: '0.7rem' }}
-                            />
+                            <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap" useFlexGap>
+                              <Chip
+                                size="small"
+                                color={rule.matchType === 'auto_scraper' ? 'secondary' : 'primary'}
+                                variant="outlined"
+                                label={t(
+                                  rule.matchType === 'auto_scraper'
+                                    ? 'subscriptions.decoy.matchAutoScraper'
+                                    : 'subscriptions.decoy.matchIpCidr'
+                                )}
+                                sx={{ height: 20, fontSize: '0.7rem' }}
+                              />
+                              {renderExcludeChip(rule)}
+                            </Stack>
                             <Typography variant="caption" sx={{ color: secondaryText, wordBreak: 'break-all' }}>
                               {formatMatchSummary(rule)}
                             </Typography>
@@ -791,6 +823,17 @@ export default function DecoyRulesDialog({ open, onClose, onChanged, showMessage
                   />
                 </Stack>
               )}
+
+              <TextField
+                label={t('subscriptions.decoy.form.excludeIpList')}
+                value={form.excludeIpList}
+                onChange={(e) => setForm({ ...form, excludeIpList: e.target.value })}
+                multiline
+                minRows={2}
+                disabled={formSaving}
+                placeholder={'185.200.65.84\n10.0.0.0/8'}
+                helperText={t('subscriptions.decoy.form.excludeIpListHint')}
+              />
             </Stack>
 
             <Divider />
