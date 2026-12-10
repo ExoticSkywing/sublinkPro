@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -97,6 +98,19 @@ func (t *mockTunnel) NatTable() constant.NatTable {
 // Proxies implements proxydialer.Tunnel - required for proxydialer.NewByName
 func (t *mockTunnel) Proxies() map[string]constant.Proxy {
 	return t.proxies
+}
+
+// dialerProxy 统一拥有临时代理链中的两个 adapter，关闭时一并释放。
+type dialerProxy struct {
+	constant.Proxy
+	dialer   constant.Proxy
+	once     sync.Once
+	closeErr error
+}
+
+func (p *dialerProxy) Close() error {
+	p.once.Do(func() { p.closeErr = errors.Join(p.Proxy.Close(), p.dialer.Close()) })
+	return p.closeErr
 }
 
 // GetMihomoAdapter creates a Mihomo Proxy Adapter from a node link
@@ -207,8 +221,10 @@ func getMihomoAdapterWithContext(nodeLink, nodeClashExtra string, dialer *dialer
 
 		proxyAdapter, err = adapter.ParseProxy(proxyMap, adapter.WithTunnelForAPI(mockTunnel))
 		if err != nil {
+			_ = dialerAdapter.Close()
 			return nil, fmt.Errorf("create proxy adapter with dialer error: %v", err)
 		}
+		proxyAdapter = &dialerProxy{Proxy: proxyAdapter, dialer: dialerAdapter}
 	} else {
 		proxyAdapter, err = adapter.ParseProxy(proxyMap)
 		if err != nil {
@@ -317,6 +333,7 @@ func MihomoDelayTestWithExtra(
 	if err != nil {
 		return 0, "", nil, err
 	}
+	defer func() { _ = proxyAdapter.Close() }()
 
 	latency, err = MihomoDelayWithAdapter(proxyAdapter, testUrl, timeout, includeHandshake)
 	if err != nil {
@@ -404,43 +421,12 @@ func MihomoSpeedWithAdapterContext(
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("dial error: %v", err)
 	}
-	defer func() {
-		go func() {
-			_ = conn.Close()
-		}()
-	}()
+	defer func() { _ = conn.Close() }()
 
 	latency = int(time.Since(start).Milliseconds())
 
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(dialCtx context.Context, network, addr string) (netConn net.Conn, dialErr error) {
-				defer func() {
-					if r := recover(); r != nil {
-						dialErr = fmt.Errorf("panic in DialContext: %v", r)
-					}
-				}()
-
-				h, pStr, splitErr := net.SplitHostPort(addr)
-				if splitErr != nil {
-					return nil, fmt.Errorf("split host port error: %v", splitErr)
-				}
-
-				pUint, parseErr := strconv.ParseUint(pStr, 10, 16)
-				if parseErr != nil {
-					return nil, fmt.Errorf("invalid port string: %v", parseErr)
-				}
-				md := &constant.Metadata{
-					Host:    h,
-					DstPort: uint16(pUint),
-					Type:    constant.HTTP,
-				}
-				return proxyAdapter.DialContext(dialCtx, md)
-			},
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // #nosec G402 -- 代理环境下需要兼容自签或中间证书链
-		},
-		Timeout: timeout,
-	}
+	client := utils.NewHTTPClientWithAdapter(proxyAdapter, timeout, &tls.Config{InsecureSkipVerify: true}) // #nosec G402 -- 代理环境下需要兼容自签或中间证书链
+	defer utils.CloseHTTPClient(client)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, testUrl, nil)
 	if err != nil {
@@ -613,6 +599,7 @@ func MihomoSpeedTestWithExtra(
 	if err != nil {
 		return 0, 0, 0, "", nil, err
 	}
+	defer func() { _ = proxyAdapter.Close() }()
 
 	speed, latency, bytesDownloaded, err = MihomoSpeedWithAdapterContext(
 		context.Background(),
@@ -660,30 +647,8 @@ func FetchLandingIPWithAdapter(proxyAdapter constant.Proxy, ipUrl string, timeou
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-				h, pStr, splitErr := net.SplitHostPort(addr)
-				if splitErr != nil {
-					return nil, splitErr
-				}
-
-				pUint, parseErr := strconv.ParseUint(pStr, 10, 16)
-				if parseErr != nil {
-					return nil, parseErr
-				}
-
-				md := &constant.Metadata{
-					Host:    h,
-					DstPort: uint16(pUint),
-					Type:    constant.HTTP,
-				}
-				return proxyAdapter.DialContext(dialCtx, md)
-			},
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // #nosec G402 -- 代理环境下需要兼容自签或中间证书链
-		},
-		Timeout: timeout,
-	}
+	client := utils.NewHTTPClientWithAdapter(proxyAdapter, timeout, &tls.Config{InsecureSkipVerify: true}) // #nosec G402 -- 代理环境下需要兼容自签或中间证书链
+	defer utils.CloseHTTPClient(client)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ipUrl, nil)
 	if err != nil {
@@ -722,28 +687,8 @@ func fetchQuality(proxyAdapter constant.Proxy, qualityURL string, timeout time.D
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-				h, pStr, splitErr := net.SplitHostPort(addr)
-				if splitErr != nil {
-					return nil, splitErr
-				}
-				pUint, parseErr := strconv.ParseUint(pStr, 10, 16)
-				if parseErr != nil {
-					return nil, parseErr
-				}
-				md := &constant.Metadata{
-					Host:    h,
-					DstPort: uint16(pUint),
-					Type:    constant.HTTP,
-				}
-				return proxyAdapter.DialContext(dialCtx, md)
-			},
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // #nosec G402 -- 代理环境下需要兼容自签或中间证书链
-		},
-		Timeout: timeout,
-	}
+	client := utils.NewHTTPClientWithAdapter(proxyAdapter, timeout, &tls.Config{InsecureSkipVerify: true}) // #nosec G402 -- 代理环境下需要兼容自签或中间证书链
+	defer utils.CloseHTTPClient(client)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, qualityURL, nil)
 	if err != nil {

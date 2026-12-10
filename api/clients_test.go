@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -941,6 +943,37 @@ func TestRenderPreparedClientUsesDuplicateIndexVariableForDuplicateProxyNames(t 
 	}
 }
 
+func TestRenderPreparedClientServiceMarks(t *testing.T) {
+	rule := `$Source$ServiceMarks({"prefix":" · ","services":[{"provider":"openai","label":"GPT","acceptedStatuses":["partial"]}]})$DuplicateIndex`
+	nodes := testClientProxyNameNodes(true)
+	nodes[0].UnlockSummary = `{"providers":[{"provider":"openai","status":"partial"}]}`
+	for _, client := range []string{"clash", "surge"} {
+		t.Run(client, func(t *testing.T) {
+			names := renderPreparedClientProxyNames(t, client, rule, nodes)
+			if got := strings.Join(names, "|"); got != "source-a · GPT|source-a · GPT1|source-a" {
+				t.Fatalf("proxy names = %q", got)
+			}
+		})
+	}
+
+	utils.SetProtocolLinkFuncs(protocol.GetProtocolLabelFromLink, protocol.RenameNodeLink)
+	t.Cleanup(func() {
+		utils.SetProtocolLinkFuncs(nil, nil)
+	})
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/c/?client=v2ray", nil)
+	renderPreparedV2ray(c, preparedClientResponse{
+		ClientType: "v2ray", Mode: clientResponseNormal, SubName: "service-marks",
+		Subscription: models.Subcription{NodeNameRule: rule, Nodes: nodes},
+	})
+	if got := utils.Base64Decode(recorder.Body.String()); !strings.Contains(got, "#source-a%20%C2%B7%20GPT\n") || !strings.Contains(got, "#source-a%20%C2%B7%20GPT1\n") {
+		t.Fatalf("v2ray output did not contain the same marked names: %s", got)
+	}
+}
+
 func TestRenderPreparedSurgeUsesSubscriptionUpdateIntervalSeconds(t *testing.T) {
 	setupClientsAPITestDB(t)
 	surgeTemplatePath := writeTestSurgeTemplate(t)
@@ -1100,6 +1133,121 @@ func TestGetClientExpandedTargetUsesDatabaseSubStoreSettings(t *testing.T) {
 	}
 	if recorder.Body.String() != "database settings converted output" {
 		t.Fatalf("unexpected converted body: %q", recorder.Body.String())
+	}
+}
+
+func TestReadableClashYAMLPreservesScriptText(t *testing.T) {
+	// 脚本可返回编码器不会生成的转义、锚点及注释；只替换真正的非 BMP 可打印字符。
+	const raw = `# "\U0001F1EF"
+name: &jp # "\U0001F1EF"
+  "[demo]\U0001F1EF\U0001F1F5"
+labels: ["東京", *jp, "\U0001F680"]
+pattern: "\\bJP\\b\\U0001F1EF"
+quotes: "\U00000022\U0000005C\U000E0061"
+port-as-text: "443"
+note: |
+  "\U0001F1EF"
+`
+	want := strings.NewReplacer(`[demo]\U0001F1EF\U0001F1F5`, "[demo]🇯🇵", `\U0001F680`, "🚀").Replace(raw)
+	if got := readableClashYAML([]byte(raw)); got != want {
+		t.Fatalf("unexpected formatted YAML:\n%s", got)
+	}
+	for _, sep := range []string{"\r", "\r\n", "\n", "\u0085", "\u2028", "\u2029"} {
+		comment := "\ufeff# 示例" + sep + "# note\n"
+		in := comment + `name: "\U0001F1EF\U0001F1F5"` + "\n"
+		if got := readableClashYAML([]byte(in)); got != comment+"name: \"🇯🇵\"\n" {
+			t.Errorf("line break %q: got %q", sep, got)
+		}
+	}
+}
+
+// 旧脚本按编码后的原文匹配；只有原生订阅响应应当显示国旗。
+func TestGetClientFormatsFlagsAfterScriptsOnlyForNativeClash(t *testing.T) {
+	setupClientsAPITestDB(t)
+	path := writeTestClashTemplate(t)
+	if err := os.WriteFile(path, []byte("mode: rule\n"+testClashTemplate), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	createClientSubscriptionFixture(t, path, "", "flag-sub", "flag-token", "🇯🇵 Tokyo")
+	sub := models.Subcription{Name: "flag-sub"}
+	if err := sub.Find(); err != nil {
+		t.Fatal(err)
+	}
+	script := models.Script{Name: "match-escaped-flag", Content: `function subMod(text) {
+		return text.includes("\\U0001F1EF\\U0001F1F5") ? text.replace("mode: rule", "mode: global") : text;
+	}`}
+	if err := script.Add(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sub.AddScripts([]int{script.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, client := range []string{"clash", "mihomo"} {
+		rec := performClientRequest(t, http.MethodGet, "/c/?token=flag-token&client="+client)
+		body := rec.Body.String()
+		if rec.Code != http.StatusOK || !strings.Contains(body, "mode: global") || !strings.Contains(body, "🇯🇵 Tokyo") {
+			t.Errorf("%s: expected script change and readable flag, got %s", client, body)
+		}
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Data string }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		if !strings.Contains(req.Data, "mode: global") || !strings.Contains(req.Data, `\U0001F1EF\U0001F1F5 Tokyo`) || strings.Contains(req.Data, "🇯🇵") {
+			t.Errorf("Sub-Store received modified bridge YAML: %s", req.Data)
+		}
+		_, _ = io.WriteString(w, `{"status":"success","data":{"par_res":"converted"}}`)
+	}))
+	defer server.Close()
+	saveSubStoreSettings(t, server.URL, []string{"loon"})
+	if rec := performClientRequest(t, http.MethodGet, "/c/?token=flag-token&client=loon"); rec.Code != http.StatusOK || rec.Body.String() != "converted" {
+		t.Fatalf("unexpected converted response: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Compare the original encoder with the full native output path on the same nodes.
+func BenchmarkClashYAML1000(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "benchmark-clash.yaml")
+	if err := os.WriteFile(path, []byte(testClashTemplate), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	cfg := protocol.OutputConfig{Clash: path}
+	for _, tc := range []struct{ label, prefix string }{{"ASCII", "Tokyo"}, {"Flags", "🇯🇵 Tokyo"}} {
+		urls := make([]protocol.Urls, 1000)
+		for i := range urls {
+			ss := protocol.Ss{Name: fmt.Sprintf("%s-%d", tc.prefix, i), Server: "example.org", Port: 8388,
+				Param: protocol.Param{Cipher: "aes-128-gcm", Password: "example"}}
+			urls[i].Url = protocol.EncodeSSURL(ss)
+		}
+		encode := func(b *testing.B) []byte {
+			body, err := protocol.EncodeClash(urls, cfg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			return body
+		}
+		body := encode(b)
+		b.Run(tc.label+"/Encode", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				encode(b)
+			}
+		})
+		b.Run(tc.label+"/EncodeAndFormat", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				readableClashYAML(encode(b))
+			}
+		})
+		b.Run(tc.label+"/FormatOnly", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				readableClashYAML(body)
+			}
+		})
 	}
 }
 
@@ -1552,4 +1700,89 @@ func TestGetLegacyParaspaceClient(t *testing.T) {
 		t.Fatalf("expected 200 with config when browser requests with clash=1, got %d", w5.Code)
 	}
 
+}
+
+func TestRenderPreparedV2rayPreservesRealityExtensions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const link = "vless://12345678-1234-1234-1234-123456789abc@example.com:443?security=reality&pbk=test-key&sid=0123&spx=%2Fcrawl%3Fx%3D1%26y%3D2&pqv=verify_-key#original"
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/c?client=v2ray", nil)
+	prepared := preparedClientResponse{
+		ClientType: "v2ray", Mode: clientResponseNormal, SubName: "reality",
+		Subscription: models.Subcription{Name: "reality", Nodes: []models.Node{{Name: "renamed", LinkName: "renamed", Link: link, Protocol: "vless"}}},
+	}
+	renderPreparedV2ray(c, prepared)
+	decoded := strings.TrimSpace(utils.Base64Decode(recorder.Body.String()))
+	node, err := protocol.DecodeVLESSURL(decoded)
+	if err != nil {
+		t.Fatalf("invalid v2ray output: %v", err)
+	}
+	if node.Query.SpiderX != "/crawl?x=1&y=2" || node.Query.Mldsa65Verify != "verify_-key" {
+		t.Fatalf("v2ray lost REALITY extensions: %+v", node.Query)
+	}
+}
+
+func TestBuildPreparedMihomoYAMLPreservesRealityExtensions(t *testing.T) {
+	setupClientsAPITestDB(t)
+	templatePath := writeTestClashTemplate(t)
+	config, err := json.Marshal(map[string]string{"clash": filepath.ToSlash(templatePath)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, client := range []string{"clash", "mihomo"} {
+		t.Run(client, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/c?client="+client, nil)
+			nodes := []models.Node{}
+			for i, scheme := range []string{"vless", "trojan"} {
+				user := "password"
+				if scheme == "vless" {
+					user = "12345678-1234-1234-1234-123456789abc"
+				}
+				link := scheme + "://" + user + "@example.com:443?security=reality&pbk=test-key&sid=0123&spx=%2Fcrawl%3Fx%3D1%26y%3D2&pqv=verify_-key"
+				nodes = append(nodes, models.Node{ID: i + 1, Name: scheme, LinkName: scheme, Link: link, Protocol: scheme})
+			}
+			prepared := preparedClientResponse{ClientType: client, Mode: clientResponseNormal, SubName: "reality", Subscription: models.Subcription{Name: "reality", Config: string(config), Nodes: nodes}}
+			bridge, _, ok := buildPreparedMihomoYAML(c, prepared)
+			if !ok {
+				t.Fatal("failed to render Clash YAML")
+			}
+			var output struct {
+				Proxies []protocol.Proxy `yaml:"proxies"`
+			}
+			if err := yaml.Unmarshal(bridge.Body, &output); err != nil {
+				t.Fatal(err)
+			}
+			if len(output.Proxies) != 2 {
+				t.Fatalf("extensions caused nodes to disappear: %s", bridge.Body)
+			}
+			for _, proxy := range output.Proxies {
+				if proxy.Reality_opts["spider-x"] != "/crawl?x=1&y=2" || proxy.Reality_opts["mldsa65-verify"] != "verify_-key" {
+					t.Fatalf("%s lost extensions: %+v", proxy.Type, proxy.Reality_opts)
+				}
+			}
+			// The same stored nodes must remain usable by the v2ray subscription renderer.
+			v2rec := httptest.NewRecorder()
+			v2c, _ := gin.CreateTestContext(v2rec)
+			v2c.Request = httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/c?client=v2ray", nil)
+			prepared.ClientType = "v2ray"
+			renderPreparedV2ray(v2c, prepared)
+			links := strings.Split(strings.TrimSpace(utils.Base64Decode(v2rec.Body.String())), "\n")
+			if len(links) != 2 {
+				t.Fatalf("v2ray output count = %d", len(links))
+			}
+			for _, link := range links {
+				parsed, err := protocol.ParseNodeLink(link)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if parsed.Fields["Query.SpiderX"] != "/crawl?x=1&y=2" || parsed.Fields["Query.Mldsa65Verify"] != "verify_-key" {
+					t.Fatalf("v2ray lost fields: %+v", parsed.Fields)
+				}
+			}
+		})
+	}
 }

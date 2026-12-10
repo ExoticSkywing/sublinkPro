@@ -2,8 +2,13 @@ package protocol
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/url"
+	"reflect"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // TestVlessEncodeDecode 测试 VLESS 编解码完整性
@@ -529,4 +534,434 @@ func TestLinkToProxy_VLESSXHTTPSkipCertFollowsSubscriptionConfig(t *testing.T) {
 		t.Fatal("download-settings 不应为空")
 	}
 	assertEqualBool(t, "DownloadSkipCertVerify", true, mustBool(t, "DownloadSkipCertVerify", downloadSettings["skip-cert-verify"]))
+}
+
+// TestVlessClashWSHeadersRoundTrip 验证 Clash ws-opts.headers 中 Host 以外的请求头（如 User-Agent）经链接往返后不丢失
+func TestVlessClashWSHeadersRoundTrip(t *testing.T) {
+	proxy := Proxy{
+		Name:    "vless-ws-ua",
+		Type:    "vless",
+		Server:  "example.com",
+		Port:    443,
+		Uuid:    "12345678-1234-1234-1234-123456789abc",
+		Network: "ws",
+		Tls:     true,
+		Ws_opts: map[string]any{
+			"path": "/1234",
+			"headers": map[string]any{
+				"Host":       "abc.com",
+				"User-Agent": "Mozilla/5.0 SublinkPro",
+			},
+		},
+	}
+
+	link := EncodeVLESSURL(ConvertProxyToVless(proxy))
+	decoded, err := DecodeVLESSURL(link)
+	if err != nil {
+		t.Fatalf("DecodeVLESSURL failed: %v", err)
+	}
+	assertEqualString(t, "Host", "abc.com", decoded.Query.Host)
+
+	out, err := LinkToProxy(Urls{Url: link}, OutputConfig{})
+	if err != nil {
+		t.Fatalf("LinkToProxy failed: %v", err)
+	}
+	headers := mustMap(t, "Ws_opts headers", out.Ws_opts["headers"])
+	assertEqualString(t, "Host", "abc.com", mustString(t, "Host", headers["Host"]))
+	assertEqualString(t, "User-Agent", "Mozilla/5.0 SublinkPro", mustString(t, "User-Agent", headers["User-Agent"]))
+}
+
+// Exercise the same YAML -> stored URL -> Proxy path used by imports and probes.
+func TestVLESSRealityMLKEMRoundTrip(t *testing.T) {
+	for _, state := range []string{"true", "false", ""} {
+		t.Run("state_"+state, func(t *testing.T) {
+			source := "name: reality\ntype: vless\nserver: example.com\nport: 443\nuuid: 12345678-1234-1234-1234-123456789abc\ntls: true\nclient-fingerprint: chrome\nreality-opts:\n  public-key: test-key\n  short-id: '01234567'\n"
+			if state != "" {
+				source += "  support-x25519mlkem768: " + state + "\n"
+			}
+			var original Proxy
+			if err := yaml.Unmarshal([]byte(source), &original); err != nil {
+				t.Fatal(err)
+			}
+			link := EncodeVLESSURL(ConvertProxyToVless(original))
+			u, err := url.Parse(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := u.Query().Get("support-x25519mlkem768"); got != state {
+				t.Fatalf("URL state = %q, want %q", got, state)
+			}
+			rebuilt, err := buildVLESSProxy(Urls{Url: link}, OutputConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, present := rebuilt.Reality_opts["support-x25519mlkem768"]; present != (state != "") || (present && fmt.Sprint(got) != state) {
+				t.Fatalf("rebuilt state = %v, present=%v", got, present)
+			}
+			if rebuilt.Reality_opts["public-key"] != "test-key" || rebuilt.Reality_opts["short-id"] != "01234567" || rebuilt.Client_fingerprint != "chrome" {
+				t.Fatalf("other REALITY fields lost: %+v", rebuilt)
+			}
+			output, err := yaml.Marshal(rebuilt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state != "" && !strings.Contains(string(output), "support-x25519mlkem768: "+state) {
+				t.Fatalf("YAML lost state: %s", output)
+			}
+		})
+	}
+}
+
+func TestVLESSRealityMLKEMURLValues(t *testing.T) {
+	for _, state := range []string{"true", "false", "1", "0", "", "invalid"} {
+		t.Run(state, func(t *testing.T) {
+			link := "vless://12345678-1234-1234-1234-123456789abc@example.com:443?security=reality&support-x25519mlkem768=" + state
+			decoded, err := DecodeVLESSURL(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPresent := state != "" && state != "invalid"
+			if (decoded.Query.SupportX25519MLKEM768 != nil) != wantPresent {
+				t.Fatalf("unexpected optional bool: %v", decoded.Query.SupportX25519MLKEM768)
+			}
+			if wantPresent && *decoded.Query.SupportX25519MLKEM768 != (state == "true" || state == "1") {
+				t.Fatal("wrong boolean value")
+			}
+			for _, security := range []string{"tls", "none"} {
+				proxy, err := buildVLESSProxy(Urls{Url: strings.Replace(link, "security=reality", "security="+security, 1)}, OutputConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(proxy.Reality_opts) != 0 {
+					t.Fatalf("%s acquired REALITY options: %v", security, proxy.Reality_opts)
+				}
+			}
+		})
+	}
+}
+
+func TestVLESSRealityMLKEMRawEditing(t *testing.T) {
+	const field = "Query.SupportX25519MLKEM768"
+	link := "vless://12345678-1234-1234-1234-123456789abc@example.com:443?security=reality"
+	for _, state := range []string{`true`, `false`, `"true"`, `"false"`, `""`, `null`} {
+		updated, err := UpdateNodeLinkFields(link, `{"`+field+`":`+state+`}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := ParseNodeLink(updated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := strings.Trim(state, `"`)
+		if state == "null" {
+			want = ""
+		}
+		if got, ok := parsed.Fields[field]; !ok || fmt.Sprint(got) != want {
+			t.Fatalf("raw %s = %v, present=%v", state, got, ok)
+		}
+		decoded, err := DecodeVLESSURL(updated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := GetProtocolFieldValue(decoded, field); got != want {
+			t.Fatalf("field value = %q, want %q", got, want)
+		}
+		link = updated
+	}
+	if _, err := UpdateNodeLinkFields(link, `{"`+field+`":"invalid"}`); err == nil {
+		t.Fatal("expected invalid boolean error")
+	}
+}
+
+// REALITY extensions must survive editing without being confused with transport paths.
+func TestVLESSRealityExtensionsRoundTrip(t *testing.T) {
+	const base = "vless://12345678-1234-1234-1234-123456789abc@example.com:443?security=reality&type=tcp&path=%2Ftransport"
+	for _, query := range []string{"", "&spx=&pqv=", "&spx=%2Fsearch%3Fq%3Da%2Bb%26lang%3D%E4%B8%AD%E6%96%87&pqv=verify_-key"} {
+		t.Run(query, func(t *testing.T) {
+			link := base + query
+			original, err := url.Parse(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoded, err := DecodeVLESSURL(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if decoded.Query.SpiderX != original.Query().Get("spx") || decoded.Query.Mldsa65Verify != original.Query().Get("pqv") {
+				t.Fatalf("lost REALITY extensions: %+v", decoded.Query)
+			}
+			updated, err := UpdateNodeLinkFields(link, `{"Name":"renamed"}`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rebuilt, err := url.Parse(updated)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"spx", "pqv", "path"} {
+				if rebuilt.Query().Get(key) != original.Query().Get(key) {
+					t.Fatalf("%s changed on edit: %s", key, updated)
+				}
+			}
+			parsed, err := ParseNodeLink(updated)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for field, want := range map[string]string{"Query.SpiderX": decoded.Query.SpiderX, "Query.Mldsa65Verify": decoded.Query.Mldsa65Verify} {
+				if got, ok := parsed.Fields[field]; !ok || fmt.Sprint(got) != want {
+					t.Fatalf("%s = %v, present=%v, want %q", field, got, ok, want)
+				}
+			}
+		})
+	}
+	link, err := UpdateNodeLinkFields(base, `{"Query.SpiderX":"/crawl?x=1&y=2","Query.Mldsa65Verify":"verify_-key"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeVLESSURL(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Query.SpiderX != "/crawl?x=1&y=2" || decoded.Query.Mldsa65Verify != "verify_-key" {
+		t.Fatalf("extensions not editable: %+v", decoded.Query)
+	}
+	cleared, err := UpdateNodeLinkFields(link, `{"Query.SpiderX":"","Query.Mldsa65Verify":""}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(cleared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Query().Has("spx") || u.Query().Has("pqv") {
+		t.Fatalf("cleared extensions still emitted: %s", cleared)
+	}
+}
+
+func TestVLESSRealityExtensionsYAMLImport(t *testing.T) {
+	var proxy Proxy
+	err := yaml.Unmarshal([]byte("name: reality\ntype: vless\nserver: example.com\nport: 443\nuuid: 12345678-1234-1234-1234-123456789abc\nreality-opts:\n  public-key: test-key\n  short-id: '0123'\n  spider-x: /crawl\n  mldsa65-verify: verify_-key\n"), &proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := EncodeProxyLink(proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeVLESSURL(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Query.Security != "reality" || decoded.Query.SpiderX != "/crawl" || decoded.Query.Mldsa65Verify != "verify_-key" {
+		t.Fatalf("lost imported extensions: %+v", decoded.Query)
+	}
+}
+
+func TestRealityExtensionsClashRoundTrip(t *testing.T) {
+	for _, scheme := range []string{"vless", "trojan"} {
+		for _, state := range []string{"populated", "empty", "absent"} {
+			t.Run(scheme+"/"+state, func(t *testing.T) {
+				user := "password"
+				if scheme == "vless" {
+					user = "12345678-1234-1234-1234-123456789abc"
+				}
+				link := scheme + "://" + user + "@example.com:443?security=reality&type=tcp&pbk=test-key&sid=0123&fp=chrome&sni=cover.example.com"
+				if state == "populated" {
+					link += "&spx=%2Fcrawl%3Fq%3Da%2Bb%26lang%3D%E4%B8%AD%E6%96%87&pqv=verify_-key"
+				}
+				if state == "empty" {
+					link += "&spx=&pqv="
+				}
+				edited, err := UpdateNodeLinkFields(link, `{"Name":"edited"}`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				proxy, err := LinkToProxy(Urls{Url: edited}, OutputConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := yaml.Marshal(proxy)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var imported Proxy
+				if err := yaml.Unmarshal(data, &imported); err != nil {
+					t.Fatal(err)
+				}
+				for key, want := range map[string]string{"public-key": "test-key", "short-id": "0123"} {
+					if imported.Reality_opts[key] != want {
+						t.Fatalf("%s lost: %+v", key, imported.Reality_opts)
+					}
+				}
+				for key, want := range map[string]string{"spider-x": "/crawl?q=a+b&lang=中文", "mldsa65-verify": "verify_-key"} {
+					value, present := imported.Reality_opts[key]
+					if present != (state == "populated") || (present && value != want) {
+						t.Fatalf("%s=%v present=%v state=%s", key, value, present, state)
+					}
+				}
+				rebuilt, err := EncodeProxyLink(imported)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cleared, err := UpdateNodeLinkFields(rebuilt, `{"Query.SpiderX":"","Query.Mldsa65Verify":""}`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cleanProxy, err := LinkToProxy(Urls{Url: cleared}, OutputConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := cleanProxy.Reality_opts["spider-x"]; ok {
+					t.Fatal("cleared crawler reappeared")
+				}
+				if _, ok := cleanProxy.Reality_opts["mldsa65-verify"]; ok {
+					t.Fatal("cleared verifier reappeared")
+				}
+			})
+		}
+	}
+}
+
+func TestRealityExtensionsDoNotEnableRealityOnTLS(t *testing.T) {
+	for _, link := range []string{
+		"vless://12345678-1234-1234-1234-123456789abc@example.com:443?security=tls&spx=%2Fcrawl&pqv=verify_-key",
+		"trojan://password@example.com:443?security=tls&spx=%2Fcrawl&pqv=verify_-key",
+	} {
+		proxy, err := LinkToProxy(Urls{Url: link}, OutputConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(proxy.Reality_opts) != 0 {
+			t.Fatalf("plain TLS acquired REALITY options: %+v", proxy.Reality_opts)
+		}
+	}
+}
+
+func TestTrojanSurgeDoesNotDowngradeReality(t *testing.T) {
+	for _, security := range []string{"tls", "reality"} {
+		line, _, err := buildTrojanSurgeLine("trojan://password@example.com:443?security="+security+"&pbk=test-key&spx=%2Fcrawl&pqv=verify_-key", OutputConfig{})
+		if security == "reality" {
+			if err == nil || line != "" {
+				t.Fatalf("REALITY silently downgraded to TLS: %q, %v", line, err)
+			}
+		} else if err != nil || line == "" {
+			t.Fatalf("ordinary Trojan TLS rejected: %v", err)
+		}
+	}
+}
+
+func TestVlessXHTTPOptionsRoundTrip(t *testing.T) {
+	const source = `name: xhttp
+type: vless
+server: node.example.com
+port: 443
+uuid: 12345678-1234-1234-1234-123456789abc
+tls: true
+network: xhttp
+xhttp-opts:
+  path: /upload
+  host: cdn.example.com
+  mode: packet-up
+  headers: {User-Agent: example}
+  no-grpc-header: false
+  x-padding-bytes: "100-1000"
+  x-padding-obfs-mode: false
+  x-padding-key: x_padding
+  x-padding-header: "111111"
+  x-padding-placement: queryInHeader
+  x-padding-method: tokenish
+  uplink-http-method: PUT
+  session-placement: header
+  session-key: X-Session
+  session-table: Base62
+  session-length: "16-32"
+  seq-placement: query
+  seq-key: seq
+  uplink-data-placement: cookie
+  uplink-data-key: packet
+  uplink-chunk-size: 0
+  sc-max-each-post-bytes: "1000-2000"
+  sc-min-posts-interval-ms: 30
+  reuse-settings:
+    max-concurrency: "16-32"
+    max-connections: "0"
+    c-max-reuse-times: "0"
+    h-max-request-times: "600-900"
+    h-max-reusable-secs: "1800-3000"
+    h-keep-alive-period: -1
+  download-settings:
+    path: ""
+    host: download.example.com
+    headers: {}
+    reuse-settings: {max-connections: "2-4", h-keep-alive-period: 0}
+    server: download-backend.example.com
+    port: 8443
+    tls: true
+    alpn: [h2]
+    ech-opts: {enable: true, query-server-name: dns.example.com}
+    shadow-tls-opts: {version: 3, password: example}
+    restls-opts: {password: example}
+    jls-opts: {password: example}
+    reality-opts: {public-key: example}
+    skip-cert-verify: false
+    name-cert-verify: download.example.com
+    fingerprint: example
+    certificate: example
+    private-key: example
+    servername: tls.example.com
+    client-fingerprint: chrome
+`
+	var input Proxy
+	if err := yaml.Unmarshal([]byte(source), &input); err != nil {
+		t.Fatal(err)
+	}
+	link, err := EncodeProxyLink(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := LinkToProxy(Urls{Url: link}, OutputConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := yaml.Marshal(proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output Proxy
+	if err := yaml.Unmarshal(rendered, &output); err != nil {
+		t.Fatal(err)
+	}
+	if len(output.XHTTP_opts) != len(input.XHTTP_opts) {
+		t.Errorf("xhttp option count = %d, want %d", len(output.XHTTP_opts), len(input.XHTTP_opts))
+	}
+	for key, want := range input.XHTTP_opts {
+		if got := output.XHTTP_opts[key]; !reflect.DeepEqual(got, want) {
+			t.Errorf("xhttp-opts.%s = %#v, want %#v", key, got, want)
+		}
+	}
+}
+
+func TestVlessXHTTPExtraAcceptsOlderFieldNames(t *testing.T) {
+	opts := parseVLESSXHTTPExtra(`{
+		"sessionPlacement": "header",
+		"sessionKey": "X-Session",
+		"sessionIDKey": "X-Session-ID",
+		"xmux": {},
+		"downloadSettings": {
+			"serverName": "download.example.com",
+			"echOpts": {"query-server-name": "dns.example.com"}
+		}
+	}`)
+	want := map[string]any{
+		"session-placement": "header",
+		"session-key":       "X-Session-ID",
+		"reuse-settings":    map[string]any{},
+		"download-settings": map[string]any{
+			"servername": "download.example.com",
+			"ech-opts":   map[string]any{"query-server-name": "dns.example.com"},
+		},
+	}
+	if !reflect.DeepEqual(opts, want) {
+		t.Fatalf("xhttp-opts = %#v, want %#v", opts, want)
+	}
 }

@@ -185,3 +185,66 @@ func TestAirportUpdatePersistsNodeFilterSummary(t *testing.T) {
 		t.Fatalf("node filter summary was not persisted: got %q, want %q", stored.NodeFilterSummary, airport.NodeFilterSummary)
 	}
 }
+
+func TestAirportPriorityMigrationDefaultsExistingRowsToZero(t *testing.T) {
+	db := testutil.OpenMemoryDB(t, "airport_priority_migration")
+	t.Cleanup(func() { testutil.CloseDB(t, db) })
+	if err := db.Exec("CREATE TABLE airports (id integer PRIMARY KEY AUTOINCREMENT, name text)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO airports (name) VALUES (?), (?)", "First", "Second").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&Airport{}); err != nil {
+		t.Fatal(err)
+	}
+
+	var count int64
+	if err := db.Model(&Airport{}).Where("priority = ?", 0).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("existing airports with priority 0 = %d, want 2", count)
+	}
+}
+
+func TestAirportPrioritySortAndOptionalUpdate(t *testing.T) {
+	setupAirportTestDB(t)
+
+	low := &Airport{Name: "low", URL: "https://example.com/low", CronExpr: "0 */12 * * *", Priority: 1}
+	high := &Airport{Name: "high", URL: "https://example.com/high", CronExpr: "0 */12 * * *", Priority: 20}
+	mid := &Airport{Name: "mid", URL: "https://example.com/mid", CronExpr: "0 */12 * * *", Priority: 1}
+	for _, ap := range []*Airport{low, high, mid} {
+		if err := ap.Add(); err != nil {
+			t.Fatalf("add %s: %v", ap.Name, err)
+		}
+	}
+
+	list, err := (&Airport{}).List()
+	if err != nil {
+		t.Fatalf("list airports: %v", err)
+	}
+	if len(list) != 3 || list[0].ID != high.ID || list[1].ID != low.ID || list[2].ID != mid.ID {
+		t.Fatalf("unexpected priority sort order: %+v", list)
+	}
+
+	// 未传 priority (nil) 时保留原排序值
+	high.Name = "high-renamed"
+	if err := high.Update(nil); err != nil {
+		t.Fatalf("update without priority: %v", err)
+	}
+	reloaded, err := GetAirportByID(high.ID)
+	if err != nil || reloaded.Priority != 20 {
+		t.Fatalf("expected priority 20 preserved, got %+v err=%v", reloaded, err)
+	}
+
+	// 显式传 0 可重置排序值
+	zero := int32(0)
+	if err := high.Update(&zero); err != nil {
+		t.Fatalf("update priority to 0: %v", err)
+	}
+	reloadedZero, err := GetAirportByID(high.ID)
+	if err != nil || reloadedZero.Priority != 0 {
+		t.Fatalf("expected priority reset to 0, got %+v err=%v", reloadedZero, err)
+	}
+}
