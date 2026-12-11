@@ -376,15 +376,23 @@ export default function SettingsPanel({ initial, subscriptions, onSaved }) {
             </MenuItem>
           ))}
         </TextField>
-        <TextField
-          label={t('distribution.allowedUA')}
-          {...field('allowed_ua')}
-          multiline
-          minRows={3}
-          required
-          helperText={t('distribution.uaHint')}
-          slotProps={{ htmlInput: { maxLength: 2000 } }}
-        />
+        <Stack spacing={1}>
+          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+            <Typography component="h3" variant="subtitle2">
+              {t('distribution.allowedUA')}
+            </Typography>
+            <Chip size="small" color="primary" variant="outlined" label={t('distribution.uaGlobalScopeBadge')} />
+          </Stack>
+          <TextField
+            label={t('distribution.allowedUA')}
+            {...field('allowed_ua')}
+            multiline
+            minRows={3}
+            required
+            helperText={t('distribution.uaHint')}
+            slotProps={{ htmlInput: { maxLength: 2000 } }}
+          />
+        </Stack>
         <Alert severity="info">{t('distribution.cityPolicyHint', { limit: form.region_limit ?? 2 })}</Alert>
         {error && <Alert severity="error">{error}</Alert>}
         {saved && (

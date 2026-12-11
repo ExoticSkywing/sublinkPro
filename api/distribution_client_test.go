@@ -108,12 +108,16 @@ func TestDistributionLoonAutoAndNativeOverridesEnforcePolicy(t *testing.T) {
 				}
 			}
 			for _, ua := range []string{"Mozilla/5.0", "curl/8"} {
-				want := http.StatusForbidden
+				want := http.StatusNotFound
 				if ua == "Mozilla/5.0" {
 					want = http.StatusFound
 				}
-				if res := pullDistribution(s, cred.Token, "GET", ua, client, city); res.Code != want {
-					t.Fatalf("format override bypassed UA check: %d", res.Code)
+				res := pullDistribution(s, cred.Token, "GET", ua, client, city)
+				if res.Code != want {
+					t.Fatalf("format override bypassed UA check: got %d want %d", res.Code, want)
+				}
+				if want == http.StatusNotFound && (res.Body.Len() != 0 || res.Header().Get("X-Robots-Tag") != RobotsNoIndexHeader || res.Header().Get("Cache-Control") != "no-store") {
+					t.Fatalf("UA denial did not return silent 404: body=%q robots=%q cc=%q", res.Body.String(), res.Header().Get("X-Robots-Tag"), res.Header().Get("Cache-Control"))
 				}
 			}
 			if res := pullDistribution(s, cred.Token, "HEAD", loonTestUA, client, city); res.Code != http.StatusOK || res.Body.Len() != 0 {

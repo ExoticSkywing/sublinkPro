@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -31,7 +32,69 @@ type Store struct {
 
 const legacyDefaultAllowedUA = `(?i)^(?:clash|mihomo|shadowrocket|loon|surge|stash|quantumult|sing-box|v2rayng|v2rayn|hiddify|nekobox)(?:[ /\d._-]|$)`
 const previousDefaultAllowedUA = `(?i)^(?:clashmetaforandroid|clash|mihomo|shadowrocket|loon|surge|stash|quantumult|sing-box|v2rayng|v2rayn|hiddify|nekobox)(?:[ /\d._-]|$)`
-const defaultAllowedUA = `(?i)^(?:flclash|bettbox|clashmetaforandroid|clash|mihomo|shadowrocket|loon|surge|stash|quantumult|sing-box|v2rayng|v2rayn|hiddify|nekobox)(?:[ /\d._-]|$)`
+const previousV3DefaultAllowedUA = `(?i)^(?:flclash|bettbox|clashmetaforandroid|clash|mihomo|shadowrocket|loon|surge|stash|quantumult|sing-box|v2rayng|v2rayn|hiddify|nekobox)(?:[ /\d._-]|$)`
+
+// DefaultAllowedUA 统一全站代理客户端 UA 白名单默认正则（同时热生效于 /d/:token 与传统 /c/、/paraspace/*）。
+const DefaultAllowedUA = `(?i)^(?:flclash|bettbox|clashmetaforandroid|clash|mihomo|shadowrocket|loon|surge|stash|quantumult|sing-box|singbox|sfa|sfi|sfm|v2rayng|v2rayn|v2raytun|v2ray|v2box|hiddify|nekobox|nekoray|karing|surfboard|lemonvpn|egern|streisand|foxray|happ|potatso|oneclick|matsuri|exclave|boxproxy|meta/nextin)(?:[ /\d._-]|$)`
+
+const defaultAllowedUA = DefaultAllowedUA
+
+var (
+	defaultAllowedUARegex = regexp.MustCompile(DefaultAllowedUA)
+	allowedUACacheMu      sync.RWMutex
+	allowedUACachePattern string
+	allowedUACacheRegex   *regexp.Regexp
+)
+
+func setAllowedUACache(pattern string) {
+	if pattern == "" {
+		return
+	}
+	allowedUACacheMu.RLock()
+	if allowedUACachePattern == pattern && allowedUACacheRegex != nil {
+		allowedUACacheMu.RUnlock()
+		return
+	}
+	allowedUACacheMu.RUnlock()
+	compiled, err := regexp.Compile(pattern)
+	if err != nil {
+		return
+	}
+	setCompiledAllowedUACache(pattern, compiled)
+}
+
+func setCompiledAllowedUACache(pattern string, compiled *regexp.Regexp) {
+	if pattern == "" || compiled == nil {
+		return
+	}
+	allowedUACacheMu.Lock()
+	allowedUACachePattern = pattern
+	allowedUACacheRegex = compiled
+	allowedUACacheMu.Unlock()
+}
+
+// MatchAllowedClientUA 检查请求 User-Agent 是否命中当前生效的代理客户端白名单正则。
+// 热路径无 DB 查询；缓存未初始化时兜底使用 DefaultAllowedUA；空 UA 或长度 > 512 一律拒绝。
+func MatchAllowedClientUA(ua string) bool {
+	if ua == "" || len(ua) > 512 {
+		return false
+	}
+	allowedUACacheMu.RLock()
+	re := allowedUACacheRegex
+	allowedUACacheMu.RUnlock()
+	if re == nil {
+		re = defaultAllowedUARegex
+	}
+	return re.MatchString(ua)
+}
+
+// ResetAllowedUACacheForTest 重置内存中的客户端 UA 白名单缓存（仅用于测试隔离）。
+func ResetAllowedUACacheForTest() {
+	allowedUACacheMu.Lock()
+	allowedUACachePattern = ""
+	allowedUACacheRegex = nil
+	allowedUACacheMu.Unlock()
+}
 
 func New(db *gorm.DB, key string) *Store { return &Store{DB: db, Key: key, Now: time.Now} }
 
@@ -56,16 +119,23 @@ func (s *Store) Migrate() error {
 	}
 	// Upgrade only the shipped default. Never broaden an administrator's custom
 	// allowlist or replace any other saved business settings.
-	if err := s.DB.Model(&Settings{}).Where("id = ? AND allowed_ua IN (?, ?)", 1, legacyDefaultAllowedUA, previousDefaultAllowedUA).
-		UpdateColumn("allowed_ua", defaultAllowedUA).Error; err != nil {
+	if err := s.DB.Model(&Settings{}).Where("id = ? AND allowed_ua IN (?, ?, ?)", 1, legacyDefaultAllowedUA, previousDefaultAllowedUA, previousV3DefaultAllowedUA).
+		UpdateColumn("allowed_ua", DefaultAllowedUA).Error; err != nil {
 		return err
 	}
 	if err := s.DB.Model(&Settings{}).Where("id = ? AND (free_max_cap_days IS NULL OR free_max_cap_days <= 0)", 1).
 		UpdateColumn("free_max_cap_days", 10).Error; err != nil {
 		return err
 	}
-	return s.DB.Model(&Settings{}).Where("id = ? AND (free_renew_window_days IS NULL OR free_renew_window_days <= 0)", 1).
-		UpdateColumn("free_renew_window_days", 3).Error
+	if err := s.DB.Model(&Settings{}).Where("id = ? AND (free_renew_window_days IS NULL OR free_renew_window_days <= 0)", 1).
+		UpdateColumn("free_renew_window_days", 3).Error; err != nil {
+		return err
+	}
+	var current Settings
+	if err := s.DB.First(&current, 1).Error; err == nil {
+		setAllowedUACache(current.AllowedUA)
+	}
+	return nil
 }
 
 // Lock the singleton before reading business rows. This gives SQLite, MySQL and
@@ -150,6 +220,7 @@ func (s *Store) Settings(ctx context.Context) (Settings, error) {
 	err := s.DB.WithContext(ctx).First(&cfg, 1).Error
 	if err == nil {
 		cfg.IntegrationEnabled = cfg.IntegrationSecret != ""
+		setAllowedUACache(cfg.AllowedUA)
 	}
 	return cfg, err
 }
@@ -182,7 +253,8 @@ func (s *Store) SaveSettings(ctx context.Context, cfg Settings) error {
 			cfg.ExpiredMessages[i] = message
 		}
 	}
-	if _, err := regexp.Compile(cfg.AllowedUA); err != nil {
+	compiledAllowedUA, err := regexp.Compile(cfg.AllowedUA)
+	if err != nil {
 		return Invalid
 	}
 	if cfg.PortalURL != "" {
@@ -201,7 +273,7 @@ func (s *Store) SaveSettings(ctx context.Context, cfg Settings) error {
 			}
 		}
 	}
-	return s.transaction(ctx, func(tx *gorm.DB) error {
+	if err := s.transaction(ctx, func(tx *gorm.DB) error {
 		if cfg.RegionLimit > 0 {
 			// Never silently remove existing authorizations when lowering the cap.
 			var overLimit []uint
@@ -267,7 +339,11 @@ func (s *Store) SaveSettings(ctx context.Context, cfg Settings) error {
 			updates["expired_messages"] = string(encoded)
 		}
 		return tx.Model(&Settings{}).Where("id = ?", 1).Updates(updates).Error
-	})
+	}); err != nil {
+		return err
+	}
+	setCompiledAllowedUACache(cfg.AllowedUA, compiledAllowedUA)
+	return nil
 }
 
 func (s *Store) RotateIntegrationSecret(ctx context.Context) (string, error) {

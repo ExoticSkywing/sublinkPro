@@ -56,6 +56,11 @@ var previewCrawlerKeywords = []string{
 	"claudebot",
 	"perplexitybot",
 	"ccbot",
+	"dingtalkbot",
+	"feishu",
+	"lark",
+	"wecom",
+	"wxwork",
 }
 
 // proxyClientKeywords ensures known proxy clients are never misclassified as
@@ -80,6 +85,19 @@ var proxyClientKeywords = []string{
 	"surfboard",
 	"v2box",
 	"shadowsocks",
+	"lemonvpn",
+	"boxproxy",
+	"nextin",
+	"sfa",
+	"sfi",
+	"sfm",
+	"streisand",
+	"foxray",
+	"happ",
+	"potatso",
+	"oneclick",
+	"matsuri",
+	"exclave",
 }
 
 // IsPreviewCrawlerUA reports whether ua matches a link-preview crawler or
@@ -102,14 +120,24 @@ func IsPreviewCrawlerUA(ua string) bool {
 	return false
 }
 
+// RejectSilentNotFound writes an empty 404 response with anti-indexing and
+// no-store headers, aborting the Gin context so downstream logging middleware
+// skips the blocked request.
+func RejectSilentNotFound(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	c.Header("X-Robots-Tag", RobotsNoIndexHeader)
+	c.Header("Cache-Control", "no-store")
+	c.AbortWithStatus(http.StatusNotFound)
+}
+
 // RejectPreviewCrawler intercepts link-preview crawlers and writes an empty 404
 // with anti-indexing headers. Returns true if the request was aborted.
 func RejectPreviewCrawler(c *gin.Context) bool {
 	if c == nil || !IsPreviewCrawlerUA(c.GetHeader("User-Agent")) {
 		return false
 	}
-	c.Header("X-Robots-Tag", RobotsNoIndexHeader)
-	c.Header("Cache-Control", "no-store")
-	c.AbortWithStatus(http.StatusNotFound)
+	RejectSilentNotFound(c)
 	return true
 }

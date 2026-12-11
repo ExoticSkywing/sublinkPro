@@ -253,6 +253,7 @@ func performClientRequest(t *testing.T, method, path string) *httptest.ResponseR
 	recorder := httptest.NewRecorder()
 	ginContext, _ := gin.CreateTestContext(recorder)
 	ginContext.Request = httptest.NewRequestWithContext(context.Background(), method, path, nil)
+	ginContext.Request.Header.Set("User-Agent", "Clash/1.0")
 	GetClient(ginContext)
 	return recorder
 }
@@ -773,6 +774,7 @@ func TestGetClientHeadRequestUsesRequestScopedSubscriptionName(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	ginContext, _ := gin.CreateTestContext(recorder)
 	ginContext.Request = httptest.NewRequestWithContext(context.Background(), http.MethodHead, "/c/?token=head-token&client=v2ray", nil)
+	ginContext.Request.Header.Set("User-Agent", "v2rayN/7.24.9")
 
 	GetClient(ginContext)
 
@@ -1666,12 +1668,21 @@ func TestGetLegacyParaspaceClient(t *testing.T) {
 		t.Fatalf("expected anti-cache header, got %s", w1.Header().Get("Cache-Control"))
 	}
 
-	// 2. 测试带 ?clash=1 query 参数
+	// 2. 测试合法代理客户端带 ?clash=1 query 参数返回 Clash 配置
 	req2 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/paraspace/elextest/ck17dk3zy13x7rkn?clash=1", nil)
+	req2.Header.Set("User-Agent", "v2rayN/7.24.9")
 	w2 := httptest.NewRecorder()
 	r.ServeHTTP(w2, req2)
 	if w2.Code != http.StatusOK || !strings.Contains(w2.Body.String(), "Legacy Test Node") {
-		t.Fatalf("expected 200 for clash query param, got %d", w2.Code)
+		t.Fatalf("expected 200 for clash query param with allowed UA, got %d", w2.Code)
+	}
+
+	// 2b. 空 UA 即使带 ?clash=1 也必须静默空 404
+	req2b := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/paraspace/elextest/ck17dk3zy13x7rkn?clash=1", nil)
+	w2b := httptest.NewRecorder()
+	r.ServeHTTP(w2b, req2b)
+	if w2b.Code != http.StatusNotFound || w2b.Body.Len() != 0 || w2b.Header().Get("X-Robots-Tag") != RobotsNoIndexHeader {
+		t.Fatalf("expected silent 404 for empty UA with clash=1, got status=%d body=%q", w2b.Code, w2b.Body.String())
 	}
 
 	// 3. 测试 /paraspace/ck17dk3zy13x7rkn (两段路径)
@@ -1691,13 +1702,13 @@ func TestGetLegacyParaspaceClient(t *testing.T) {
 		t.Fatalf("expected 302 redirect to / for browser request, got %d loc=%q", w4.Code, w4.Header().Get("Location"))
 	}
 
-	// 5. 测试浏览器访问但带 ?clash=1 参数时正常返回配置而不是重定向
+	// 5. 测试浏览器 UA 带 ?clash=1 参数时不允许绕过白名单，必须静默空 404
 	req5 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/paraspace/elextest/ck17dk3zy13x7rkn?clash=1", nil)
 	req5.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 	w5 := httptest.NewRecorder()
 	r.ServeHTTP(w5, req5)
-	if w5.Code != http.StatusOK || !strings.Contains(w5.Body.String(), "Legacy Test Node") {
-		t.Fatalf("expected 200 with config when browser requests with clash=1, got %d", w5.Code)
+	if w5.Code != http.StatusNotFound || w5.Body.Len() != 0 || w5.Header().Get("X-Robots-Tag") != RobotsNoIndexHeader {
+		t.Fatalf("expected silent 404 when browser requests with clash=1, got status=%d body=%q", w5.Code, w5.Body.String())
 	}
 
 }

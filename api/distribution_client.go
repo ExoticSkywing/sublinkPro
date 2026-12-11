@@ -513,7 +513,7 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 		if cred, e := store.Credential(c.Request.Context(), c.Param("token")); e == nil {
 			_ = store.RecordVisit(c.Request.Context(), distribution.Visit{CredentialID: cred.ID, IP: c.ClientIP(), UA: ua, HWID: hwid, Result: "ua_denied"})
 		}
-		c.String(http.StatusForbidden, "Unsupported subscription client")
+		RejectSilentNotFound(c)
 		return
 	}
 	client := distributionClientType(c)

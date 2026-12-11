@@ -1,6 +1,7 @@
 package middlewares
 
 import (
+	"strings"
 	"sublink/models"
 	"sublink/services/geoip"
 	"sublink/utils"
@@ -12,7 +13,18 @@ import (
 func GetIp(c *gin.Context) {
 	c.Next()
 	func() {
-		subname, _ := c.Get("subname")
+		if c.IsAborted() {
+			return
+		}
+		subnameVal, exists := c.Get("subname")
+		if !exists {
+			return
+		}
+		subname, ok := subnameVal.(string)
+		subname = strings.TrimSpace(subname)
+		if !ok || subname == "" {
+			return
+		}
 		shareIDVal, _ := c.Get("shareID")
 
 		ip := c.ClientIP()
@@ -27,9 +39,7 @@ func GetIp(c *gin.Context) {
 		}
 
 		var sub models.Subcription
-		if subname, ok := subname.(string); ok {
-			sub.Name = subname
-		}
+		sub.Name = subname
 		err = sub.Find()
 		if err != nil {
 			utils.Error("查找订阅失败: %s", err.Error())

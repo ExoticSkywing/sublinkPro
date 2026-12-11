@@ -16,6 +16,7 @@ import (
 	"sublink/node"
 	"sublink/node/protocol"
 	"sublink/services/decoy"
+	"sublink/services/distribution"
 	"sublink/services/substore"
 	"sublink/utils"
 	"sync"
@@ -130,8 +131,30 @@ func resolvedSubscriptionNameOrWriteError(c *gin.Context) (string, bool) {
 	return subName, true
 }
 
-func GetClient(c *gin.Context) {
+// guardLegacySubscriptionClient 在传统订阅入口（/c/、/paraspace/*）执行统一三步守卫：
+// 1. 已知预览/社交爬虫 → 静默空 404；
+// 2. 普通人类浏览器（Mozilla/ 且无显式客户端参数）→ 302 跳转至 /；
+// 3. 严格代理客户端 UA 白名单校验 → 未命中一律静默空 404（禁止通过 ?clash=1 等参数绕过）。
+func guardLegacySubscriptionClient(c *gin.Context) bool {
 	if RejectPreviewCrawler(c) {
+		return true
+	}
+	ua := c.GetHeader("User-Agent")
+	if strings.HasPrefix(strings.ToLower(ua), "mozilla/") &&
+		c.Query("client") == "" && c.Query("clash") == "" && c.Query("flag") == "" && c.Query("target") == "" {
+		c.Redirect(http.StatusFound, "/")
+		c.Abort()
+		return true
+	}
+	if !distribution.MatchAllowedClientUA(ua) {
+		RejectSilentNotFound(c)
+		return true
+	}
+	return false
+}
+
+func GetClient(c *gin.Context) {
+	if guardLegacySubscriptionClient(c) {
 		return
 	}
 	// 获取协议头
@@ -139,13 +162,6 @@ func GetClient(c *gin.Context) {
 	if token == "" {
 		utils.Warn("token为空")
 		_, _ = c.Writer.WriteString("Not Found")
-		return
-	}
-
-	ua := c.GetHeader("User-Agent")
-	if strings.HasPrefix(strings.ToLower(ua), "mozilla/") &&
-		c.Query("client") == "" && c.Query("clash") == "" && c.Query("flag") == "" && c.Query("target") == "" {
-		c.Redirect(http.StatusFound, "/")
 		return
 	}
 
@@ -164,7 +180,7 @@ func GetClient(c *gin.Context) {
 
 // GetLegacyParaspaceClient 处理旧服务订阅路径: /paraspace/*action (兼容 /paraspace/:group/:token 等任意层级)
 func GetLegacyParaspaceClient(c *gin.Context) {
-	if RejectPreviewCrawler(c) {
+	if guardLegacySubscriptionClient(c) {
 		return
 	}
 	action := strings.Trim(c.Param("action"), "/")
@@ -179,13 +195,6 @@ func GetLegacyParaspaceClient(c *gin.Context) {
 	if token == "" {
 		utils.Warn("老系统兼容订阅: token为空")
 		_, _ = c.Writer.WriteString("Not Found")
-		return
-	}
-
-	ua := c.GetHeader("User-Agent")
-	if strings.HasPrefix(strings.ToLower(ua), "mozilla/") &&
-		c.Query("client") == "" && c.Query("clash") == "" && c.Query("flag") == "" && c.Query("target") == "" {
-		c.Redirect(http.StatusFound, "/")
 		return
 	}
 

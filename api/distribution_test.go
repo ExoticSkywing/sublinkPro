@@ -187,6 +187,7 @@ func distributionFixture(t *testing.T) (*distribution.Store, distribution.Creden
 		t.Fatal(err)
 	}
 	s := distribution.New(database.DB, "test-key")
+	t.Cleanup(distribution.ResetAllowedUACacheForTest)
 	if err := s.Migrate(); err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +223,7 @@ func TestDistributionBrowserHeadAndDeniedPullDoNotActivate(t *testing.T) {
 	}{
 		{http.MethodGet, "Mozilla/5.0", city, 302},
 		{http.MethodHead, "Clash/1.0", city, 200},
-		{http.MethodGet, "curl/8", city, 403},
+		{http.MethodGet, "curl/8", city, 404},
 		{http.MethodGet, "Clash/1.0", geoip.CityLocation{Country: "US"}, 200},
 		{http.MethodGet, "Clash/1.0", geoip.CityLocation{Country: "CN"}, 200},
 	} {
@@ -230,10 +231,17 @@ func TestDistributionBrowserHeadAndDeniedPullDoNotActivate(t *testing.T) {
 		if response.Code != test.status || strings.Contains(response.Body.String(), "example.com") {
 			t.Fatalf("%s %s: status %d, resource leak or wrong response", test.method, test.ua, response.Code)
 		}
+		if test.status == http.StatusNotFound && (response.Body.Len() != 0 || response.Header().Get("X-Robots-Tag") != RobotsNoIndexHeader) {
+			t.Fatalf("%s %s: expected silent blank 404 with X-Robots-Tag, got body=%q robots=%q", test.method, test.ua, response.Body.String(), response.Header().Get("X-Robots-Tag"))
+		}
 		stored, err := s.ByID(context.Background(), cred.ID)
 		if err != nil || stored.ActivatedAt != nil || len(stored.Regions) != 0 {
 			t.Fatalf("non-delivery activated: %+v %v", stored, err)
 		}
+	}
+	var uaDeniedCount int64
+	if err := database.DB.Model(&distribution.Visit{}).Where("credential_id = ? AND result = ?", cred.ID, "ua_denied").Count(&uaDeniedCount).Error; err != nil || uaDeniedCount != 1 {
+		t.Fatalf("expected 1 ua_denied visit recorded, got %d err=%v", uaDeniedCount, err)
 	}
 }
 
@@ -250,8 +258,8 @@ func TestDistributionClashMetaAndroidAutodetectionAndRestrictions(t *testing.T) 
 		yamlNotice bool
 	}{
 		{"GET", "Mozilla/5.0 " + ua, city, http.StatusFound, false},
-		{"GET", "ClashMetaForAndroidOther/1", city, http.StatusForbidden, false},
-		{"GET", "curl/8", city, http.StatusForbidden, false},
+		{"GET", "ClashMetaForAndroidOther/1", city, http.StatusNotFound, false},
+		{"GET", "curl/8", city, http.StatusNotFound, false},
 		{"HEAD", ua, city, http.StatusOK, false},
 		{"GET", ua, geoip.CityLocation{Country: "US"}, http.StatusOK, true},
 		{"GET", ua, geoip.CityLocation{Country: "CN"}, http.StatusOK, true},
@@ -259,6 +267,9 @@ func TestDistributionClashMetaAndroidAutodetectionAndRestrictions(t *testing.T) 
 		response := pullDistribution(s, cred.Token, tc.method, tc.ua, "", tc.location)
 		if response.Code != tc.status || strings.Contains(response.Body.String(), "example.com") {
 			t.Fatalf("unexpected response for %q: %d", tc.ua, response.Code)
+		}
+		if tc.status == http.StatusNotFound && (response.Body.Len() != 0 || response.Header().Get("X-Robots-Tag") != RobotsNoIndexHeader) {
+			t.Fatalf("expected silent 404 for %q: body=%q robots=%q", tc.ua, response.Body.String(), response.Header().Get("X-Robots-Tag"))
 		}
 		if tc.yamlNotice && len(distributionTestNodes(t, response, "clash")) == 0 {
 			t.Fatal("denial did not produce Clash notice nodes")
@@ -293,8 +304,8 @@ func TestDistributionClashMetaAndroidAutodetectionAndRestrictions(t *testing.T) 
 		t.Fatal(err)
 	}
 	response = pullDistribution(s, cred.Token, "GET", ua, "", city)
-	if response.Code != http.StatusForbidden {
-		t.Fatal("client bypassed custom allowlist")
+	if response.Code != http.StatusNotFound || response.Body.Len() != 0 || response.Header().Get("X-Robots-Tag") != RobotsNoIndexHeader {
+		t.Fatalf("client bypassed custom allowlist: status=%d body=%q", response.Code, response.Body.String())
 	}
 }
 
@@ -333,7 +344,7 @@ func TestDistributionSkipsLocationForNonDeliveries(t *testing.T) {
 		status            int
 	}{
 		{"GET", cred.Token, "Mozilla/5.0", http.StatusFound},
-		{"GET", cred.Token, "curl/8", http.StatusForbidden},
+		{"GET", cred.Token, "curl/8", http.StatusNotFound},
 		{"HEAD", cred.Token, "Clash/1.0", http.StatusOK},
 		{"HEAD", strings.Repeat("a", 64), "Clash/1.0", http.StatusNotFound},
 		{"GET", strings.Repeat("b", 64), "Clash/1.0", http.StatusOK},

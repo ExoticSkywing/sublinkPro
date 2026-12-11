@@ -431,7 +431,12 @@ export default function DecoyRulesDialog({ open, onClose, onChanged, showMessage
 
         <DialogContent sx={{ px: isMobile ? 1.5 : 2.5, py: 2, bgcolor: dialogSurface }}>
           <Stack spacing={2}>
-            <Alert severity="info">{t('subscriptions.decoy.scopeNotice')}</Alert>
+            <Alert severity="info">
+              <Stack spacing={0.5}>
+                <Typography variant="body2">{t('subscriptions.decoy.scopeNotice')}</Typography>
+                <Typography variant="body2">{t('subscriptions.decoy.uaWhitelistNotice')}</Typography>
+              </Stack>
+            </Alert>
 
             {loading ? (
               <Box sx={{ display: 'flex', justifyContent: 'center', py: 6 }}>
