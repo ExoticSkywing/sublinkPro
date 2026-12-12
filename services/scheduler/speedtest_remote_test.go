@@ -4,19 +4,26 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sublink/constants"
 	"sublink/database"
 	"sublink/internal/testutil"
 	"sublink/models"
 	"sublink/services/mihomo"
 	"sublink/services/probe"
+	"sublink/services/purity"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/metacubex/mihomo/constant"
 )
 
 type fakeTaskManager struct {
@@ -67,7 +74,7 @@ func setupRemoteSpeedTestEnv(t *testing.T) (*fakeTaskManager, *int32) {
 	oldTagApplier := autoTagRulesApplier
 
 	db := testutil.OpenMemoryDB(t, "remote_speedtest")
-	if err := db.AutoMigrate(&models.Node{}, &models.SystemSetting{}); err != nil {
+	if err := db.AutoMigrate(&models.Node{}, &models.LandingIPPurityCache{}, &models.SystemSetting{}); err != nil {
 		t.Fatalf("auto migrate: %v", err)
 	}
 	database.DB = db
@@ -76,6 +83,11 @@ func setupRemoteSpeedTestEnv(t *testing.T) (*fakeTaskManager, *int32) {
 	if err := models.InitNodeCache(); err != nil {
 		t.Fatalf("init node cache: %v", err)
 	}
+
+	// 默认禁用公网直查回退，保证既有离线单测绝不访问真实外网；专项救援测试可按需覆盖为本地 httptest.Server
+	restorePurityClient := purity.SetDefaultClientForTest(purity.NewClient(purity.ClientConfig{
+		DisableDirectByIP: true,
+	}))
 
 	fakeTM := &fakeTaskManager{}
 	var tagTriggerCount int32
@@ -89,6 +101,7 @@ func setupRemoteSpeedTestEnv(t *testing.T) (*fakeTaskManager, *int32) {
 	)
 
 	t.Cleanup(func() {
+		restorePurityClient()
 		database.DB = oldDB
 		database.Dialect = oldDialect
 		database.IsInitialized = oldInitialized
@@ -325,6 +338,223 @@ func TestRemoteProbePipelineConcurrencyAndNoRace(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for atomic.LoadInt32(tagCount) == 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
+	}
+	if atomic.LoadInt32(tagCount) != 1 {
+		t.Fatalf("expected auto-tag rules triggered once, got %d", atomic.LoadInt32(tagCount))
+	}
+}
+
+func TestRemoteProbeRescuesFailedL1WithDirectL2AndUpgradesLegacyQualityURL(t *testing.T) {
+	fakeTM, tagCount := setupRemoteSpeedTestEnv(t)
+
+	nodeA := models.Node{
+		Name:        "雪山-台湾专线",
+		Link:        "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8388",
+		LinkHash:    "hash-snow-tw-rescue",
+		DelayStatus: constants.StatusUntested,
+	}
+	if err := nodeA.Add(); err != nil {
+		t.Fatalf("add nodeA: %v", err)
+	}
+
+	var ipPureDirectHits atomic.Int32
+	l2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/info":
+			ipPureDirectHits.Add(1)
+			http.Error(w, "ippure must never be direct", http.StatusForbidden)
+		case strings.HasPrefix(r.URL.Path, "/211.20.18.215"):
+			_, _ = io.WriteString(w, `{"ip":"211.20.18.215","isp":{"asn":"AS3462","org":"HINET","isp":"Chunghwa Telecom"},"risk":{"risk_score":8,"is_datacenter":false}}`)
+		case strings.HasPrefix(r.URL.Path, "/v2/211.20.18.215"):
+			_, _ = io.WriteString(w, `{"status":"ok","211.20.18.215":{"proxy":"no","type":"Residential","risk":6,"provider":"Chunghwa Telecom"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(l2Srv.Close)
+
+	t.Cleanup(purity.SetDefaultClientForTest(purity.NewClient(purity.ClientConfig{
+		IPPurePrimaryURL:  l2Srv.URL + "/v1/info",
+		IPPureFallbackURL: l2Srv.URL + "/v1/info",
+		IPQueryBaseURL:    l2Srv.URL,
+		ProxyCheckBaseURL: l2Srv.URL,
+	})))
+	// 模拟国内专线入口拒绝美西宿主机建代理
+	t.Cleanup(purity.SetAdapterFactoryForTest(func(n models.Node) (constant.Proxy, error) {
+		return nil, errors.New("cn bgp entry unreachable from us-west")
+	}))
+
+	buf := make([]byte, 12)
+	_, _ = rand.Read(buf)
+	token := hex.EncodeToString(buf)
+
+	var receivedQualityURL string
+	var reqMu sync.Mutex
+	runner, err := probe.NewRunner(probe.ServerConfig{
+		Token:  token,
+		Region: "CN-Wuhan-Pad",
+		ProbeFunc: func(_ context.Context, req probe.BatchProbeRequest, item probe.ProbeNodeInput) probe.ProbeNodeResult {
+			reqMu.Lock()
+			receivedQualityURL = req.QualityCheckURL
+			reqMu.Unlock()
+			return probe.ProbeNodeResult{
+				NodeID:      item.NodeID,
+				DelayStatus: constants.StatusSuccess,
+				DelayMs:     72,
+				SpeedStatus: constants.StatusUntested,
+				LandingIP:   "211.20.18.215",
+				Quality: &mihomo.QualityCheckResult{
+					Status: models.QualityStatusFailed,
+					Reason: "status_429",
+				},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(runner.Handler())
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	// 传入旧备用域名，验证远端下发自动升级为主域名，并且已知 LandingIP 被 L2 目标 IP 直查成功救援
+	RunSpeedTestWithConfig([]models.Node{nodeA}, models.TaskTriggerManual, "国内专线救援", &SpeedTestConfig{
+		ExecutorType:    models.NodeCheckExecutorRemote,
+		ProbeURL:        srv.URL,
+		ProbeToken:      token,
+		Mode:            "tcp",
+		Timeout:         5 * time.Second,
+		DetectCountry:   true,
+		DetectQuality:   true,
+		QualityCheckURL: mihomo.FallbackQualityCheckURL,
+	})
+
+	if fakeTM.completed != 1 {
+		t.Fatalf("expected CompleteTask=1, got %d (failed=%d: %s)", fakeTM.completed, fakeTM.failedCount, fakeTM.lastFailMsg)
+	}
+	if receivedQualityURL != mihomo.DefaultQualityCheckURL {
+		t.Fatalf("dispatched QualityCheckURL = %q, want %q", receivedQualityURL, mihomo.DefaultQualityCheckURL)
+	}
+	if ipPureDirectHits.Load() != 0 {
+		t.Fatalf("IPPure must never be called without proxy, got %d hits", ipPureDirectHits.Load())
+	}
+
+	var updated models.Node
+	updated.ID = nodeA.ID
+	if err := updated.GetByID(); err != nil {
+		t.Fatalf("get updated node: %v", err)
+	}
+	if updated.QualityStatus != models.QualityStatusSuccess || updated.QualityFamily != models.QualityFamilyIPv4 || !updated.IsResidential || updated.PurityTier != models.PurityTierS || updated.FraudScore < 0 || updated.FraudScore != updated.PurityScore {
+		t.Fatalf("node was not rescued as expected: %+v", updated)
+	}
+
+	cached, err := models.GetValidLandingIPPurityCache("211.20.18.215", models.DefaultLandingIPPurityCacheTTL)
+	if err != nil || cached == nil || !cached.HasL2 || cached.PurityTier != models.PurityTierS {
+		t.Fatalf("expected 7-day purity cache written, got %+v err=%v", cached, err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(tagCount) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if atomic.LoadInt32(tagCount) != 1 {
+		t.Fatalf("expected auto-tag rules triggered once, got %d", atomic.LoadInt32(tagCount))
+	}
+}
+
+func TestRemoteProbePreservesHistoricalQualityWhenL1AndL2BothFail(t *testing.T) {
+	fakeTM, tagCount := setupRemoteSpeedTestEnv(t)
+
+	// 节点库内此前已有有效质量与 S 档纯净度
+	nodeA := models.Node{
+		Name:          "历史S档专线",
+		Link:          "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8388",
+		LinkHash:      "hash-history-keep-s",
+		LandingIP:     "211.20.18.215",
+		IsBroadcast:   false,
+		IsResidential: true,
+		FraudScore:    5,
+		QualityStatus: models.QualityStatusSuccess,
+		QualityFamily: models.QualityFamilyIPv4,
+		PurityScore:   6,
+		PurityTier:    models.PurityTierS,
+		PurityDetail:  `{"tier":"S","score":6,"sources":["ippure","ipquery"]}`,
+	}
+	if err := nodeA.Add(); err != nil {
+		t.Fatalf("add nodeA: %v", err)
+	}
+
+	// L2 代理不可达且直查也禁用（模拟 L1 + L2 瞬时全超时）
+	t.Cleanup(purity.SetAdapterFactoryForTest(func(n models.Node) (constant.Proxy, error) {
+		return nil, errors.New("l2 proxy timeout")
+	}))
+
+	buf := make([]byte, 12)
+	_, _ = rand.Read(buf)
+	token := hex.EncodeToString(buf)
+
+	runner, err := probe.NewRunner(probe.ServerConfig{
+		Token:  token,
+		Region: "CN-Wuhan-Pad",
+		ProbeFunc: func(_ context.Context, _ probe.BatchProbeRequest, item probe.ProbeNodeInput) probe.ProbeNodeResult {
+			return probe.ProbeNodeResult{
+				NodeID:      item.NodeID,
+				DelayStatus: constants.StatusSuccess,
+				DelayMs:     85,
+				SpeedStatus: constants.StatusUntested,
+				LandingIP:   "211.20.18.215",
+				Quality: &mihomo.QualityCheckResult{
+					Status: models.QualityStatusFailed,
+					Reason: "timeout",
+				},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(runner.Handler())
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	RunSpeedTestWithConfig([]models.Node{nodeA}, models.TaskTriggerManual, "历史保活回归", &SpeedTestConfig{
+		ExecutorType:  models.NodeCheckExecutorRemote,
+		ProbeURL:      srv.URL,
+		ProbeToken:    token,
+		Mode:          "tcp",
+		Timeout:       5 * time.Second,
+		DetectCountry: true,
+		DetectQuality: true,
+	})
+
+	if fakeTM.completed != 1 {
+		t.Fatalf("expected CompleteTask=1, got %d (failed=%d: %s)", fakeTM.completed, fakeTM.failedCount, fakeTM.lastFailMsg)
+	}
+
+	var updated models.Node
+	updated.ID = nodeA.ID
+	if err := updated.GetByID(); err != nil {
+		t.Fatalf("get updated node: %v", err)
+	}
+	if updated.QualityStatus != models.QualityStatusSuccess || updated.FraudScore != 5 || !updated.IsResidential || updated.PurityScore != 6 || updated.PurityTier != models.PurityTierS || updated.PurityDetail != nodeA.PurityDetail {
+		t.Fatalf("historical quality should be preserved when L1+L2 transiently fail on same LandingIP, got: %+v", updated)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(tagCount) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
 	if atomic.LoadInt32(tagCount) != 1 {
 		t.Fatalf("expected auto-tag rules triggered once, got %d", atomic.LoadInt32(tagCount))

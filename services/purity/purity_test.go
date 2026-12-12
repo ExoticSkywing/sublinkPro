@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sublink/constants"
 	"sublink/database"
 	"sublink/internal/testutil"
 	"sublink/models"
@@ -37,6 +38,16 @@ func TestProxyAdapterStrictlyRequired(t *testing.T) {
 	}
 	if _, skipped, _, err := c.FetchScamalytics(context.Background(), nil, "1.1.1.1", time.Second); !skipped || !errors.Is(err, ErrProxyAdapterRequired) {
 		t.Fatalf("FetchScamalytics without proxyAdapter = (skipped=%v, err=%v), want skipped & ErrProxyAdapterRequired", skipped, err)
+	}
+	// 按目标 IP 直查方法必须拒绝非法 IP 字符（防路径注入）
+	if _, err := c.FetchIPQueryDirect(context.Background(), "../etc/passwd", time.Second); err == nil {
+		t.Fatalf("FetchIPQueryDirect should reject invalid IP")
+	}
+	if _, err := c.FetchProxyCheckDirect(context.Background(), "not-an-ip", time.Second); err == nil {
+		t.Fatalf("FetchProxyCheckDirect should reject invalid IP")
+	}
+	if _, skipped, reason, err := c.FetchScamalyticsDirect(context.Background(), "not-an-ip", time.Second); !skipped || reason != "invalid_ip" || err == nil {
+		t.Fatalf("FetchScamalyticsDirect should reject invalid IP, got skipped=%v reason=%q err=%v", skipped, reason, err)
 	}
 }
 
@@ -577,5 +588,173 @@ func TestEnrichSpeedTestBatchPurityDeduplicatesByLandingIP(t *testing.T) {
 	var cachedRep PurityReport
 	if err := json.Unmarshal([]byte(results2[0].PurityDetail), &cachedRep); err != nil || !cachedRep.FromCache {
 		t.Fatalf("expected FromCache=true on second batch, got %+v err=%v", cachedRep, err)
+	}
+}
+
+func TestBatchRescueKnownLandingIPViaDirectFallbackAndCache(t *testing.T) {
+	setupPurityServiceTestDB(t)
+
+	var ipPureCalls, ipQueryCalls, proxyCheckCalls, scamCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/info":
+			ipPureCalls.Add(1)
+			http.Error(w, "must never be called directly", http.StatusForbidden)
+		case strings.HasPrefix(r.URL.Path, "/v2/211.20.18.215"):
+			proxyCheckCalls.Add(1)
+			_, _ = io.WriteString(w, `{"status":"ok","211.20.18.215":{"proxy":"no","type":"Residential","risk":6,"provider":"Chunghwa Telecom"}}`)
+		case strings.HasPrefix(r.URL.Path, "/211.20.18.215"):
+			ipQueryCalls.Add(1)
+			_, _ = io.WriteString(w, `{"ip":"211.20.18.215","isp":{"asn":"AS3462","org":"HINET","isp":"Chunghwa Telecom"},"risk":{"risk_score":8,"is_datacenter":false,"is_mobile":false}}`)
+		case strings.HasPrefix(r.URL.Path, "/ip/"):
+			scamCalls.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Cleanup(SetDefaultClientForTest(NewClient(ClientConfig{
+		IPPurePrimaryURL:   srv.URL + "/v1/info",
+		IPPureFallbackURL:  srv.URL + "/v1/info",
+		IPQueryBaseURL:     srv.URL,
+		ProxyCheckBaseURL:  srv.URL,
+		ScamalyticsBaseURL: srv.URL,
+	})))
+	// 模拟国内专线入口拒绝美西宿主机拨号：无法建立 proxyAdapter
+	t.Cleanup(SetAdapterFactoryForTest(func(node models.Node) (constant.Proxy, error) {
+		return nil, errors.New("domestic BGP entry unreachable from host")
+	}))
+
+	nodes := []models.Node{
+		{ID: 1, Name: "cn-line-1", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.0.1:8388#n1"},
+		{ID: 2, Name: "cn-line-2", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.0.2:8388#n2"},
+		{ID: 3, Name: "cn-line-3", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.0.3:8388#n3"},
+	}
+	results := []models.SpeedTestResult{
+		{NodeID: 1, DelayStatus: constants.StatusSuccess, LandingIP: "211.20.18.215", QualityStatus: models.QualityStatusFailed, FraudScore: -1},
+		{NodeID: 2, DelayStatus: constants.StatusSuccess, LandingIP: "211.20.18.215", QualityStatus: models.QualityStatusPartial, FraudScore: -1},
+		{NodeID: 3, DelayStatus: constants.StatusSuccess, LandingIP: "211.20.18.215", QualityStatus: models.QualityStatusUntested, FraudScore: -1},
+	}
+
+	// detectQuality=false 时不主动救援 L1 失败节点
+	skippedEnriched := EnrichSpeedTestBatchPurityWithOptions(context.Background(), nodes, results, BatchEnrichOptions{
+		AllowNetwork:  true,
+		DetectQuality: false,
+	})
+	if len(skippedEnriched) != 0 || ipQueryCalls.Load() != 0 || proxyCheckCalls.Load() != 0 {
+		t.Fatalf("detectQuality=false should skip failed L1 nodes, got enriched=%d iq=%d pc=%d", len(skippedEnriched), ipQueryCalls.Load(), proxyCheckCalls.Load())
+	}
+
+	// detectQuality=true 时应通过目标 IP 直查 L2 完成去重救援并写入 7 天缓存
+	enriched := EnrichSpeedTestBatchPurityWithOptions(context.Background(), nodes, results, BatchEnrichOptions{
+		AllowNetwork:  true,
+		DetectQuality: true,
+	})
+	if len(enriched) != 1 {
+		t.Fatalf("expected 1 unique IP rescued, got %d", len(enriched))
+	}
+	if ipPureCalls.Load() != 0 {
+		t.Fatalf("FetchIPPure must NEVER run without proxyAdapter, got %d calls", ipPureCalls.Load())
+	}
+	if ipQueryCalls.Load() != 1 || proxyCheckCalls.Load() != 1 || scamCalls.Load() != 0 {
+		t.Fatalf("expected 1/1/0 (ipquery/proxycheck/scam) calls, got %d/%d/%d", ipQueryCalls.Load(), proxyCheckCalls.Load(), scamCalls.Load())
+	}
+
+	for i, r := range results {
+		if r.QualityStatus != models.QualityStatusSuccess {
+			t.Fatalf("result[%d] QualityStatus = %q, want success", i, r.QualityStatus)
+		}
+		if r.QualityFamily != models.QualityFamilyIPv4 {
+			t.Fatalf("result[%d] QualityFamily = %q, want ipv4", i, r.QualityFamily)
+		}
+		if !r.IsResidential {
+			t.Fatalf("result[%d] expected IsResidential=true derived from L2", i)
+		}
+		if r.PurityTier != models.PurityTierS || r.PurityScore < 0 || r.FraudScore != r.PurityScore {
+			t.Fatalf("result[%d] unexpected rescued purity: tier=%q score=%d fraud=%d", i, r.PurityTier, r.PurityScore, r.FraudScore)
+		}
+	}
+
+	cachedEntry, err := models.GetValidLandingIPPurityCache("211.20.18.215", models.DefaultLandingIPPurityCacheTTL)
+	if err != nil || cachedEntry == nil || !cachedEntry.HasL2 || cachedEntry.PurityTier != models.PurityTierS {
+		t.Fatalf("expected 7-day cache populated with S tier, got %+v err=%v", cachedEntry, err)
+	}
+
+	// 二次离线救援（allowNetwork=false）直接命中 7 天缓存，0 网络请求
+	results2 := []models.SpeedTestResult{
+		{NodeID: 1, DelayStatus: constants.StatusSuccess, LandingIP: "211.20.18.215", QualityStatus: models.QualityStatusFailed, FraudScore: -1},
+	}
+	_ = EnrichSpeedTestBatchPurityWithOptions(context.Background(), nodes, results2, BatchEnrichOptions{
+		AllowNetwork:  false,
+		DetectQuality: true,
+	})
+	if ipQueryCalls.Load() != 1 || proxyCheckCalls.Load() != 1 {
+		t.Fatalf("second batch should hit 7-day cache with 0 network calls, got %d/%d", ipQueryCalls.Load(), proxyCheckCalls.Load())
+	}
+	if results2[0].QualityStatus != models.QualityStatusSuccess || results2[0].PurityTier != models.PurityTierS || !results2[0].IsResidential {
+		t.Fatalf("cache rescue failed: %+v", results2[0])
+	}
+}
+
+func TestInspectNodePurityDirectFallbackWhenProxyUnreachable(t *testing.T) {
+	setupPurityServiceTestDB(t)
+
+	node := &models.Node{
+		Name:          "cn-bgp-tw-res",
+		LinkName:      "cn-bgp-tw-res",
+		Link:          "ss://YWVzLTEyOC1nY206cGFzcw==@10.2.2.1:8388#cn-bgp-tw-res",
+		LandingIP:     "211.20.18.215",
+		QualityStatus: models.QualityStatusFailed,
+		FraudScore:    -1,
+	}
+	if err := node.Add(); err != nil {
+		t.Fatalf("add node: %v", err)
+	}
+
+	var ipPureCalls, scamCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/info":
+			ipPureCalls.Add(1)
+			http.Error(w, "ippure must never run without proxy", http.StatusForbidden)
+		case strings.HasPrefix(r.URL.Path, "/211.20.18.215"):
+			_, _ = io.WriteString(w, `{"ip":"211.20.18.215","isp":{"asn":"AS3462","org":"HINET","isp":"Chunghwa Telecom"},"risk":{"risk_score":6,"is_datacenter":false}}`)
+		case strings.HasPrefix(r.URL.Path, "/v2/211.20.18.215"):
+			_, _ = io.WriteString(w, `{"status":"ok","211.20.18.215":{"proxy":"no","type":"Residential","risk":8,"provider":"Chunghwa Telecom"}}`)
+		case r.URL.Path == "/ip/211.20.18.215":
+			scamCalls.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `<html><title>Just a moment...</title><div class="cf-turnstile"></div></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Cleanup(SetDefaultClientForTest(NewClient(ClientConfig{
+		IPPurePrimaryURL:   srv.URL + "/v1/info",
+		IPPureFallbackURL:  srv.URL + "/v1/info",
+		IPQueryBaseURL:     srv.URL,
+		ProxyCheckBaseURL:  srv.URL,
+		ScamalyticsBaseURL: srv.URL,
+	})))
+	t.Cleanup(SetAdapterFactoryForTest(func(n models.Node) (constant.Proxy, error) {
+		return nil, errors.New("proxy adapter dial refused")
+	}))
+
+	resp, err := InspectNodePurity(context.Background(), node.ID, true, true)
+	if err != nil {
+		t.Fatalf("InspectNodePurity direct fallback failed: %v", err)
+	}
+	if ipPureCalls.Load() != 0 {
+		t.Fatalf("FetchIPPure must NEVER run without proxyAdapter, got %d calls", ipPureCalls.Load())
+	}
+	if scamCalls.Load() != 1 || !resp.Report.ScamalyticsSkipped || resp.Report.ScamalyticsReason != "challenge_or_status_403" {
+		t.Fatalf("expected Scamalytics 403 gracefully skipped once, got calls=%d skipped=%v reason=%q", scamCalls.Load(), resp.Report.ScamalyticsSkipped, resp.Report.ScamalyticsReason)
+	}
+	if resp.Report.Tier != models.PurityTierS || resp.Node.QualityStatus != models.QualityStatusSuccess || resp.Node.QualityFamily != models.QualityFamilyIPv4 || !resp.Node.IsResidential || resp.Node.FraudScore != resp.Report.Score {
+		t.Fatalf("unexpected rescued inspect result: node=%+v report=%+v", resp.Node, resp.Report)
 	}
 }

@@ -37,6 +37,9 @@ const (
 // ErrProxyAdapterRequired 表示外部 IP 纯净度请求必须走目标节点代理，禁止宿主机直连泄露真实公网 IP。
 var ErrProxyAdapterRequired = errors.New("proxy adapter is required for external purity requests")
 
+// ErrDirectByIPDisabled 表示显式禁用了按目标 IP 参数直查回退能力。
+var ErrDirectByIPDisabled = errors.New("direct lookup by target IP is disabled")
+
 // Re-export 融合核心类型（与 models 包保持单一真相源，零循环依赖）。
 type (
 	IPPureDetail      = models.IPPureDetail
@@ -57,7 +60,7 @@ func ComputeL1Purity(fraudScore int, isResidential, isBroadcast bool) (int, stri
 	return models.ComputeL1Purity(fraudScore, isResidential, isBroadcast, time.Now().UTC())
 }
 
-// ClientConfig 配置多源 IP 纯净度探测器；Transport 仅用于离线单测注入。
+// ClientConfig 配置多源 IP 纯净度探测器；Transport / DirectTransport 仅用于离线单测或定制连接池注入。
 type ClientConfig struct {
 	IPPurePrimaryURL   string
 	IPPureFallbackURL  string
@@ -66,6 +69,8 @@ type ClientConfig struct {
 	ScamalyticsBaseURL string
 	ProxyCheckAPIKey   string
 	Transport          http.RoundTripper
+	DirectTransport    http.RoundTripper
+	DisableDirectByIP  bool
 }
 
 // Client 封装 L1/L2/L3 多源 IP 纯净度查询客户端。
@@ -77,6 +82,8 @@ type Client struct {
 	scamalyticsBaseURL string
 	proxyCheckAPIKey   string
 	transport          http.RoundTripper
+	directTransport    http.RoundTripper
+	disableDirectByIP  bool
 }
 
 // NewClient 创建多源纯净度探测客户端。
@@ -89,6 +96,8 @@ func NewClient(cfg ClientConfig) *Client {
 		scamalyticsBaseURL: strings.TrimRight(strings.TrimSpace(cfg.ScamalyticsBaseURL), "/"),
 		proxyCheckAPIKey:   strings.TrimSpace(cfg.ProxyCheckAPIKey),
 		transport:          cfg.Transport,
+		directTransport:    cfg.DirectTransport,
+		disableDirectByIP:  cfg.DisableDirectByIP,
 	}
 	if c.ipPurePrimaryURL == "" {
 		c.ipPurePrimaryURL = DefaultIPPurePrimaryURL
@@ -149,6 +158,36 @@ func (c *Client) newHTTPClient(proxyAdapter constant.Proxy, timeout time.Duratio
 		return nil, func() {}, ErrProxyAdapterRequired
 	}
 	httpClient := utils.NewHTTPClientWithAdapter(proxyAdapter, timeout, &tls.Config{InsecureSkipVerify: true}) // #nosec G402 -- 代理链路兼容自签/中间证书
+	return httpClient, func() { utils.CloseHTTPClient(httpClient) }, nil
+}
+
+// canDirectByIP 判断当前客户端是否允许对带 {ip} 路径参数的接口执行按目标 IP 直查回退。
+// 注意：IPPure 永远不允许走直查，此处仅适用于 ipquery / ProxyCheck / Scamalytics。
+func (c *Client) canDirectByIP() bool {
+	if c.disableDirectByIP {
+		return false
+	}
+	// 当测试仅注入了代理 mock Transport 而未注入 DirectTransport 时，不主动直连公网避免离线单测逃逸。
+	if c.transport != nil && c.directTransport == nil {
+		return false
+	}
+	return true
+}
+
+func (c *Client) newDirectHTTPClient(timeout time.Duration) (*http.Client, func(), error) {
+	if !c.canDirectByIP() {
+		return nil, func() {}, ErrDirectByIPDisabled
+	}
+	if timeout <= 0 {
+		timeout = defaultSourceTimeout
+	}
+	if c.directTransport != nil {
+		return &http.Client{
+			Transport: c.directTransport,
+			Timeout:   timeout,
+		}, func() {}, nil
+	}
+	httpClient := utils.NewHTTPClientWithAdapter(nil, timeout, nil)
 	return httpClient, func() { utils.CloseHTTPClient(httpClient) }, nil
 }
 
@@ -286,6 +325,35 @@ func (c *Client) FetchIPQuery(ctx context.Context, proxyAdapter constant.Proxy, 
 	}
 	defer cleanup()
 
+	return c.fetchIPQueryWithClient(ctx, client, ip, timeout)
+}
+
+// FetchIPQueryDirect 直接按目标落地 IP 查询 ipquery.io（仅在目标节点代理不可达时作为回退使用；URL 显式携带目标 {ip}，不依赖调用方 IP）。
+func (c *Client) FetchIPQueryDirect(ctx context.Context, ip string, timeout time.Duration) (*IPQueryDetail, error) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return nil, errors.New("ip is empty")
+	}
+	if net.ParseIP(ip) == nil {
+		return nil, fmt.Errorf("invalid target ip: %q", ip)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = defaultSourceTimeout
+	}
+
+	client, cleanup, err := c.newDirectHTTPClient(timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	return c.fetchIPQueryWithClient(ctx, client, ip, timeout)
+}
+
+func (c *Client) fetchIPQueryWithClient(ctx context.Context, client *http.Client, ip string, timeout time.Duration) (*IPQueryDetail, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -383,6 +451,35 @@ func (c *Client) FetchProxyCheck(ctx context.Context, proxyAdapter constant.Prox
 	}
 	defer cleanup()
 
+	return c.fetchProxyCheckWithClient(ctx, client, ip, timeout)
+}
+
+// FetchProxyCheckDirect 直接按目标落地 IP 查询 ProxyCheck.io v2（仅在目标节点代理不可达时作为回退使用；URL 显式携带目标 {ip}）。
+func (c *Client) FetchProxyCheckDirect(ctx context.Context, ip string, timeout time.Duration) (*ProxyCheckDetail, error) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return nil, errors.New("ip is empty")
+	}
+	if net.ParseIP(ip) == nil {
+		return nil, fmt.Errorf("invalid target ip: %q", ip)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = defaultSourceTimeout
+	}
+
+	client, cleanup, err := c.newDirectHTTPClient(timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	return c.fetchProxyCheckWithClient(ctx, client, ip, timeout)
+}
+
+func (c *Client) fetchProxyCheckWithClient(ctx context.Context, client *http.Client, ip string, timeout time.Duration) (*ProxyCheckDetail, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -545,6 +642,36 @@ func (c *Client) FetchScamalytics(ctx context.Context, proxyAdapter constant.Pro
 	}
 	defer cleanup()
 
+	return c.fetchScamalyticsWithClient(ctx, client, ip, timeout)
+}
+
+// FetchScamalyticsDirect 仅用于单节点按需体检在目标节点代理不可达时按目标落地 IP 只读回退查询 Scamalytics。
+// 遇到反爬挑战或非 200 状态码同样立即优雅跳过，绝不尝试绕过或求解。
+func (c *Client) FetchScamalyticsDirect(ctx context.Context, ip string, timeout time.Duration) (*ScamalyticsDetail, bool, string, error) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return nil, true, "empty_ip", nil
+	}
+	if net.ParseIP(ip) == nil {
+		return nil, true, "invalid_ip", fmt.Errorf("invalid target ip: %q", ip)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+
+	client, cleanup, err := c.newDirectHTTPClient(timeout)
+	if err != nil {
+		return nil, true, "direct_disabled", err
+	}
+	defer cleanup()
+
+	return c.fetchScamalyticsWithClient(ctx, client, ip, timeout)
+}
+
+func (c *Client) fetchScamalyticsWithClient(ctx context.Context, client *http.Client, ip string, timeout time.Duration) (*ScamalyticsDetail, bool, string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 

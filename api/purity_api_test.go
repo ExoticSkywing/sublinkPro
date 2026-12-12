@@ -634,9 +634,6 @@ func TestClashSubscriptionPurityPlaceholderEndToEnd(t *testing.T) {
 		"custom_proxy_group=🇹🇼 台湾手动 🕹`select`(^(?=.*(?:🇹🇼|台湾|[Tt][Ww])).*$)",
 		"custom_proxy_group=🇺🇸 美国手动 🕹`select`(^(?=.*(?:🇺🇸|美国|[Uu][Ss])).*$)",
 	}, "\n")
-	if diskINI, readErr := os.ReadFile("/root/repo/ApexApple_AE1/config/paraspace_clash.ini"); readErr == nil {
-		aclContent = string(diskINI)
-	}
 
 	_, aclGroups := parseACLConfig(aclContent)
 	proxyGroupsYAML := generateClashProxyGroups(aclGroups, true)

@@ -29,6 +29,7 @@ type Temp struct {
 	UseProxy         bool   `json:"useProxy"`
 	ProxyLink        string `json:"proxyLink"`
 	EnableIncludeAll bool   `json:"enableIncludeAll"`
+	SyncRuleBase     bool   `json:"syncRuleBase"`
 	CreateDate       string `json:"create_date"`
 }
 
@@ -41,6 +42,7 @@ type templateSaveRequest struct {
 	UseProxy         bool   `json:"useProxy"`
 	ProxyLink        string `json:"proxyLink"`
 	EnableIncludeAll bool   `json:"enableIncludeAll"`
+	SyncRuleBase     bool   `json:"syncRuleBase"`
 }
 
 func (req *templateSaveRequest) bind(c *gin.Context) error {
@@ -56,6 +58,7 @@ func (req *templateSaveRequest) bind(c *gin.Context) error {
 	req.UseProxy = c.PostForm("useProxy") == "true"
 	req.ProxyLink = c.PostForm("proxyLink")
 	req.EnableIncludeAll = c.PostForm("enableIncludeAll") == "true"
+	req.SyncRuleBase = c.PostForm("syncRuleBase") == "true"
 	return nil
 }
 
@@ -194,6 +197,7 @@ func GetTempS(c *gin.Context) {
 		useProxy := false
 		proxyLink := ""
 		enableIncludeAll := false
+		syncRuleBase := false
 		if err := tmplMeta.FindByName(file.Name()); err == nil {
 			if tmplMeta.Category == "clash" || tmplMeta.Category == "surge" {
 				category = tmplMeta.Category
@@ -202,6 +206,7 @@ func GetTempS(c *gin.Context) {
 			useProxy = tmplMeta.UseProxy
 			proxyLink = tmplMeta.ProxyLink
 			enableIncludeAll = tmplMeta.EnableIncludeAll
+			syncRuleBase = tmplMeta.SyncRuleBase
 		}
 
 		temp := Temp{
@@ -212,6 +217,7 @@ func GetTempS(c *gin.Context) {
 			UseProxy:         useProxy,
 			ProxyLink:        proxyLink,
 			EnableIncludeAll: enableIncludeAll,
+			SyncRuleBase:     syncRuleBase,
 			CreateDate:       modTime,
 		}
 		temps = append(temps, temp)
@@ -358,6 +364,7 @@ func UpdateTemp(c *gin.Context) {
 			UseProxy:         req.UseProxy,
 			ProxyLink:        req.ProxyLink,
 			EnableIncludeAll: req.EnableIncludeAll,
+			SyncRuleBase:     req.SyncRuleBase,
 		}
 		if err := tmpl.Add(); err != nil {
 			utils.Error("创建模板元数据失败: %v", err)
@@ -370,6 +377,7 @@ func UpdateTemp(c *gin.Context) {
 		tmpl.UseProxy = req.UseProxy
 		tmpl.ProxyLink = req.ProxyLink
 		tmpl.EnableIncludeAll = req.EnableIncludeAll
+		tmpl.SyncRuleBase = req.SyncRuleBase
 		if err := tmpl.Update(); err != nil {
 			utils.Error("更新模板元数据失败: %v", err)
 		}
@@ -378,7 +386,7 @@ func UpdateTemp(c *gin.Context) {
 	utils.OkWithMsg(c, "修改成功")
 }
 
-func writeTemplateFileAndMeta(filename, oldname, text, category, ruleSource string, useProxy bool, proxyLink string, enableIncludeAll bool) error {
+func writeTemplateFileAndMeta(filename, oldname, text, category, ruleSource string, useProxy bool, proxyLink string, enableIncludeAll bool, syncRuleBase bool) error {
 	if category == "" {
 		category = "clash"
 	}
@@ -434,6 +442,7 @@ func writeTemplateFileAndMeta(filename, oldname, text, category, ruleSource stri
 			tmpl.UseProxy = useProxy
 			tmpl.ProxyLink = proxyLink
 			tmpl.EnableIncludeAll = enableIncludeAll
+			tmpl.SyncRuleBase = syncRuleBase
 			return tmpl.Update()
 		}
 	}
@@ -444,6 +453,7 @@ func writeTemplateFileAndMeta(filename, oldname, text, category, ruleSource stri
 		UseProxy:         useProxy,
 		ProxyLink:        proxyLink,
 		EnableIncludeAll: enableIncludeAll,
+		SyncRuleBase:     syncRuleBase,
 	}
 	return tmpl.Add()
 }
@@ -459,7 +469,7 @@ func AddTemp(c *gin.Context) {
 		return
 	}
 
-	if err := writeTemplateFileAndMeta(req.Filename, "", req.Text, req.Category, req.RuleSource, req.UseProxy, req.ProxyLink, req.EnableIncludeAll); err != nil {
+	if err := writeTemplateFileAndMeta(req.Filename, "", req.Text, req.Category, req.RuleSource, req.UseProxy, req.ProxyLink, req.EnableIncludeAll, req.SyncRuleBase); err != nil {
 		utils.Error("创建模板失败: %v", err)
 		utils.FailWithMsg(c, err.Error())
 		return

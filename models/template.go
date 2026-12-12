@@ -22,6 +22,7 @@ type Template struct {
 	UseProxy         bool      `gorm:"default:false" json:"useProxy"`         // 是否使用代理下载远程规则
 	ProxyLink        string    `gorm:"type:text" json:"proxyLink"`            // 代理节点链接
 	EnableIncludeAll bool      `gorm:"default:false" json:"enableIncludeAll"` // 是否启用 include-all 模式
+	SyncRuleBase     bool      `gorm:"default:false" json:"syncRuleBase"`     // 是否同步远程基础模板 (clash_rule_base)
 	CreatedAt        time.Time `gorm:"autoCreateTime" json:"createdAt"`
 	UpdatedAt        time.Time `gorm:"autoUpdateTime" json:"updatedAt"`
 }

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sublink/constants"
 	"sublink/models"
 	"sublink/services/geoip"
@@ -178,7 +179,7 @@ func executeRemoteSpeedTestStage(
 				DetectCountry:      config.DetectCountry,
 				LandingIPURL:       config.LandingIPURL,
 				DetectQuality:      config.DetectQuality,
-				QualityCheckURL:    config.QualityCheckURL,
+				QualityCheckURL:    resolveEffectiveQualityCheckURL(config.QualityCheckURL),
 				DetectUnlock:       config.DetectUnlock,
 				UnlockProviders:    unlockProviders,
 				SpeedRecordMode:    config.SpeedRecordMode,
@@ -240,9 +241,7 @@ func executeRemoteSpeedTestStage(
 					recordTraffic(n, itemRes.BytesDownloaded)
 				}
 
-				if config.DetectQuality {
-					applyNodeQualityInfo(&n, itemRes.Quality)
-				}
+				prevLandingIP := strings.TrimSpace(n.LandingIP)
 
 				isSuccess := false
 				speedCheckAt := ""
@@ -293,10 +292,20 @@ func executeRemoteSpeedTestStage(
 					}
 				}
 
-				if isSuccess && itemRes.LandingIP != "" {
-					n.LandingIP = itemRes.LandingIP
-					if countryCode, geoErr := geoip.GetCountryISOCode(itemRes.LandingIP); geoErr == nil && countryCode != "" {
+				newLandingIP := strings.TrimSpace(itemRes.LandingIP)
+				if isSuccess && newLandingIP != "" {
+					n.LandingIP = newLandingIP
+					if countryCode, geoErr := geoip.GetCountryISOCode(newLandingIP); geoErr == nil && countryCode != "" {
 						n.LinkCountry = countryCode
+					}
+				}
+
+				if config.DetectQuality {
+					applyNodeQualityResult(&n, itemRes.Quality, isSuccess, prevLandingIP, newLandingIP)
+					if isSuccess && newLandingIP == "" && n.LandingIP != "" && n.LandingIP != prevLandingIP {
+						if countryCode, geoErr := geoip.GetCountryISOCode(n.LandingIP); geoErr == nil && countryCode != "" {
+							n.LinkCountry = countryCode
+						}
 					}
 				}
 

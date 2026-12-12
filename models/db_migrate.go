@@ -478,6 +478,20 @@ func RunMigrations() error {
 		utils.Error("执行迁移 0045_add_node_purity_tiers_and_ip_cache 失败: %v", err)
 	}
 
+	// 0046_add_template_sync_rule_base - 为模板表补充持久化同步远程基础模板开关列并将 NULL 回填为 false
+	if err := database.RunCustomMigration("0046_add_template_sync_rule_base", func() error {
+		return migrateTemplateSyncRuleBase(db)
+	}); err != nil {
+		utils.Error("执行迁移 0046_add_template_sync_rule_base 失败: %v", err)
+	}
+
+	// 0047_upgrade_default_quality_check_url - 将存量节点检测策略中的旧备用质量检测域名幂等升级为官方主域名
+	if err := database.RunCustomMigration("0047_upgrade_default_quality_check_url", func() error {
+		return migrateDefaultQualityCheckURL(db)
+	}); err != nil {
+		utils.Error("执行迁移 0047_upgrade_default_quality_check_url 失败: %v", err)
+	}
+
 	if err := database.RunCustomMigration("0024_migrate_legacy_webhook_settings", func() error {
 		legacyURL, _ := GetSetting("webhook_url")
 		legacyMethod, _ := GetSetting("webhook_method")
@@ -1464,6 +1478,44 @@ func migrateNodePurityTiersAndIPCache(db *gorm.DB) error {
 	}
 
 	utils.Info("迁移 0045 存量节点 L1 纯净度回填完成，共更新 %d 条已测节点", len(rows))
+	return nil
+}
+
+func migrateTemplateSyncRuleBase(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	if !db.Migrator().HasTable(&Template{}) {
+		return db.AutoMigrate(&Template{})
+	}
+	if !db.Migrator().HasColumn(&Template{}, "sync_rule_base") {
+		if err := db.Migrator().AddColumn(&Template{}, "sync_rule_base"); err != nil {
+			return fmt.Errorf("添加 templates.sync_rule_base 列失败: %w", err)
+		}
+	}
+	if err := db.Table("templates").Where("sync_rule_base IS NULL").UpdateColumn("sync_rule_base", false).Error; err != nil {
+		return fmt.Errorf("回填 templates.sync_rule_base 失败: %w", err)
+	}
+	return nil
+}
+
+func migrateDefaultQualityCheckURL(db *gorm.DB) error {
+	if db == nil || !db.Migrator().HasTable(&NodeCheckProfile{}) || !db.Migrator().HasColumn(&NodeCheckProfile{}, "quality_check_url") {
+		return nil
+	}
+	const (
+		legacyFallbackQualityURL = "https://my.123169.xyz/v1/info"
+		primaryQualityURL        = "https://my.ippure.com/v1/info"
+	)
+	res := db.Table("node_check_profiles").
+		Where("LOWER(TRIM(quality_check_url)) = ?", legacyFallbackQualityURL).
+		UpdateColumn("quality_check_url", primaryQualityURL)
+	if res.Error != nil {
+		return fmt.Errorf("升级 node_check_profiles.quality_check_url 失败: %w", res.Error)
+	}
+	if res.RowsAffected > 0 {
+		utils.Info("迁移 0047 已将 %d 条节点检测策略的默认质量检测地址升级为 %s", res.RowsAffected, primaryQualityURL)
+	}
 	return nil
 }
 

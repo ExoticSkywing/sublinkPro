@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
+	"sublink/constants"
 	"sublink/database"
 	"sublink/models"
 	"sublink/services/geoip"
@@ -20,10 +22,16 @@ import (
 const (
 	// BatchL2MaxConcurrency 批量测速后按唯一落地 IP 并发富化 L2 源的最大并发度。
 	BatchL2MaxConcurrency = 8
-	// BatchL2PerIPTimeout 单个唯一落地 IP 的 L2 并发查询整体超时。
-	BatchL2PerIPTimeout = 6 * time.Second
+	// BatchL2ProxySourceTimeout 批量测速 L2 富化经代表节点代理查询单源超时（国内专线入口不通时快速回退按目标 IP 直查）。
+	BatchL2ProxySourceTimeout = 3500 * time.Millisecond
+	// BatchL2DirectSourceTimeout 批量测速 L2 富化按目标落地 IP 直查回退的单源超时。
+	BatchL2DirectSourceTimeout = 4 * time.Second
+	// BatchL2PerIPTimeout 单个唯一落地 IP 的 L2 双路径（代理 -> 目标 IP 直查）整体超时。
+	BatchL2PerIPTimeout = 8 * time.Second
 	// InspectPerSourceTimeout 单节点按需深度体检单源请求超时。
 	InspectPerSourceTimeout = 10 * time.Second
+	// inspectFallbackProxyTimeout 已有已知 LandingIP 时，单节点体检在代理路径上的保守超时，避免国内专线阻塞耗尽接口超时预算。
+	inspectFallbackProxyTimeout = 5 * time.Second
 )
 
 // PurityCheckResponse 是单节点按需深度纯净度体检接口的返回结构。
@@ -133,8 +141,93 @@ func buildPurityInputFromCachedReport(cached PurityReport, l1Override *IPPureDet
 	return in
 }
 
+func detectIPQualityFamily(ip string) string {
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil {
+		return ""
+	}
+	if parsed.To4() != nil {
+		return models.QualityFamilyIPv4
+	}
+	return models.QualityFamilyIPv6
+}
+
+func inferResidentialFromReport(rep PurityReport) bool {
+	if rep.IPPure != nil {
+		return rep.IPPure.IsResidential
+	}
+	if rep.IPQuery != nil {
+		return !rep.IPQuery.IsDatacenter || rep.IPQuery.IsMobile
+	}
+	if rep.ProxyCheck != nil {
+		return strings.EqualFold(rep.ProxyCheck.Type, "Residential") || strings.EqualFold(rep.ProxyCheck.Type, "Wireless")
+	}
+	return false
+}
+
+func applyEnrichedPurityToResult(r *models.SpeedTestResult, landingIP string, fused PurityReport, detailJSON string) {
+	if r == nil || fused.Tier == "" {
+		return
+	}
+	wasSuccess := r.QualityStatus == models.QualityStatusSuccess
+	r.PurityScore = fused.Score
+	r.PurityTier = fused.Tier
+	r.PurityDetail = detailJSON
+
+	if strings.TrimSpace(r.QualityFamily) == "" {
+		if fam := detectIPQualityFamily(landingIP); fam != "" {
+			r.QualityFamily = fam
+		}
+	}
+
+	if !wasSuccess {
+		r.QualityStatus = models.QualityStatusSuccess
+		if fused.IPPure != nil {
+			r.FraudScore = fused.IPPure.FraudScore
+			r.IsResidential = fused.IPPure.IsResidential
+			r.IsBroadcast = fused.IPPure.IsBroadcast
+		} else {
+			r.FraudScore = fused.Score
+			r.IsResidential = inferResidentialFromReport(fused)
+			r.IsBroadcast = false
+		}
+	}
+}
+
+func buildRescuedNodeQualityUpdates(node models.Node, landingIP string, report PurityReport, detailJSON string) map[string]any {
+	updates := map[string]any{
+		"purity_score":  report.Score,
+		"purity_tier":   report.Tier,
+		"purity_detail": detailJSON,
+	}
+	if report.Tier == "" {
+		return updates
+	}
+	if node.QualityStatus != models.QualityStatusSuccess || node.FraudScore < 0 {
+		updates["quality_status"] = models.QualityStatusSuccess
+		if fam := detectIPQualityFamily(landingIP); fam != "" {
+			updates["quality_family"] = fam
+		}
+		if report.IPPure != nil {
+			updates["fraud_score"] = report.IPPure.FraudScore
+			updates["is_residential"] = report.IPPure.IsResidential
+			updates["is_broadcast"] = report.IPPure.IsBroadcast
+		} else {
+			updates["fraud_score"] = report.Score
+			updates["is_residential"] = inferResidentialFromReport(report)
+		}
+	} else if strings.TrimSpace(node.QualityFamily) == "" {
+		if fam := detectIPQualityFamily(landingIP); fam != "" {
+			updates["quality_family"] = fam
+		}
+	}
+	return updates
+}
+
 // InspectNodePurity 对单个节点执行按需深度多源纯净度体检（支持 7 天同落地 IP 缓存复用与兄弟节点联动刷新）。
-// 所有外部请求强制经目标节点自身的 proxyAdapter 发出，绝不直连宿主机公网 IP。
+// 优先经目标节点自身的 proxyAdapter 发出请求；IPPure 永远只走节点代理，严禁无代理直连。
+// 当目标节点代理无法建立或经代理所有源均失败、但节点已存在已知 LandingIP（例如国内专线由远端探针测出）时，
+// 仅对 URL 显式携带 {landingIP} 的数据源（ipquery / ProxyCheck / 可选 Scamalytics）自动回退按目标 IP 查询。
 func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool, forceRefresh bool) (*PurityCheckResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -145,14 +238,15 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 	}
 
 	client := getDefaultClient()
+	knownLandingIP := strings.TrimSpace(node.LandingIP)
 
-	// 1. 若允许复用 7 天缓存且节点已具备有效落地 IP 与质量状态
-	if !forceRefresh && strings.TrimSpace(node.LandingIP) != "" && node.QualityStatus == models.QualityStatusSuccess {
-		cachedEntry, cacheErr := models.GetValidLandingIPPurityCache(node.LandingIP, models.DefaultLandingIPPurityCacheTTL)
+	// 1. 若允许复用 7 天缓存且节点已具备有效落地 IP（即使原 L1 失败也可由缓存救援）
+	if !forceRefresh && knownLandingIP != "" {
+		cachedEntry, cacheErr := models.GetValidLandingIPPurityCache(knownLandingIP, models.DefaultLandingIPPurityCacheTTL)
 		if cacheErr == nil && cachedEntry != nil && cachedEntry.HasL2 && (!includeScamalytics || cachedEntry.HasScamalytics) {
 			if cachedReport, ok := parseCachedReport(cachedEntry.ReportJSON); ok {
 				var l1 *IPPureDetail
-				if node.FraudScore >= 0 {
+				if node.QualityStatus == models.QualityStatusSuccess && node.FraudScore >= 0 {
 					l1 = &IPPureDetail{
 						FraudScore:    node.FraudScore,
 						IsResidential: node.IsResidential,
@@ -161,16 +255,15 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 				}
 				report := FusePurityReport(buildPurityInputFromCachedReport(cachedReport, l1, true, cachedEntry.CheckedAt))
 				detailJSON := models.MarshalPurityReport(report)
-				siblingCount, propErr := models.PropagateLandingIPPurity(node.LandingIP, report.Score, report.Tier, detailJSON)
+				if node.QualityStatus != models.QualityStatusSuccess || node.FraudScore < 0 {
+					_ = models.UpdateNodeFields(node.ID, buildRescuedNodeQualityUpdates(node, knownLandingIP, report, detailJSON))
+				}
+				siblingCount, propErr := models.PropagateLandingIPPurity(knownLandingIP, report.Score, report.Tier, detailJSON)
 				if propErr != nil {
-					utils.Warn("缓存命中回写同落地 IP(%s) 节点失败: %v", node.LandingIP, propErr)
+					utils.Warn("缓存命中回写同落地 IP(%s) 节点失败: %v", knownLandingIP, propErr)
 				}
 				if siblingCount == 0 {
-					_ = models.UpdateNodeFields(node.ID, map[string]any{
-						"purity_score":  report.Score,
-						"purity_tier":   report.Tier,
-						"purity_detail": detailJSON,
-					})
+					_ = models.UpdateNodeFields(node.ID, buildRescuedNodeQualityUpdates(node, knownLandingIP, report, detailJSON))
 					siblingCount = 1
 				}
 				updatedNode, _ := loadNodeByID(node.ID)
@@ -184,25 +277,42 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 	}
 
 	// 2. 构建目标节点专属代理适配器（兼容 DialerProxyName 链式前置代理）
-	proxyAdapter, err := createNodeProxyAdapter(node)
-	if err != nil && client.transport == nil {
-		return nil, fmt.Errorf("创建节点代理失败: %w", err)
+	proxyAdapter, adapterErr := createNodeProxyAdapter(node)
+	hasProxyPath := proxyAdapter != nil || client.transport != nil
+	if !hasProxyPath {
+		if knownLandingIP == "" || !client.canDirectByIP() || net.ParseIP(knownLandingIP) == nil {
+			return nil, fmt.Errorf("创建节点代理失败: %w", adapterErr)
+		}
+		utils.Debug("单节点深度体检构建代理失败(node=%d, ip=%s)，将回退按已知落地 IP 直查 L2/L3: %v", node.ID, knownLandingIP, adapterErr)
 	}
 	if proxyAdapter != nil {
 		defer func() { _ = proxyAdapter.Close() }()
 	}
 
-	// 3. 先经节点代理拉取 L1 IPPure（双域名主备），获取实时落地 IP 与家宽/广播属性
-	ipPureRes, ipPureErr := client.FetchIPPure(ctx, proxyAdapter, InspectPerSourceTimeout)
-	landingIP := ""
-	if ipPureRes != nil && strings.TrimSpace(ipPureRes.IP) != "" {
-		landingIP = strings.TrimSpace(ipPureRes.IP)
-	}
-	if landingIP == "" {
-		landingIP = strings.TrimSpace(node.LandingIP)
-	}
-	if landingIP == "" && proxyAdapter != nil {
-		landingIP = strings.TrimSpace(mihomo.FetchLandingIPWithAdapter(proxyAdapter, "https://api.ipify.org", 6*time.Second))
+	// 3. 若代理链路可用，先经节点代理拉取 L1 IPPure（双域名主备），严禁无代理直连 IPPure
+	var (
+		ipPureRes *mihomo.QualityCheckResult
+		ipPureErr error
+	)
+	landingIP := knownLandingIP
+	if hasProxyPath {
+		ipPureTimeout := InspectPerSourceTimeout
+		ipPureCtx := ctx
+		var ipPureCancel context.CancelFunc
+		if knownLandingIP != "" && client.canDirectByIP() {
+			ipPureTimeout = inspectFallbackProxyTimeout
+			ipPureCtx, ipPureCancel = context.WithTimeout(ctx, inspectFallbackProxyTimeout+time.Second)
+		}
+		ipPureRes, ipPureErr = client.FetchIPPure(ipPureCtx, proxyAdapter, ipPureTimeout)
+		if ipPureCancel != nil {
+			ipPureCancel()
+		}
+		if ipPureRes != nil && strings.TrimSpace(ipPureRes.IP) != "" {
+			landingIP = strings.TrimSpace(ipPureRes.IP)
+		}
+		if landingIP == "" && proxyAdapter != nil {
+			landingIP = strings.TrimSpace(mihomo.FetchLandingIPWithAdapter(proxyAdapter, "https://api.ipify.org", 6*time.Second))
+		}
 	}
 	if landingIP == "" {
 		if ipPureErr != nil {
@@ -218,43 +328,93 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 		scamalyticsDetail *ScamalyticsDetail
 		scamSkipped       bool
 		scamReason        string
-		wg                sync.WaitGroup
 	)
 
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		detail, fetchErr := client.FetchIPQuery(ctx, proxyAdapter, landingIP, InspectPerSourceTimeout)
-		if fetchErr != nil {
-			utils.Debug("单节点深度体检 ipquery 失败(node=%d, ip=%s): %v", node.ID, landingIP, fetchErr)
-			return
+	if hasProxyPath {
+		proxyTimeout := InspectPerSourceTimeout
+		if client.canDirectByIP() && (ipPureRes == nil || ipPureRes.Status != models.QualityStatusSuccess) {
+			proxyTimeout = inspectFallbackProxyTimeout
 		}
-		ipQueryDetail = detail
-	}()
-	go func() {
-		defer wg.Done()
-		detail, fetchErr := client.FetchProxyCheck(ctx, proxyAdapter, landingIP, InspectPerSourceTimeout)
-		if fetchErr != nil {
-			utils.Debug("单节点深度体检 proxycheck 失败(node=%d, ip=%s): %v", node.ID, landingIP, fetchErr)
-			return
-		}
-		proxyCheckDetail = detail
-	}()
-
-	if includeScamalytics {
-		wg.Add(1)
+		var wg sync.WaitGroup
+		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			detail, skipped, reason, fetchErr := client.FetchScamalytics(ctx, proxyAdapter, landingIP, InspectPerSourceTimeout)
+			detail, fetchErr := client.FetchIPQuery(ctx, proxyAdapter, landingIP, proxyTimeout)
 			if fetchErr != nil {
-				utils.Debug("单节点深度体检 scamalytics 失败(node=%d, ip=%s): %v", node.ID, landingIP, fetchErr)
+				utils.Debug("单节点深度体检 ipquery 失败(node=%d, ip=%s): %v", node.ID, landingIP, fetchErr)
+				return
 			}
-			scamalyticsDetail = detail
-			scamSkipped = skipped
-			scamReason = reason
+			ipQueryDetail = detail
 		}()
+		go func() {
+			defer wg.Done()
+			detail, fetchErr := client.FetchProxyCheck(ctx, proxyAdapter, landingIP, proxyTimeout)
+			if fetchErr != nil {
+				utils.Debug("单节点深度体检 proxycheck 失败(node=%d, ip=%s): %v", node.ID, landingIP, fetchErr)
+				return
+			}
+			proxyCheckDetail = detail
+		}()
+
+		if includeScamalytics {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				detail, skipped, reason, fetchErr := client.FetchScamalytics(ctx, proxyAdapter, landingIP, proxyTimeout)
+				if fetchErr != nil {
+					utils.Debug("单节点深度体检 scamalytics 失败(node=%d, ip=%s): %v", node.ID, landingIP, fetchErr)
+				}
+				scamalyticsDetail = detail
+				scamSkipped = skipped
+				scamReason = reason
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
+
+	// 4.5 双路径回退：当节点代理无法建立或经代理所有源均失败时，按已知目标 landingIP 直查带 {ip} 参数的 L2/L3 源
+	proxyAllFailed := (ipPureRes == nil || ipPureRes.Status != models.QualityStatusSuccess) &&
+		ipQueryDetail == nil && proxyCheckDetail == nil && scamalyticsDetail == nil
+	if (!hasProxyPath || proxyAllFailed) && ctx.Err() == nil && client.canDirectByIP() && net.ParseIP(landingIP) != nil {
+		utils.Debug("单节点深度体检代理链路全部失败(node=%d, ip=%s)，回退按目标 IP 直查 L2/L3", node.ID, landingIP)
+		scamSkipped = false
+		scamReason = ""
+
+		var directWg sync.WaitGroup
+		directWg.Add(2)
+		go func() {
+			defer directWg.Done()
+			detail, fetchErr := client.FetchIPQueryDirect(ctx, landingIP, InspectPerSourceTimeout)
+			if fetchErr != nil {
+				utils.Debug("单节点深度体检直查 ipquery 失败(node=%d, ip=%s): %v", node.ID, landingIP, fetchErr)
+				return
+			}
+			ipQueryDetail = detail
+		}()
+		go func() {
+			defer directWg.Done()
+			detail, fetchErr := client.FetchProxyCheckDirect(ctx, landingIP, InspectPerSourceTimeout)
+			if fetchErr != nil {
+				utils.Debug("单节点深度体检直查 proxycheck 失败(node=%d, ip=%s): %v", node.ID, landingIP, fetchErr)
+				return
+			}
+			proxyCheckDetail = detail
+		}()
+		if includeScamalytics {
+			directWg.Add(1)
+			go func() {
+				defer directWg.Done()
+				detail, skipped, reason, fetchErr := client.FetchScamalyticsDirect(ctx, landingIP, InspectPerSourceTimeout)
+				if fetchErr != nil {
+					utils.Debug("单节点深度体检直查 scamalytics 失败(node=%d, ip=%s): %v", node.ID, landingIP, fetchErr)
+				}
+				scamalyticsDetail = detail
+				scamSkipped = skipped
+				scamReason = reason
+			}()
+		}
+		directWg.Wait()
+	}
 
 	now := time.Now().UTC()
 	input := PurityInput{
@@ -297,6 +457,9 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 		if ipPureErr != nil {
 			return nil, fmt.Errorf("所有纯净度数据源请求失败: %w", ipPureErr)
 		}
+		if adapterErr != nil {
+			return nil, fmt.Errorf("所有纯净度数据源请求失败: %w", adapterErr)
+		}
 		return nil, errors.New("所有纯净度数据源请求失败")
 	}
 
@@ -320,9 +483,13 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 		nodeUpdates["quality_status"] = models.QualityStatusSuccess
 		if ipPureRes.Family != "" {
 			nodeUpdates["quality_family"] = ipPureRes.Family
+		} else if fam := detectIPQualityFamily(landingIP); fam != "" {
+			nodeUpdates["quality_family"] = fam
 		}
 	} else if report.Tier != "" {
-		nodeUpdates["quality_status"] = models.QualityStatusSuccess
+		for k, v := range buildRescuedNodeQualityUpdates(node, landingIP, report, detailJSON) {
+			nodeUpdates[k] = v
+		}
 	}
 
 	if err := models.UpdateNodeFields(node.ID, nodeUpdates); err != nil {
@@ -378,14 +545,33 @@ type EnrichedIPSummary struct {
 	DetailJSON string
 }
 
-// EnrichSpeedTestBatchPurity 对批量测速结果按唯一 LandingIP 去重执行 7 天缓存复用与 L2 (ipquery + ProxyCheck) 并发富化。
-// 严禁在批量测速路径中调用 Scamalytics；所有 L2 外部请求强制走该落地 IP 代表节点自身的 proxyAdapter。
-// allowNetwork 为 false（例如任务被取消后的部分落库）时仅走 7 天缓存复用，不发起新网络请求。
+// BatchEnrichOptions 控制批量测速后多源纯净度富化与已知 LandingIP 救援行为。
+type BatchEnrichOptions struct {
+	AllowNetwork  bool
+	DetectQuality bool
+}
+
+// EnrichSpeedTestBatchPurity 对批量测速结果按唯一 LandingIP 去重执行 7 天缓存复用与 L2 (ipquery + ProxyCheck) 并发富化（兼容旧签名）。
 func EnrichSpeedTestBatchPurity(
 	ctx context.Context,
 	nodes []models.Node,
 	results []models.SpeedTestResult,
 	allowNetwork bool,
+) map[string]EnrichedIPSummary {
+	return EnrichSpeedTestBatchPurityWithOptions(ctx, nodes, results, BatchEnrichOptions{
+		AllowNetwork:  allowNetwork,
+		DetectQuality: false,
+	})
+}
+
+// EnrichSpeedTestBatchPurityWithOptions 对批量测速结果按唯一 LandingIP 去重执行 7 天缓存复用与双路径 L2 (ipquery + ProxyCheck) 并发富化。
+// 严禁在批量测速路径中调用 Scamalytics；IPPure 永远只走代表节点代理。
+// 当 opts.DetectQuality 为 true 且节点连通成功且已知 LandingIP 时，即使 L1 质量失败/缺失也会纳入分组完成缓存与 L2 救援。
+func EnrichSpeedTestBatchPurityWithOptions(
+	ctx context.Context,
+	nodes []models.Node,
+	results []models.SpeedTestResult,
+	opts BatchEnrichOptions,
 ) map[string]EnrichedIPSummary {
 	if len(results) == 0 {
 		return nil
@@ -400,12 +586,14 @@ func EnrichSpeedTestBatchPurity(
 	}
 
 	type ipGroup struct {
-		ip        string
-		indices   []int
-		repNode   models.Node
-		hasRep    bool
-		cachedRep *PurityReport
-		cachedAt  time.Time
+		ip            string
+		indices       []int
+		repNode       models.Node
+		hasRep        bool
+		needsL1Rescue bool
+		groupL1       *IPPureDetail
+		cachedRep     *PurityReport
+		cachedAt      time.Time
 	}
 
 	groupOrder := make([]string, 0)
@@ -413,17 +601,19 @@ func EnrichSpeedTestBatchPurity(
 
 	for i := range results {
 		r := &results[i]
-		if r.QualityStatus != models.QualityStatusSuccess {
+		ip := strings.TrimSpace(r.LandingIP)
+		isL1Success := r.QualityStatus == models.QualityStatusSuccess
+		canRescueKnownIP := opts.DetectQuality && r.DelayStatus == constants.StatusSuccess && ip != ""
+		if !isL1Success && !canRescueKnownIP {
 			continue
 		}
 		// 兜底确保 L1 初始分与档位存在
-		if r.FraudScore >= 0 && (r.PurityTier == "" || r.PurityScore < 0) {
+		if isL1Success && r.FraudScore >= 0 && (r.PurityTier == "" || r.PurityScore < 0) {
 			score, tier, detail := ComputeL1Purity(r.FraudScore, r.IsResidential, r.IsBroadcast)
 			r.PurityScore = score
 			r.PurityTier = tier
 			r.PurityDetail = detail
 		}
-		ip := strings.TrimSpace(r.LandingIP)
 		if ip == "" {
 			continue
 		}
@@ -434,6 +624,16 @@ func EnrichSpeedTestBatchPurity(
 			groupOrder = append(groupOrder, ip)
 		}
 		g.indices = append(g.indices, i)
+		if !isL1Success {
+			g.needsL1Rescue = true
+		} else if g.groupL1 == nil && r.FraudScore >= 0 {
+			l1Copy := IPPureDetail{
+				FraudScore:    r.FraudScore,
+				IsResidential: r.IsResidential,
+				IsBroadcast:   r.IsBroadcast,
+			}
+			g.groupL1 = &l1Copy
+		}
 		if !g.hasRep {
 			if n, exists := nodeByID[r.NodeID]; exists && strings.TrimSpace(n.Link) != "" {
 				g.repNode = n
@@ -461,18 +661,21 @@ func EnrichSpeedTestBatchPurity(
 				for _, idx := range g.indices {
 					r := &results[idx]
 					var l1 *IPPureDetail
-					if r.FraudScore >= 0 {
+					if r.QualityStatus == models.QualityStatusSuccess && r.FraudScore >= 0 {
 						l1 = &IPPureDetail{
 							FraudScore:    r.FraudScore,
 							IsResidential: r.IsResidential,
 							IsBroadcast:   r.IsBroadcast,
 						}
+					} else if g.groupL1 != nil {
+						l1 = g.groupL1
 					}
 					fused := FusePurityReport(buildPurityInputFromCachedReport(cachedReport, l1, true, cachedEntry.CheckedAt))
+					if fused.Tier == "" {
+						continue
+					}
 					detailJSON := models.MarshalPurityReport(fused)
-					r.PurityScore = fused.Score
-					r.PurityTier = fused.Tier
-					r.PurityDetail = detailJSON
+					applyEnrichedPurityToResult(r, ip, fused, detailJSON)
 					enrichedByIP[ip] = EnrichedIPSummary{
 						Score:      fused.Score,
 						Tier:       fused.Tier,
@@ -482,7 +685,7 @@ func EnrichSpeedTestBatchPurity(
 				continue
 			}
 		}
-		if allowNetwork && ctx.Err() == nil && g.hasRep {
+		if opts.AllowNetwork && ctx.Err() == nil && (g.hasRep || (client.canDirectByIP() && net.ParseIP(ip) != nil)) {
 			missGroups = append(missGroups, g)
 		}
 	}
@@ -491,7 +694,7 @@ func EnrichSpeedTestBatchPurity(
 		return enrichedByIP
 	}
 
-	// 2. 缓存未命中的唯一落地 IP：限制并发 <= 8，每个 IP 仅用 1 个代表节点代理并发查询 ipquery + ProxyCheck（6s 超时）
+	// 2. 缓存未命中的唯一落地 IP：限制并发 <= 8，每个 IP 优先代表节点代理，失败时自动回退按目标 IP 直查 ipquery + ProxyCheck
 	workerCount := BatchL2MaxConcurrency
 	if len(missGroups) < workerCount {
 		workerCount = len(missGroups)
@@ -516,34 +719,53 @@ func EnrichSpeedTestBatchPurity(
 					return
 				}
 				ipCtx, cancel := context.WithTimeout(ctx, BatchL2PerIPTimeout)
-				iq, pc := fetchL2ViaRepresentative(ipCtx, client, g.repNode, g.ip, BatchL2PerIPTimeout)
+				needsIPPureRetry := g.needsL1Rescue && g.groupL1 == nil
+				iq, pc, repIPPure := fetchL2ViaRepresentative(ipCtx, client, g.repNode, g.hasRep, g.ip, needsIPPureRetry)
 				cancel()
 
-				if iq == nil && pc == nil {
-					// L2 超时或均失败：优雅保留 L1 融合结果
+				hasL2 := iq != nil || pc != nil
+				var repL1 *IPPureDetail
+				if repIPPure != nil && repIPPure.Status == models.QualityStatusSuccess {
+					repL1 = &IPPureDetail{
+						FraudScore:    repIPPure.FraudScore,
+						IsResidential: repIPPure.IsResidential,
+						IsBroadcast:   repIPPure.IsBroadcast,
+					}
+				}
+
+				if !hasL2 && repL1 == nil {
+					// 双路径 L2 与代理 L1 均失败：优雅保留既有 L1 结果或历史保活结果
 					continue
 				}
 
 				now := time.Now().UTC()
-				// 使用代表节点的结果写入 7 天缓存，同时逐条融合回填本 IP 下所有测速结果
-				var cacheReport PurityReport
-				var cacheDetailJSON string
-				var summary EnrichedIPSummary
+				var (
+					cacheReport     PurityReport
+					cacheDetailJSON string
+					hasCacheReport  bool
+					summary         EnrichedIPSummary
+				)
 
 				mu.Lock()
-				for pos, idx := range g.indices {
+				for _, idx := range g.indices {
 					r := &results[idx]
 					in := PurityInput{
 						FromCache: false,
 						CheckedAt: now,
 					}
-					if r.FraudScore >= 0 {
+					if r.QualityStatus == models.QualityStatusSuccess && r.FraudScore >= 0 {
 						in.HasIPPure = true
 						in.IPPure = IPPureDetail{
 							FraudScore:    r.FraudScore,
 							IsResidential: r.IsResidential,
 							IsBroadcast:   r.IsBroadcast,
 						}
+					} else if repL1 != nil {
+						in.HasIPPure = true
+						in.IPPure = *repL1
+					} else if g.groupL1 != nil {
+						in.HasIPPure = true
+						in.IPPure = *g.groupL1
 					}
 					if iq != nil {
 						in.HasIPQuery = true
@@ -554,13 +776,15 @@ func EnrichSpeedTestBatchPurity(
 						in.ProxyCheck = *pc
 					}
 					fused := FusePurityReport(in)
+					if fused.Tier == "" {
+						continue
+					}
 					detailJSON := models.MarshalPurityReport(fused)
-					r.PurityScore = fused.Score
-					r.PurityTier = fused.Tier
-					r.PurityDetail = detailJSON
-					if pos == 0 {
+					applyEnrichedPurityToResult(r, g.ip, fused, detailJSON)
+					if !hasCacheReport || (cacheReport.IPPure == nil && fused.IPPure != nil) {
 						cacheReport = fused
 						cacheDetailJSON = detailJSON
+						hasCacheReport = true
 						summary = EnrichedIPSummary{
 							Score:      fused.Score,
 							Tier:       fused.Tier,
@@ -568,20 +792,24 @@ func EnrichSpeedTestBatchPurity(
 						}
 					}
 				}
-				enrichedByIP[g.ip] = summary
+				if hasCacheReport {
+					enrichedByIP[g.ip] = summary
+				}
 				mu.Unlock()
 
-				if err := models.UpsertLandingIPPurityCache(&models.LandingIPPurityCache{
-					LandingIP:      g.ip,
-					HasL2:          true,
-					HasScamalytics: false,
-					PurityScore:    cacheReport.Score,
-					PurityTier:     cacheReport.Tier,
-					BlacklistHits:  cacheReport.BlacklistHits,
-					ReportJSON:     cacheDetailJSON,
-					CheckedAt:      now,
-				}); err != nil {
-					utils.Warn("批量富化写入落地 IP(%s) 缓存失败: %v", g.ip, err)
+				if hasL2 && hasCacheReport {
+					if err := models.UpsertLandingIPPurityCache(&models.LandingIPPurityCache{
+						LandingIP:      g.ip,
+						HasL2:          true,
+						HasScamalytics: false,
+						PurityScore:    cacheReport.Score,
+						PurityTier:     cacheReport.Tier,
+						BlacklistHits:  cacheReport.BlacklistHits,
+						ReportJSON:     cacheDetailJSON,
+						CheckedAt:      now,
+					}); err != nil {
+						utils.Warn("批量富化写入落地 IP(%s) 缓存失败: %v", g.ip, err)
+					}
 				}
 			}
 		}()
@@ -595,42 +823,103 @@ func fetchL2ViaRepresentative(
 	ctx context.Context,
 	client *Client,
 	repNode models.Node,
+	hasRep bool,
 	landingIP string,
-	timeout time.Duration,
-) (*IPQueryDetail, *ProxyCheckDetail) {
-	proxyAdapter, err := createNodeProxyAdapter(repNode)
-	if err != nil && client.transport == nil {
-		utils.Debug("批量 L2 富化构建代表节点代理失败(node=%d, ip=%s): %v", repNode.ID, landingIP, err)
-		return nil, nil
-	}
-	if proxyAdapter != nil {
-		defer func() { _ = proxyAdapter.Close() }()
+	retryIPPure bool,
+) (*IPQueryDetail, *ProxyCheckDetail, *mihomo.QualityCheckResult) {
+	var (
+		iq        *IPQueryDetail
+		pc        *ProxyCheckDetail
+		ipPureRes *mihomo.QualityCheckResult
+	)
+
+	// 1. 优先尝试通过代表节点代理（单源 3.5s 超时）查询 ipquery + ProxyCheck（按需顺带补试双域名 IPPure）
+	if hasRep || client.transport != nil {
+		var (
+			proxyAdapter constant.Proxy
+			err          error
+		)
+		if hasRep {
+			proxyAdapter, err = createNodeProxyAdapter(repNode)
+		}
+		if err != nil && client.transport == nil {
+			utils.Debug("批量 L2 富化构建代表节点代理失败(node=%d, ip=%s): %v", repNode.ID, landingIP, err)
+		} else {
+			if proxyAdapter != nil {
+				defer func() { _ = proxyAdapter.Close() }()
+			}
+
+			proxyTimeout := BatchL2ProxySourceTimeout
+			proxyCtx, cancel := context.WithTimeout(ctx, proxyTimeout)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				detail, fetchErr := client.FetchIPQuery(proxyCtx, proxyAdapter, landingIP, proxyTimeout)
+				if fetchErr != nil {
+					utils.Debug("批量 L2 富化代理 ipquery 失败(ip=%s): %v", landingIP, fetchErr)
+					return
+				}
+				iq = detail
+			}()
+			go func() {
+				defer wg.Done()
+				detail, fetchErr := client.FetchProxyCheck(proxyCtx, proxyAdapter, landingIP, proxyTimeout)
+				if fetchErr != nil {
+					utils.Debug("批量 L2 富化代理 proxycheck 失败(ip=%s): %v", landingIP, fetchErr)
+					return
+				}
+				pc = detail
+			}()
+			if retryIPPure {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					res, fetchErr := client.FetchIPPure(proxyCtx, proxyAdapter, proxyTimeout)
+					if fetchErr != nil || res == nil || res.Status != models.QualityStatusSuccess {
+						return
+					}
+					// 防动态出口串 IP：仅当代理回显 IP 与目标分组 IP 一致（或为空）时采纳为该组 L1
+					resIP := strings.TrimSpace(res.IP)
+					if resIP == "" || resIP == landingIP {
+						ipPureRes = res
+					}
+				}()
+			}
+			wg.Wait()
+			cancel()
+		}
 	}
 
-	var (
-		iq *IPQueryDetail
-		pc *ProxyCheckDetail
-		wg sync.WaitGroup
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		detail, fetchErr := client.FetchIPQuery(ctx, proxyAdapter, landingIP, timeout)
-		if fetchErr != nil {
-			utils.Debug("批量 L2 富化 ipquery 失败(ip=%s): %v", landingIP, fetchErr)
-			return
-		}
-		iq = detail
-	}()
-	go func() {
-		defer wg.Done()
-		detail, fetchErr := client.FetchProxyCheck(ctx, proxyAdapter, landingIP, timeout)
-		if fetchErr != nil {
-			utils.Debug("批量 L2 富化 proxycheck 失败(ip=%s): %v", landingIP, fetchErr)
-			return
-		}
-		pc = detail
-	}()
-	wg.Wait()
-	return iq, pc
+	// 2. 双路径回退：代理创建失败或经代理查询 ipquery 与 ProxyCheck 全部失败时（例如国内 BGP 入口拒绝美西握手），
+	// 自动改用按目标 IP 参数直查 ipquery.io/{ip} + ProxyCheck.io/v2/{ip}（绝不直查 IPPure！）
+	if iq == nil && pc == nil && ctx.Err() == nil && client.canDirectByIP() && net.ParseIP(landingIP) != nil {
+		utils.Debug("批量 L2 富化代理路径失败，回退按目标 IP(%s) 直查 ipquery + proxycheck", landingIP)
+		directTimeout := BatchL2DirectSourceTimeout
+		directCtx, cancel := context.WithTimeout(ctx, directTimeout)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			detail, fetchErr := client.FetchIPQueryDirect(directCtx, landingIP, directTimeout)
+			if fetchErr != nil {
+				utils.Debug("批量 L2 富化直查 ipquery 失败(ip=%s): %v", landingIP, fetchErr)
+				return
+			}
+			iq = detail
+		}()
+		go func() {
+			defer wg.Done()
+			detail, fetchErr := client.FetchProxyCheckDirect(directCtx, landingIP, directTimeout)
+			if fetchErr != nil {
+				utils.Debug("批量 L2 富化直查 proxycheck 失败(ip=%s): %v", landingIP, fetchErr)
+				return
+			}
+			pc = detail
+		}()
+		wg.Wait()
+		cancel()
+	}
+
+	return iq, pc, ipPureRes
 }

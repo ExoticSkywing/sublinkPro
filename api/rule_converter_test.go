@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 
@@ -297,18 +296,4 @@ func TestRuleConverterPreservesPurityPlaceholders(t *testing.T) {
 	for _, enableIncludeAll := range []bool{false, true} {
 		assertGroupsYAML(t, inlineACL, enableIncludeAll, wantInline)
 	}
-
-	t.Run("actual paraspace_clash.ini when present", func(t *testing.T) {
-		raw, err := os.ReadFile("/root/repo/ApexApple_AE1/config/paraspace_clash.ini")
-		if err != nil {
-			t.Skipf("paraspace_clash.ini not present in this environment: %v", err)
-		}
-		wantActual := map[string][]string{
-			"💬 AI&谷歌 (建议手动固定)": {protocol.PuritySANonHKPlaceholder},
-			"TikTok":           {protocol.PuritySANonHKPlaceholder},
-		}
-		for _, enableIncludeAll := range []bool{false, true} {
-			assertGroupsYAML(t, string(raw), enableIncludeAll, wantActual)
-		}
-	})
 }

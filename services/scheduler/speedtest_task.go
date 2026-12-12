@@ -57,14 +57,68 @@ func applyNodeQualityInfo(node *models.Node, quality *mihomo.QualityCheckResult)
 	node.PurityDetail = ""
 }
 
-// enrichSpeedTestResultsPurity 按唯一 LandingIP 去重执行 7 天缓存复用与 L2 多源纯净度并发富化。
+func resolveEffectiveQualityCheckURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, mihomo.FallbackQualityCheckURL) {
+		return mihomo.DefaultQualityCheckURL
+	}
+	return trimmed
+}
+
+func hasValidHistoricalQuality(node *models.Node) bool {
+	return node != nil &&
+		node.QualityStatus == models.QualityStatusSuccess &&
+		node.FraudScore >= 0
+}
+
+func isSameOrEmptyLandingIP(prevIP, newIP string) bool {
+	prev := strings.TrimSpace(prevIP)
+	next := strings.TrimSpace(newIP)
+	if next == "" {
+		return true
+	}
+	return prev != "" && strings.EqualFold(prev, next)
+}
+
+func applyNodeQualityResult(node *models.Node, quality *mihomo.QualityCheckResult, isSuccess bool, prevLandingIP, newLandingIP string) {
+	if node == nil {
+		return
+	}
+	if isSuccess && quality != nil && quality.Status == models.QualityStatusSuccess {
+		applyNodeQualityInfo(node, quality)
+		return
+	}
+	if isSuccess {
+		effectiveNewIP := strings.TrimSpace(newLandingIP)
+		if effectiveNewIP == "" && quality != nil {
+			effectiveNewIP = strings.TrimSpace(quality.IP)
+		}
+		if hasValidHistoricalQuality(node) && isSameOrEmptyLandingIP(prevLandingIP, effectiveNewIP) {
+			// 瞬时探测失败保活：节点连通且落地 IP 未变时，保留历史有效质量与纯净度档位，避免误抹成 -1 / 检测失败
+			if node.PurityTier == "" || node.PurityScore < 0 {
+				score, tier, detail := purity.ComputeL1Purity(node.FraudScore, node.IsResidential, node.IsBroadcast)
+				node.PurityScore = score
+				node.PurityTier = tier
+				node.PurityDetail = detail
+			}
+			return
+		}
+	}
+	applyNodeQualityInfo(node, quality)
+}
+
+// enrichSpeedTestResultsPurity 按唯一 LandingIP 去重执行 7 天缓存复用与双路径 L2 多源纯净度并发富化。
 func enrichSpeedTestResultsPurity(
 	ctx context.Context,
 	nodes []models.Node,
 	speedTestResults []models.SpeedTestResult,
 	allowNetwork bool,
+	detectQuality bool,
 ) map[string]purity.EnrichedIPSummary {
-	return purity.EnrichSpeedTestBatchPurity(ctx, nodes, speedTestResults, allowNetwork)
+	return purity.EnrichSpeedTestBatchPurityWithOptions(ctx, nodes, speedTestResults, purity.BatchEnrichOptions{
+		AllowNetwork:  allowNetwork,
+		DetectQuality: detectQuality,
+	})
 }
 
 func propagateEnrichedLandingIPs(enriched map[string]purity.EnrichedIPSummary) {
@@ -131,10 +185,7 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 		landingIPUrl = "https://api.ipify.org"
 	}
 	detectQuality := config.DetectQuality
-	qualityCheckURL := config.QualityCheckURL
-	if qualityCheckURL == "" {
-		qualityCheckURL = mihomo.DefaultQualityCheckURL
-	}
+	qualityCheckURL := resolveEffectiveQualityCheckURL(config.QualityCheckURL)
 	detectUnlock := config.DetectUnlock
 	unlockProviders := models.NormalizeUnlockProviders(config.UnlockProviders)
 
@@ -393,9 +444,8 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 				// TCP模式下收集结果（稍后批量写入）
 				if speedTestMode == "tcp" {
 					preserveSpeed := config.PreserveSpeedResult
-					if detectQualityInLatency {
-						applyNodeQualityInfo(&n, qualityInfo)
-					}
+					prevLandingIP := strings.TrimSpace(n.LandingIP)
+					isSuccess := err == nil
 					if err != nil {
 						failCount++
 						utils.Debug("节点 [%s] 延迟测试失败: %v", n.Name, err)
@@ -442,6 +492,14 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 									})
 									hostMu.Unlock()
 								}
+							}
+						}
+					}
+					if detectQualityInLatency {
+						applyNodeQualityResult(&n, qualityInfo, isSuccess, prevLandingIP, landingIP)
+						if isSuccess && landingIP == "" && n.LandingIP != "" && n.LandingIP != prevLandingIP {
+							if countryCode, geoErr := geoip.GetCountryISOCode(n.LandingIP); geoErr == nil && countryCode != "" {
+								n.LinkCountry = countryCode
 							}
 						}
 					}
@@ -722,9 +780,7 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 						}
 					} else {
 						atomic.AddInt32(&successCount, 1)
-						if detectQuality {
-							applyNodeQualityInfo(&result.node, qualityInfo)
-						}
+						prevLandingIP := strings.TrimSpace(result.node.LandingIP)
 						utils.Debug("节点 [%s] 测速成功: 速度 %.2f MB/s, 延迟 %d ms, 流量消耗: %s", result.node.Name, speed, result.latency, formatBytes(bytesDownloaded))
 						result.node.Speed = speed
 						result.node.SpeedStatus = constants.StatusSuccess
@@ -743,6 +799,15 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 							if geoErr == nil && countryCode != "" {
 								result.node.LinkCountry = countryCode
 								utils.Debug("节点 [%s] 落地IP: %s, 国家: %s", result.node.Name, landingIP, countryCode)
+							}
+						}
+
+						if detectQuality {
+							applyNodeQualityResult(&result.node, qualityInfo, true, prevLandingIP, landingIP)
+							if landingIP == "" && result.node.LandingIP != "" && result.node.LandingIP != prevLandingIP {
+								if countryCode, geoErr := geoip.GetCountryISOCode(result.node.LandingIP); geoErr == nil && countryCode != "" {
+									result.node.LinkCountry = countryCode
+								}
 							}
 						}
 
@@ -830,7 +895,7 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 	if cancelled || ctx.Err() != nil {
 		utils.Info("任务被取消")
 		if len(speedTestResults) > 0 {
-			enriched := enrichSpeedTestResultsPurity(context.Background(), nodes, speedTestResults, false)
+			enriched := enrichSpeedTestResultsPurity(context.Background(), nodes, speedTestResults, false, detectQuality)
 			if err := models.BatchUpdateSpeedResults(speedTestResults); err != nil {
 				utils.Error("取消前写入已完成测速结果失败: %v", err)
 			} else {
@@ -842,7 +907,7 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 
 	// 批量写入所有测速结果到数据库（一次性操作，减少数据库I/O）
 	if len(speedTestResults) > 0 {
-		enriched := enrichSpeedTestResultsPurity(ctx, nodes, speedTestResults, true)
+		enriched := enrichSpeedTestResultsPurity(ctx, nodes, speedTestResults, true, detectQuality)
 		if err := models.BatchUpdateSpeedResults(speedTestResults); err != nil {
 			utils.Error("批量更新测速结果失败: %v", err)
 		} else {

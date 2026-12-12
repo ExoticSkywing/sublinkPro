@@ -3676,7 +3676,7 @@
       "proxyNode": "Select any existing node or manually enter an external proxy link. Leave blank for automatic best-node selection.",
       "includeAllOn": "• Enabled: more compact configuration, using client include-all to match nodes automatically. System sorting is not followed.",
       "includeAllOff": "• Disabled (recommended): the system inserts nodes in order and follows system sorting and filtering rules.",
-      "syncRuleBase": "• When enabled, rule generation/conversion automatically fetches clash_rule_base= from the INI to replace the base configuration header before merging proxy groups and rules (off by default, Clash only)."
+      "syncRuleBase": "• When enabled, rule generation/conversion automatically fetches clash_rule_base= from the INI to replace the base configuration header before merging proxy groups and rules (persisted when saved; off by default, Clash only)."
     },
     "dialog": {
       "addTitle": "Add Template",

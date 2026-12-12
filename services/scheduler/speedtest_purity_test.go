@@ -124,7 +124,7 @@ func TestSchedulerBatchEnrichAndSiblingPropagation(t *testing.T) {
 		},
 	}
 
-	enriched := enrichSpeedTestResultsPurity(context.Background(), []models.Node{*n1}, results, true)
+	enriched := enrichSpeedTestResultsPurity(context.Background(), []models.Node{*n1}, results, true, true)
 	if err := models.BatchUpdateSpeedResults(results); err != nil {
 		t.Fatalf("BatchUpdateSpeedResults: %v", err)
 	}
@@ -146,4 +146,54 @@ func TestSchedulerBatchEnrichAndSiblingPropagation(t *testing.T) {
 	if !ok || sibUpdated.PurityTier != models.PurityTierA || sibUpdated.PurityScore != results[0].PurityScore {
 		t.Fatalf("sibling node not propagated: %+v", sibUpdated)
 	}
+}
+
+func TestApplyNodeQualityResultPreservesHistoricalQualityOnTransientFailure(t *testing.T) {
+	baseNode := func() *models.Node {
+		return &models.Node{
+			Name:          "tw-res",
+			LandingIP:     "211.20.18.215",
+			IsBroadcast:   false,
+			IsResidential: true,
+			FraudScore:    5,
+			QualityStatus: models.QualityStatusSuccess,
+			QualityFamily: models.QualityFamilyIPv4,
+			PurityScore:   6,
+			PurityTier:    models.PurityTierS,
+			PurityDetail:  `{"tier":"S","score":6}`,
+		}
+	}
+
+	t.Run("same landing IP transient L1 failure preserves historical quality", func(t *testing.T) {
+		n := baseNode()
+		applyNodeQualityResult(n, &mihomo.QualityCheckResult{Status: models.QualityStatusFailed, Reason: "status_429"}, true, "211.20.18.215", "211.20.18.215")
+		if n.QualityStatus != models.QualityStatusSuccess || n.FraudScore != 5 || !n.IsResidential || n.PurityTier != models.PurityTierS || n.PurityScore != 6 || n.PurityDetail != `{"tier":"S","score":6}` {
+			t.Fatalf("historical quality was overwritten: %+v", n)
+		}
+	})
+
+	t.Run("empty landing IP transient nil quality preserves historical quality", func(t *testing.T) {
+		n := baseNode()
+		applyNodeQualityResult(n, nil, true, "211.20.18.215", "")
+		if n.QualityStatus != models.QualityStatusSuccess || n.FraudScore != 5 || n.PurityTier != models.PurityTierS || n.PurityScore != 6 {
+			t.Fatalf("historical quality was overwritten on empty IP: %+v", n)
+		}
+	})
+
+	t.Run("changed landing IP does not preserve stale quality", func(t *testing.T) {
+		n := baseNode()
+		n.LandingIP = "198.51.100.99"
+		applyNodeQualityResult(n, &mihomo.QualityCheckResult{Status: models.QualityStatusFailed, Reason: "timeout"}, true, "211.20.18.215", "198.51.100.99")
+		if n.QualityStatus != models.QualityStatusFailed || n.FraudScore != -1 || n.PurityTier != "" || n.PurityScore != -1 {
+			t.Fatalf("changed IP should not retain stale IP quality: %+v", n)
+		}
+	})
+
+	t.Run("disconnected node does not preserve historical quality", func(t *testing.T) {
+		n := baseNode()
+		applyNodeQualityResult(n, nil, false, "211.20.18.215", "")
+		if n.QualityStatus != models.QualityStatusUntested || n.FraudScore != -1 || n.PurityTier != "" || n.PurityScore != -1 {
+			t.Fatalf("failed node should reset quality: %+v", n)
+		}
+	})
 }

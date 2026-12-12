@@ -622,3 +622,143 @@ func strconvQuote(value string) string {
 	encoded, _ := json.Marshal(value)
 	return string(encoded)
 }
+
+func TestTemplateSyncRuleBasePersistenceLifecycle(t *testing.T) {
+	setupTemplateAPITestDB(t)
+
+	dir, err := os.MkdirTemp(".", "template-sync-rule-base-test-*")
+	if err != nil {
+		t.Fatalf("create local template dir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dir)
+	})
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatalf("abs template dir: %v", err)
+	}
+	baseTemplateDir = absDir
+
+	fetchTemplate := func(t *testing.T, filename string) Temp {
+		t.Helper()
+		rec := performJSONRequest(t, GetTempS, http.MethodGet, nil)
+		resp := decodeAPIResponse(t, rec)
+		if resp.Code != 200 {
+			t.Fatalf("GetTempS failed: %+v", resp)
+		}
+		var list []Temp
+		if err := json.Unmarshal(resp.Data, &list); err != nil {
+			t.Fatalf("unmarshal GetTempS: %v", err)
+		}
+		for _, item := range list {
+			if item.File == filename {
+				return item
+			}
+		}
+		t.Fatalf("template %q not found in GetTempS result %+v", filename, list)
+		return Temp{}
+	}
+
+	// 1. AddTemp with syncRuleBase=true -> GetTempS returns syncRuleBase=true.
+	addRec := performJSONRequest(t, AddTemp, http.MethodPost, gin.H{
+		"filename":         "sync-base.yaml",
+		"text":             "mode: rule\nproxies: []\n",
+		"category":         "clash",
+		"ruleSource":       "https://example.com/acl.ini",
+		"enableIncludeAll": true,
+		"syncRuleBase":     true,
+	})
+	if resp := decodeAPIResponse(t, addRec); resp.Code != 200 {
+		t.Fatalf("AddTemp failed: %+v", resp)
+	}
+	if got := fetchTemplate(t, "sync-base.yaml"); !got.SyncRuleBase || !got.EnableIncludeAll {
+		t.Fatalf("after AddTemp: syncRuleBase=%v enableIncludeAll=%v, want true/true", got.SyncRuleBase, got.EnableIncludeAll)
+	}
+
+	// 2. UpdateTemp editing content while keeping syncRuleBase=true -> remains true.
+	updKeepRec := performJSONRequest(t, UpdateTemp, http.MethodPost, gin.H{
+		"oldname":          "sync-base.yaml",
+		"filename":         "sync-base.yaml",
+		"text":             "mode: rule\nallow-lan: true\nproxies: []\n",
+		"category":         "clash",
+		"ruleSource":       "https://example.com/acl.ini",
+		"enableIncludeAll": true,
+		"syncRuleBase":     true,
+	})
+	if resp := decodeAPIResponse(t, updKeepRec); resp.Code != 200 {
+		t.Fatalf("UpdateTemp(keep true) failed: %+v", resp)
+	}
+	if got := fetchTemplate(t, "sync-base.yaml"); !got.SyncRuleBase || !strings.Contains(got.Text, "allow-lan: true") {
+		t.Fatalf("after UpdateTemp(keep true): %+v", got)
+	}
+
+	// 3. UpdateTemp explicitly disabling syncRuleBase=false -> persisted as false in DB & cache.
+	updOffRec := performJSONRequest(t, UpdateTemp, http.MethodPost, gin.H{
+		"oldname":          "sync-base.yaml",
+		"filename":         "sync-base.yaml",
+		"text":             "mode: rule\nallow-lan: false\nproxies: []\n",
+		"category":         "clash",
+		"ruleSource":       "https://example.com/acl.ini",
+		"enableIncludeAll": true,
+		"syncRuleBase":     false,
+	})
+	if resp := decodeAPIResponse(t, updOffRec); resp.Code != 200 {
+		t.Fatalf("UpdateTemp(disable) failed: %+v", resp)
+	}
+	if got := fetchTemplate(t, "sync-base.yaml"); got.SyncRuleBase {
+		t.Fatalf("after UpdateTemp(disable): expected syncRuleBase=false, got true")
+	}
+	// Reload cache from SQLite to confirm zero-value false was actually written to DB.
+	if err := models.InitTemplateCache(); err != nil {
+		t.Fatalf("reload template cache: %v", err)
+	}
+	if got := fetchTemplate(t, "sync-base.yaml"); got.SyncRuleBase {
+		t.Fatalf("after cache reload from DB: expected syncRuleBase=false, got true")
+	}
+
+	// 4. Form fallback bind(c) parses syncRuleBase=true on AddTemp and false on UpdateTemp.
+	var formBody bytes.Buffer
+	formWriter := multipart.NewWriter(&formBody)
+	for k, v := range map[string]string{
+		"filename":     "form-sync.yaml",
+		"text":         "mode: rule\n",
+		"category":     "clash",
+		"syncRuleBase": "true",
+	} {
+		if err := formWriter.WriteField(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := formWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	formRec := httptest.NewRecorder()
+	formCtx, _ := gin.CreateTestContext(formRec)
+	formCtx.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/template/add", &formBody)
+	formCtx.Request.Header.Set("Content-Type", formWriter.FormDataContentType())
+	AddTemp(formCtx)
+	if resp := decodeAPIResponse(t, formRec); resp.Code != 200 {
+		t.Fatalf("multipart AddTemp failed: %+v", resp)
+	}
+	if got := fetchTemplate(t, "form-sync.yaml"); !got.SyncRuleBase {
+		t.Fatalf("multipart AddTemp expected syncRuleBase=true, got false")
+	}
+
+	// 5. UpdateTemp creating missing DB metadata for an unmanaged template file persists syncRuleBase=true.
+	if err := os.WriteFile(filepath.Join(absDir, "unmanaged.yaml"), []byte("mode: rule\n"), 0o600); err != nil {
+		t.Fatalf("write unmanaged template: %v", err)
+	}
+	unmanagedRec := performJSONRequest(t, UpdateTemp, http.MethodPost, gin.H{
+		"oldname":      "unmanaged.yaml",
+		"filename":     "unmanaged.yaml",
+		"text":         "mode: global\n",
+		"category":     "clash",
+		"syncRuleBase": true,
+	})
+	if resp := decodeAPIResponse(t, unmanagedRec); resp.Code != 200 {
+		t.Fatalf("UpdateTemp(unmanaged) failed: %+v", resp)
+	}
+	if got := fetchTemplate(t, "unmanaged.yaml"); !got.SyncRuleBase {
+		t.Fatalf("UpdateTemp(unmanaged) expected syncRuleBase=true, got false")
+	}
+}

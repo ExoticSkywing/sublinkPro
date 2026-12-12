@@ -466,7 +466,7 @@ export default function TemplateList() {
     });
     setUseProxy(template.useProxy || false);
     setProxyLink(template.proxyLink || '');
-    setSyncRuleBase(false);
+    setSyncRuleBase(Boolean(template.syncRuleBase));
     if (template.useProxy) {
       fetchProxyNodes();
     }
@@ -864,7 +864,8 @@ export default function TemplateList() {
           ruleSource: formData.ruleSource,
           useProxy: useProxy,
           proxyLink: proxyLink,
-          enableIncludeAll: formData.enableIncludeAll
+          enableIncludeAll: formData.enableIncludeAll,
+          syncRuleBase: Boolean(syncRuleBase)
         });
         showMessage(t('templates.messages.updateSuccess'));
       } else {
@@ -875,7 +876,8 @@ export default function TemplateList() {
           ruleSource: formData.ruleSource,
           useProxy: useProxy,
           proxyLink: proxyLink,
-          enableIncludeAll: formData.enableIncludeAll
+          enableIncludeAll: formData.enableIncludeAll,
+          syncRuleBase: Boolean(syncRuleBase)
         });
         showMessage(t('templates.messages.addSuccess'));
       }
