@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
@@ -1090,6 +1090,35 @@ export default function NodeList() {
     setProfileSelectOpen(true);
   };
 
+  // 当前页选中统计（O(n)）
+  const currentPageCount = filteredNodes.length;
+  const currentPageSelectedCount = useMemo(() => {
+    if (filteredNodes.length === 0 || selectedNodes.length === 0) return 0;
+    const selectedIdSet = new Set(selectedNodes.map((n) => n.ID));
+    let count = 0;
+    for (const node of filteredNodes) {
+      if (selectedIdSet.has(node.ID)) count += 1;
+    }
+    return count;
+  }, [filteredNodes, selectedNodes]);
+
+  // 全选 / 取消全选当前页（保留其他页已选节点，支持翻页累加）
+  const handleSelectCurrentPage = (event) => {
+    const checked = Boolean(event?.target?.checked);
+    if (filteredNodes.length === 0) return;
+
+    if (checked) {
+      setSelectedNodes((prev) => {
+        const existingIds = new Set(prev.map((n) => n.ID));
+        const additions = filteredNodes.filter((node) => !existingIds.has(node.ID));
+        return additions.length > 0 ? [...prev, ...additions] : prev;
+      });
+    } else {
+      const currentPageIds = new Set(filteredNodes.map((node) => node.ID));
+      setSelectedNodes((prev) => prev.filter((node) => !currentPageIds.has(node.ID)));
+    }
+  };
+
   // 选择所有（获取符合当前筛选条件的所有节点ID）
   const handleSelectAll = async (event) => {
     if (event.target.checked) {
@@ -1317,6 +1346,9 @@ export default function NodeList() {
       <BatchActions
         selectedCount={selectedNodes.length}
         totalCount={totalItems}
+        currentPageCount={currentPageCount}
+        currentPageSelectedCount={currentPageSelectedCount}
+        onSelectCurrentPage={handleSelectCurrentPage}
         onSelectAll={handleSelectAll}
         onClearSelection={() => setSelectedNodes([])}
         onDelete={handleBatchDelete}
@@ -1359,12 +1391,13 @@ export default function NodeList() {
           page={page}
           rowsPerPage={rowsPerPage}
           selectedNodes={selectedNodes}
+          currentPageSelectedCount={currentPageSelectedCount}
           sortBy={sortBy}
           sortOrder={sortOrder}
           tagColorMap={tagColorMap}
           protocolMeta={protocolMeta}
           columnWidths={columnWidths}
-          onSelectAll={handleSelectAll}
+          onSelectCurrentPage={handleSelectCurrentPage}
           onSelect={handleSelectNode}
           onSort={handleSort}
           onSpeedTest={handleSingleSpeedTest}

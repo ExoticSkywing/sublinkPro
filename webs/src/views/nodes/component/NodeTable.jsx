@@ -1,5 +1,5 @@
 import PropTypes from 'prop-types';
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 
 // material-ui
 import { alpha, useTheme } from '@mui/material/styles';
@@ -53,11 +53,13 @@ import { getNodeTagChipSx, getNodeThemeTokens } from '../nodeTheme';
 export default function NodeTable({
   nodes,
   selectedNodes,
+  currentPageSelectedCount,
   sortBy,
   sortOrder,
   tagColorMap,
   protocolMeta,
   columnWidths,
+  onSelectCurrentPage,
   onSelect,
   onSort,
   onSpeedTest,
@@ -72,7 +74,20 @@ export default function NodeTable({
   const { t } = useTranslation();
   const { isDark } = useResolvedColorScheme();
   const tokens = getNodeThemeTokens(theme, isDark);
-  const isSelected = (node) => selectedNodes.some((n) => n.ID === node.ID);
+  const selectedIdSet = useMemo(() => new Set(selectedNodes.map((n) => n.ID)), [selectedNodes]);
+  const isSelected = (node) => selectedIdSet.has(node.ID);
+  const pageCount = nodes.length;
+  const pageSelectedCount = useMemo(() => {
+    if (typeof currentPageSelectedCount === 'number') return currentPageSelectedCount;
+    let count = 0;
+    for (const node of nodes) {
+      if (selectedIdSet.has(node.ID)) count += 1;
+    }
+    return count;
+  }, [currentPageSelectedCount, nodes, selectedIdSet]);
+  const isPageAllSelected = pageCount > 0 && pageSelectedCount >= pageCount;
+  const isPageIndeterminate = pageSelectedCount > 0 && pageSelectedCount < pageCount;
+  const pageSelectTooltip = t(isPageAllSelected ? 'nodes.batch.deselectCurrentPageTooltip' : 'nodes.batch.selectCurrentPageTooltip');
   const actionColumnSurface = tokens.palette.background.paper;
   const rowHoverSurface = tokens.isDark ? tokens.palette.dark.dark : tokens.palette.grey[50];
   const rowSelectedSurface = tokens.isDark ? tokens.palette.dark.main : tokens.palette.primary.light;
@@ -302,7 +317,19 @@ export default function NodeTable({
             }}
           >
             <TableRow>
-              <TableCell padding="checkbox" sx={{ position: 'relative' }} />
+              <TableCell padding="checkbox" sx={{ position: 'relative' }}>
+                <Tooltip title={pageSelectTooltip} arrow placement="top">
+                  <span>
+                    <Checkbox
+                      checked={isPageAllSelected}
+                      indeterminate={isPageIndeterminate}
+                      disabled={pageCount === 0}
+                      onChange={(e) => onSelectCurrentPage?.(e)}
+                      slotProps={{ input: { 'aria-label': pageSelectTooltip } }}
+                    />
+                  </span>
+                </Tooltip>
+              </TableCell>
               <TableCell
                 sx={{
                   width: columnWidths.remark,
@@ -820,11 +847,13 @@ export default function NodeTable({
 NodeTable.propTypes = {
   nodes: PropTypes.array.isRequired,
   selectedNodes: PropTypes.array.isRequired,
+  currentPageSelectedCount: PropTypes.number,
   sortBy: PropTypes.string.isRequired,
   sortOrder: PropTypes.string.isRequired,
   tagColorMap: PropTypes.object,
   protocolMeta: PropTypes.array,
   columnWidths: PropTypes.object.isRequired,
+  onSelectCurrentPage: PropTypes.func,
   onSelect: PropTypes.func.isRequired,
   onSort: PropTypes.func.isRequired,
   onSpeedTest: PropTypes.func.isRequired,

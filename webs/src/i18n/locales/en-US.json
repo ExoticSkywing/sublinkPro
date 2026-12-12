@@ -2202,6 +2202,11 @@
     },
     "batch": {
       "selectAll": "Select all",
+      "selectCurrentPage": "Select page",
+      "selectCurrentPageTooltip": "Select current page",
+      "deselectCurrentPageTooltip": "Deselect current page",
+      "selectAllPages": "Select all ({{count}})",
+      "allPagesSelected": "All selected ({{count}})",
       "selectedCount": "{{count}} nodes selected",
       "delete": "Batch delete",
       "changeGroup": "Change group",

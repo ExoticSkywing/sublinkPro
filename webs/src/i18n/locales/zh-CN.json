@@ -2200,6 +2200,11 @@
     },
     "batch": {
       "selectAll": "全选",
+      "selectCurrentPage": "全选本页",
+      "selectCurrentPageTooltip": "全选本页",
+      "deselectCurrentPageTooltip": "取消全选本页",
+      "selectAllPages": "全选全部 ({{count}})",
+      "allPagesSelected": "已全选全部 ({{count}})",
       "selectedCount": "已选择 {{count}} 个节点",
       "delete": "批量删除",
       "changeGroup": "修改分组",

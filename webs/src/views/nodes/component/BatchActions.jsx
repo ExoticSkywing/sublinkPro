@@ -24,6 +24,9 @@ import { withAlpha } from 'utils/colorUtils';
 export default function BatchActions({
   selectedCount,
   totalCount,
+  currentPageCount = 0,
+  currentPageSelectedCount = 0,
+  onSelectCurrentPage,
   onSelectAll,
   onClearSelection,
   onDelete,
@@ -41,9 +44,14 @@ export default function BatchActions({
   const tokens = getNodeThemeTokens(theme, isDark);
   const hasSelection = selectedCount > 0;
 
-  // 是否全选（当前页全选或所有符合条件节点全选）
-  const isAllSelected = hasSelection && selectedCount >= totalCount;
-  const isIndeterminate = hasSelection && selectedCount < totalCount;
+  // 当前页选中状态
+  const hasCurrentPage = currentPageCount > 0;
+  const isPageAllSelected = hasCurrentPage && currentPageSelectedCount >= currentPageCount;
+  const isPageIndeterminate = currentPageSelectedCount > 0 && currentPageSelectedCount < currentPageCount;
+
+  // 多页时支持跨页全选全部
+  const hasMultiplePages = totalCount > currentPageCount;
+  const isAllPagesSelected = totalCount > 0 && selectedCount >= totalCount;
 
   return (
     <Stack
@@ -61,20 +69,32 @@ export default function BatchActions({
         alignItems: 'center'
       }}
     >
-      {/* 全选复选框 */}
+      {/* 全选本页复选框 */}
       <Box sx={{ display: 'flex', alignItems: 'center' }}>
-        <Checkbox checked={isAllSelected} indeterminate={isIndeterminate} onChange={(e) => onSelectAll(e)} size="small" sx={{ p: 0.5 }} />
+        <Checkbox
+          checked={isPageAllSelected}
+          indeterminate={isPageIndeterminate}
+          disabled={!hasCurrentPage}
+          onChange={(e) => onSelectCurrentPage(e)}
+          size="small"
+          sx={{ p: 0.5 }}
+        />
         <Typography
           variant="body2"
           sx={{
             ml: 0.5,
-            cursor: 'pointer',
+            cursor: hasCurrentPage ? 'pointer' : 'default',
             userSelect: 'none',
-            whiteSpace: 'nowrap'
+            whiteSpace: 'nowrap',
+            opacity: hasCurrentPage ? 1 : 0.5
           }}
-          onClick={() => onSelectAll({ target: { checked: !isAllSelected } })}
+          onClick={() => {
+            if (hasCurrentPage) {
+              onSelectCurrentPage({ target: { checked: !isPageAllSelected } });
+            }
+          }}
         >
-          {t('nodes.batch.selectAll')}
+          {hasMultiplePages ? t('nodes.batch.selectCurrentPage') : t('nodes.batch.selectAll')}
         </Typography>
       </Box>
 
@@ -93,6 +113,23 @@ export default function BatchActions({
         }}
         color={hasSelection ? undefined : 'default'}
       />
+
+      {/* 多页时提供一键全选全部（含跨页筛选结果） */}
+      {hasMultiplePages && (
+        <Button
+          size="small"
+          variant={isAllPagesSelected ? 'contained' : 'outlined'}
+          color="primary"
+          onClick={() => onSelectAll({ target: { checked: !isAllPagesSelected } })}
+          sx={
+            isAllPagesSelected
+              ? { textTransform: 'none', fontWeight: 600 }
+              : getNodeActionButtonSx(theme, tokens, tokens.palette.primary.main)
+          }
+        >
+          {t(isAllPagesSelected ? 'nodes.batch.allPagesSelected' : 'nodes.batch.selectAllPages', { count: totalCount })}
+        </Button>
+      )}
 
       {/* 清除选择按钮 */}
       <Button
@@ -194,6 +231,9 @@ export default function BatchActions({
 BatchActions.propTypes = {
   selectedCount: PropTypes.number.isRequired,
   totalCount: PropTypes.number.isRequired,
+  currentPageCount: PropTypes.number.isRequired,
+  currentPageSelectedCount: PropTypes.number.isRequired,
+  onSelectCurrentPage: PropTypes.func.isRequired,
   onSelectAll: PropTypes.func.isRequired,
   onClearSelection: PropTypes.func.isRequired,
   onDelete: PropTypes.func.isRequired,
