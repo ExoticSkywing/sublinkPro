@@ -86,6 +86,12 @@ const AVAILABLE_VARIABLES = [
     descKey: 'subscriptions.rename.vars.fraudScoreDesc'
   },
   {
+    key: '$PurityLabel',
+    labelKey: 'subscriptions.rename.vars.purityLabel',
+    color: '#10b981',
+    descKey: 'subscriptions.rename.vars.purityLabelDesc'
+  },
+  {
     key: '$PurityTier',
     labelKey: 'subscriptions.rename.vars.purityTier',
     color: '#059669',
@@ -109,6 +115,16 @@ const AVAILABLE_VARIABLES = [
   { key: '$Tags', labelKey: 'subscriptions.rename.vars.tags', color: '#673ab7', descKey: 'subscriptions.rename.vars.tagsDesc' },
   { key: '$TagGroup', labelKey: 'subscriptions.rename.vars.tagGroup', color: '#8bc34a', descKey: 'subscriptions.rename.vars.tagGroupDesc' }
 ];
+
+const QUALITY_VARIABLE_KEYS = new Set([
+  '$FraudScoreIcon',
+  '$FraudScore',
+  '$IpType',
+  '$Residential',
+  '$PurityLabel',
+  '$PurityTier',
+  '$PurityScore'
+]);
 
 const QUICK_SEPARATORS = [
   { key: '-', label: '-' },
@@ -230,10 +246,7 @@ export default function NodeRenameBuilder({ value, onChange }) {
     () => [
       ...AVAILABLE_VARIABLES.map((item) => ({
         ...item,
-        section:
-          item.key === '$FraudScoreIcon' || item.key === '$FraudScore' || item.key === '$IpType' || item.key === '$Residential'
-            ? 'quality'
-            : 'basic'
+        section: QUALITY_VARIABLE_KEYS.has(item.key) ? 'quality' : 'basic'
       })),
       ...dynamicUnlockVariables
     ],

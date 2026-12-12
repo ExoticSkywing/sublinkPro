@@ -183,3 +183,55 @@ func TestRenameNodePurityVariables(t *testing.T) {
 		t.Fatalf("untested purity rename = %q, want %q", got, "HK-02")
 	}
 }
+
+func TestFormatPurityLabelAndSpaceCollapse(t *testing.T) {
+	cases := []struct {
+		name          string
+		tier          string
+		isResidential bool
+		status        string
+		want          string
+	}{
+		{"S residential", "S", true, "success", "家宽"},
+		{"S lowercase", "s", false, "success", "家宽"},
+		{"A residential", "A", true, "success", "家宽"},
+		{"A datacenter", "A", false, "success", "原生"},
+		{"B residential", "B", true, "success", ""},
+		{"C datacenter", "C", false, "success", ""},
+		{"D dirty", "D", false, "success", ""},
+		{"empty tier", "", true, "success", ""},
+		{"untested S", "S", true, "untested", ""},
+		{"failed A", "A", false, "failed", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatPurityLabel(tc.tier, tc.isResidential, tc.status); got != tc.want {
+				t.Fatalf("FormatPurityLabel(%q, %v, %q) = %q, want %q", tc.tier, tc.isResidential, tc.status, got, tc.want)
+			}
+		})
+	}
+
+	const rule = "$Flag$LinkCountryName $PurityLabel $DuplicateIndex"
+	if got := RenameNode(rule, NodeInfo{
+		Name:            "us-b",
+		LinkCountry:     "US",
+		LinkCountryName: "美国",
+		QualityStatus:   "success",
+		PurityTier:      "B",
+		DuplicateIndex:  1,
+	}); got != "🇺🇸美国 1" {
+		t.Fatalf("B-tier duplicate collapsed rename = %q, want %q", got, "🇺🇸美国 1")
+	}
+
+	if got := RenameNode(rule, NodeInfo{
+		Name:            "us-a",
+		LinkCountry:     "US",
+		LinkCountryName: "美国",
+		QualityStatus:   "success",
+		PurityTier:      "A",
+		IsResidential:   false,
+		DuplicateIndex:  0,
+	}); got != "🇺🇸美国 原生" {
+		t.Fatalf("A-tier native rename = %q, want %q", got, "🇺🇸美国 原生")
+	}
+}

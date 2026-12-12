@@ -1297,6 +1297,7 @@ export default function SubscriptionFormDialog({
                           <code>$Residential</code> -{t('subscriptions.form.nameProcessing.varResidential')}
                           <br />• <code>$FraudScore</code> - {t('subscriptions.form.nameProcessing.varFraudScore')} &nbsp;&nbsp; •{' '}
                           <code>$FraudScoreIcon</code> -{t('subscriptions.form.nameProcessing.varFraudScoreIcon')}
+                          <br />• <code>$PurityLabel</code> - {t('subscriptions.form.nameProcessing.varPurityLabel')}
                           <br />• <code>$PurityTier</code> - {t('subscriptions.form.nameProcessing.varPurityTier')} &nbsp;&nbsp; •{' '}
                           <code>$PurityScore</code> - {t('subscriptions.form.nameProcessing.varPurityScore')}
                           {unlockRenameVariables.length > 0 && (

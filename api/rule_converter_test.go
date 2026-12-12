@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+
+	"sublink/node/protocol"
 
 	"github.com/gin-gonic/gin"
 	"gopkg.in/yaml.v3"
@@ -228,4 +231,84 @@ func TestConvertRulesSyncRuleBase(t *testing.T) {
 	if parsed["mixed-port"] != 7893 {
 		t.Fatalf("expected mixed-port=7893, got %#v", parsed["mixed-port"])
 	}
+}
+
+func TestRuleConverterPreservesPurityPlaceholders(t *testing.T) {
+	assertGroupsYAML := func(t *testing.T, aclContent string, enableIncludeAll bool, wantGroups map[string][]string) {
+		t.Helper()
+		_, groups := parseACLConfig(aclContent)
+		yamlText := generateClashProxyGroups(groups, enableIncludeAll)
+
+		var parsed struct {
+			ProxyGroups []map[string]any `yaml:"proxy-groups"`
+		}
+		if err := yaml.Unmarshal([]byte(yamlText), &parsed); err != nil {
+			t.Fatalf("invalid generated YAML (enableIncludeAll=%v): %v\n%s", enableIncludeAll, err, yamlText)
+		}
+
+		byName := make(map[string]map[string]any, len(parsed.ProxyGroups))
+		for _, g := range parsed.ProxyGroups {
+			if name, ok := g["name"].(string); ok {
+				byName[name] = g
+			}
+		}
+
+		for groupName, wantProxies := range wantGroups {
+			g, ok := byName[groupName]
+			if !ok {
+				t.Fatalf("missing group %q in generated YAML (enableIncludeAll=%v)", groupName, enableIncludeAll)
+			}
+			if _, hasIncludeAll := g["include-all"]; hasIncludeAll {
+				t.Fatalf("group %q must not emit include-all (enableIncludeAll=%v): %#v", groupName, enableIncludeAll, g)
+			}
+			if _, hasFilter := g["filter"]; hasFilter {
+				t.Fatalf("group %q must not emit filter (enableIncludeAll=%v): %#v", groupName, enableIncludeAll, g)
+			}
+			rawProxies, ok := g["proxies"].([]any)
+			if !ok || len(rawProxies) != len(wantProxies) {
+				t.Fatalf("group %q proxies = %#v, want %#v (enableIncludeAll=%v)", groupName, g["proxies"], wantProxies, enableIncludeAll)
+			}
+			for i, want := range wantProxies {
+				if got, ok := rawProxies[i].(string); !ok || got != want {
+					t.Fatalf("group %q proxies[%d] = %#v, want %q (enableIncludeAll=%v)", groupName, i, rawProxies[i], want, enableIncludeAll)
+				}
+			}
+		}
+	}
+
+	inlineACL := strings.Join([]string{
+		"[custom]",
+		"custom_proxy_group=🚩 节点选择`select`[]👋 手动切换",
+		"custom_proxy_group=👋 手动切换`select`.*",
+		"custom_proxy_group=💬 AI&谷歌 (建议手动固定)`select`" + protocol.PuritySANonHKPlaceholder,
+		"custom_proxy_group=TikTok`select`" + protocol.PuritySANonHKPlaceholder,
+		"custom_proxy_group=全区纯净`select`" + protocol.PuritySAPlaceholder,
+		"custom_proxy_group=显式纯净`select`[]" + protocol.PuritySANonHKPlaceholder,
+		"custom_proxy_group=🇭🇰 香港手动 🕹`select`(^(?=.*(?:🇭🇰|香港)).*$)",
+	}, "\n")
+
+	wantInline := map[string][]string{
+		"💬 AI&谷歌 (建议手动固定)": {protocol.PuritySANonHKPlaceholder},
+		"TikTok":           {protocol.PuritySANonHKPlaceholder},
+		"全区纯净":             {protocol.PuritySAPlaceholder},
+		"显式纯净":             {protocol.PuritySANonHKPlaceholder},
+	}
+
+	for _, enableIncludeAll := range []bool{false, true} {
+		assertGroupsYAML(t, inlineACL, enableIncludeAll, wantInline)
+	}
+
+	t.Run("actual paraspace_clash.ini when present", func(t *testing.T) {
+		raw, err := os.ReadFile("/root/repo/ApexApple_AE1/config/paraspace_clash.ini")
+		if err != nil {
+			t.Skipf("paraspace_clash.ini not present in this environment: %v", err)
+		}
+		wantActual := map[string][]string{
+			"💬 AI&谷歌 (建议手动固定)": {protocol.PuritySANonHKPlaceholder},
+			"TikTok":           {protocol.PuritySANonHKPlaceholder},
+		}
+		for _, enableIncludeAll := range []bool{false, true} {
+			assertGroupsYAML(t, string(raw), enableIncludeAll, wantActual)
+		}
+	})
 }

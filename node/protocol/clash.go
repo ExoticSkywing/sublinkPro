@@ -200,7 +200,11 @@ type Proxy struct {
 	Http_opts       map[string]any `yaml:"http-opts,omitempty"`       // HTTP 传输层选项
 	XHTTP_opts      map[string]any `yaml:"xhttp-opts,omitempty"`
 	ECH_opts        map[string]any `yaml:"ech-opts,omitempty"`
-	ClashExtra      yaml.Node      `yaml:"-"` // 导入时未被模型识别的 Clash 顶层属性
+	ClashExtra      yaml.Node      `yaml:"-"`          // 导入时未被模型识别的 Clash 顶层属性
+	PurityTier      string         `yaml:"-" json:"-"` // 运行时纯净度档位（仅服务端策略组展开，不输出到 YAML）
+	PurityScore     int            `yaml:"-" json:"-"` // 运行时综合纯净度分（仅服务端策略组展开，不输出到 YAML）
+	LinkCountry     string         `yaml:"-" json:"-"` // 运行时落地国家代码（仅服务端策略组展开，不输出到 YAML）
+	QualityStatus   string         `yaml:"-" json:"-"` // 运行时质量检测状态（仅服务端策略组展开，不输出到 YAML）
 }
 
 func sanitizeCertificateFingerprint(fingerprint string) string {
@@ -227,11 +231,29 @@ type Config struct {
 	Proxy_groups []ProxyGroup `yaml:"proxy-groups"`
 }
 
+const (
+	// PuritySANonHKPlaceholder 服务端策略组占位符：展开为非锁区（排除 HK/MO/CN/RU）的 S -> A 档纯节点列表。
+	PuritySANonHKPlaceholder = "__PURITY_SA_NON_HK__"
+	// PuritySAPlaceholder 服务端策略组占位符：展开为不限地区的 S -> A 档纯节点列表。
+	PuritySAPlaceholder = "__PURITY_SA__"
+
+	defaultPurityFallbackSelectGroup = "🚩 节点选择"
+)
+
+var (
+	geoBlockedFallbackWordPattern   = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:hk|mo|ru)(?:[^a-z]|$)`)
+	geoBlockedFallbackNameFragments = []string{"香港", "🇭🇰", "澳门", "澳門", "🇲🇴", "中国大陆", "中國大陸", "俄罗斯", "俄羅斯", "🇷🇺"}
+)
+
 // 代理链接的结构体
 type Urls struct {
 	Url             string
 	DialerProxyName string
 	ClashExtra      string
+	PurityTier      string
+	PurityScore     int
+	LinkCountry     string
+	QualityStatus   string
 }
 
 // 删除opts中的空值
@@ -357,6 +379,10 @@ func LinkToProxy(link Urls, config OutputConfig) (Proxy, error) {
 	if err := ApplyClashExtra(&proxy, link.ClashExtra); err != nil {
 		return Proxy{}, err
 	}
+	proxy.PurityTier = link.PurityTier
+	proxy.PurityScore = link.PurityScore
+	proxy.LinkCountry = link.LinkCountry
+	proxy.QualityStatus = link.QualityStatus
 	return proxy, nil
 }
 
@@ -534,6 +560,7 @@ func decodeClash(proxys []Proxy, yamlfile string, removed map[string]bool, custo
 			return nil, err
 		}
 	}
+	puritySANames, puritySANonHKNames := buildPurityProxyLists(outbounds)
 	// proxies = append(proxies, newProxy)
 	config["proxies"] = proxies
 	// 往ProxyGroup中插入代理列表
@@ -678,49 +705,105 @@ func decodeClash(proxys []Proxy, yamlfile string, removed map[string]bool, custo
 			existingProxies, _ = proxyGroup["proxies"].([]any)
 		}
 
-		// 检查是否包含 __ALL_PROXIES__ 占位符（与 subconverter 行为一致）
-		// 如果有占位符，将其替换为所有节点
-		hasPlaceholder := false
-		placeholderIndex := -1
-		for idx, proxy := range existingProxies {
-			if proxyStr, ok := proxy.(string); ok && proxyStr == "__ALL_PROXIES__" {
-				hasPlaceholder = true
-				placeholderIndex = idx
-				break
+		// 检查是否包含占位符（__ALL_PROXIES__ / __PURITY_SA_NON_HK__ / __PURITY_SA__）
+		hasAllPlaceholder := false
+		hasPurityPlaceholder := false
+		for _, proxy := range existingProxies {
+			proxyStr, ok := proxy.(string)
+			if !ok {
+				continue
+			}
+			switch proxyStr {
+			case "__ALL_PROXIES__":
+				hasAllPlaceholder = true
+			case PuritySANonHKPlaceholder, PuritySAPlaceholder:
+				hasPurityPlaceholder = true
 			}
 		}
 
-		if hasPlaceholder {
-			// 构建新的 proxies 列表：占位符之前的元素 + 所有节点
+		if hasAllPlaceholder || hasPurityPlaceholder {
 			var newProxies []any
-			// 添加占位符之前的元素（组引用如 🔯 故障转移、♻️ 自动选择、DIRECT 等）
-			for j := 0; j < placeholderIndex; j++ {
-				newProxies = append(newProxies, existingProxies[j])
-			}
-			// 添加所有节点
-			for _, newProxy := range ProxiesNameList {
-				newProxies = append(newProxies, newProxy)
-			}
-			// 添加占位符之后的元素（如果有的话）
-			for j := placeholderIndex + 1; j < len(existingProxies); j++ {
-				newProxies = append(newProxies, existingProxies[j])
-			}
-			if membersNode != nil {
-				placeholder := membersNode.Content[placeholderIndex]
-				inserted := clashMemberNodes(ProxiesNameList)
-				if len(inserted) > 0 {
-					inserted[0].HeadComment, inserted[0].LineComment = placeholder.HeadComment, placeholder.LineComment
-					inserted[len(inserted)-1].FootComment = placeholder.FootComment
-				} else {
-					keepClashComment(membersNode, placeholder)
+			var newNodes []*yaml.Node
+			seenInGroup := make(map[string]bool, len(existingProxies))
+
+			for idx, entry := range existingProxies {
+				var srcNode *yaml.Node
+				if membersNode != nil && idx < len(membersNode.Content) {
+					srcNode = membersNode.Content[idx]
 				}
-				membersNode.Content = slices.Replace(membersNode.Content, placeholderIndex, placeholderIndex+1, inserted...)
-			}
-			// 只有占位符且没有任何可用节点时（例如全部节点被过滤），mihomo 不接受空代理组，使用 REJECT 兜底
-			if len(newProxies) == 0 {
-				newProxies = []any{"REJECT"}
+
+				entryStr, isStr := entry.(string)
+				var expandList []string
+				isPlaceholder := false
+				if isStr {
+					switch entryStr {
+					case "__ALL_PROXIES__":
+						expandList = ProxiesNameList
+						isPlaceholder = true
+					case PuritySANonHKPlaceholder:
+						expandList = puritySANonHKNames
+						isPlaceholder = true
+					case PuritySAPlaceholder:
+						expandList = puritySANames
+						isPlaceholder = true
+					}
+				}
+
+				if !isPlaceholder {
+					if isStr {
+						seenInGroup[entryStr] = true
+					}
+					newProxies = append(newProxies, entry)
+					if srcNode != nil {
+						newNodes = append(newNodes, srcNode)
+					}
+					continue
+				}
+
+				deduped := make([]string, 0, len(expandList))
+				for _, name := range expandList {
+					if name == "" || seenInGroup[name] {
+						continue
+					}
+					seenInGroup[name] = true
+					deduped = append(deduped, name)
+					newProxies = append(newProxies, name)
+				}
 				if membersNode != nil {
-					membersNode.Content = clashMemberNodes([]string{"REJECT"})
+					inserted := clashMemberNodes(deduped)
+					if len(inserted) > 0 {
+						if srcNode != nil {
+							inserted[0].HeadComment, inserted[0].LineComment = srcNode.HeadComment, srcNode.LineComment
+							inserted[len(inserted)-1].FootComment = srcNode.FootComment
+						}
+						newNodes = append(newNodes, inserted...)
+					} else if srcNode != nil {
+						keepClashComment(membersNode, srcNode)
+					}
+				}
+			}
+
+			if membersNode != nil {
+				membersNode.Content = newNodes
+			}
+
+			// 防空组崩溃兜底：mihomo 不接受空 proxies 列表
+			if len(newProxies) == 0 {
+				fallback := "REJECT"
+				if hasPurityPlaceholder {
+					currentName, _ := proxyGroup["name"].(string)
+					switch {
+					case hasNamedProxyGroup(proxyGroups, defaultPurityFallbackSelectGroup, currentName):
+						fallback = defaultPurityFallbackSelectGroup
+					case len(ProxiesNameList) == 0 && len(skipped) > 0:
+						fallback = "REJECT"
+					default:
+						fallback = "DIRECT"
+					}
+				}
+				newProxies = []any{fallback}
+				if membersNode != nil {
+					membersNode.Content = clashMemberNodes([]string{fallback})
 				}
 			}
 			proxyGroup["proxies"] = newProxies
@@ -847,4 +930,110 @@ func clashMemberNodes(names []string) []*yaml.Node {
 		nodes = append(nodes, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name})
 	}
 	return nodes
+}
+
+func isGeoBlockedForPuritySA(country, name string) bool {
+	c := strings.ToUpper(strings.TrimSpace(country))
+	if c != "" {
+		switch c {
+		case "HK", "MO", "CN", "RU":
+			return true
+		default:
+			return false
+		}
+	}
+	for _, fragment := range geoBlockedFallbackNameFragments {
+		if strings.Contains(name, fragment) {
+			return true
+		}
+	}
+	return geoBlockedFallbackWordPattern.MatchString(name)
+}
+
+func buildPurityProxyLists(outbounds []Proxy) (puritySANames []string, puritySANonHKNames []string) {
+	type purityCandidate struct {
+		name       string
+		tierRank   int // S=0, A=1
+		score      int
+		hasScore   bool
+		nonBlocked bool
+	}
+
+	candidates := make([]purityCandidate, 0, len(outbounds))
+	for _, p := range outbounds {
+		if p.Name == "" {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(p.QualityStatus), "success") && p.PurityScore < 0 {
+			continue
+		}
+		tierRank := -1
+		switch strings.ToUpper(strings.TrimSpace(p.PurityTier)) {
+		case "S":
+			tierRank = 0
+		case "A":
+			tierRank = 1
+		default:
+			continue
+		}
+		candidates = append(candidates, purityCandidate{
+			name:       p.Name,
+			tierRank:   tierRank,
+			score:      p.PurityScore,
+			hasScore:   p.PurityScore >= 0,
+			nonBlocked: !isGeoBlockedForPuritySA(p.LinkCountry, p.Name),
+		})
+	}
+
+	slices.SortStableFunc(candidates, func(a, b purityCandidate) int {
+		if a.tierRank != b.tierRank {
+			if a.tierRank < b.tierRank {
+				return -1
+			}
+			return 1
+		}
+		if a.hasScore != b.hasScore {
+			if a.hasScore {
+				return -1
+			}
+			return 1
+		}
+		if a.hasScore && a.score != b.score {
+			if a.score < b.score {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+
+	seenSA := make(map[string]bool, len(candidates))
+	seenNonHK := make(map[string]bool, len(candidates))
+	for _, cand := range candidates {
+		if !seenSA[cand.name] {
+			seenSA[cand.name] = true
+			puritySANames = append(puritySANames, cand.name)
+		}
+		if cand.nonBlocked && !seenNonHK[cand.name] {
+			seenNonHK[cand.name] = true
+			puritySANonHKNames = append(puritySANonHKNames, cand.name)
+		}
+	}
+	return puritySANames, puritySANonHKNames
+}
+
+func hasNamedProxyGroup(proxyGroups []any, targetName, excludeName string) bool {
+	if targetName == "" || targetName == excludeName {
+		return false
+	}
+	for _, pg := range proxyGroups {
+		m, ok := pg.(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, _ := m["name"].(string); name == targetName {
+			return true
+		}
+	}
+	return false
 }

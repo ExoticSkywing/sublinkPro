@@ -140,6 +140,59 @@ func TestValidateNodeNameServiceMarks(t *testing.T) {
 	}
 }
 
+func TestNodeNamePlanPurityLabelAndDuplicateIndexSpaceCollapse(t *testing.T) {
+	countryRuleCacheMu.Lock()
+	prevRules := countryRuleCache.GetAll()
+	countryRuleCache.LoadAll([]CountryRule{
+		{ID: 1, CountryCode: "TW", CountryName: "台湾", Enabled: true},
+		{ID: 2, CountryCode: "US", CountryName: "美国", Enabled: true},
+	})
+	countryRuleCacheMu.Unlock()
+	t.Cleanup(func() {
+		countryRuleCacheMu.Lock()
+		countryRuleCache.LoadAll(prevRules)
+		countryRuleCacheMu.Unlock()
+	})
+
+	nodes := []Node{
+		{ID: 1, LinkName: "tw-s", Link: "ss://1", LinkCountry: "TW", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierS, IsResidential: true},
+		{ID: 2, LinkName: "tw-a-res", Link: "ss://2", LinkCountry: "TW", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierA, IsResidential: true},
+		{ID: 3, LinkName: "us-a-dc", Link: "ss://3", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierA, IsResidential: false},
+		{ID: 4, LinkName: "us-b", Link: "ss://4", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierB, IsResidential: false},
+		{ID: 5, LinkName: "us-c", Link: "ss://5", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierC, IsResidential: false},
+		{ID: 6, LinkName: "us-u", Link: "ss://6", LinkCountry: "US", QualityStatus: QualityStatusUntested, PurityTier: ""},
+	}
+
+	const rule = "$Flag$LinkCountryName $PurityLabel $DuplicateIndex"
+	plan := BuildNodeNamePlan(nodes, "", rule, nil)
+	want := []string{
+		"🇨🇳台湾 家宽",
+		"🇨🇳台湾 家宽 1",
+		"🇺🇸美国 原生",
+		"🇺🇸美国",
+		"🇺🇸美国 1",
+		"🇺🇸美国 2",
+	}
+	if !reflect.DeepEqual(plan.NodeNames, want) {
+		t.Fatalf("planned purity names = %#v, want %#v", plan.NodeNames, want)
+	}
+
+	// 验证含 $ServiceMarks 的复合规则同样折叠多余双空格
+	marksRule := `$Flag$LinkCountryName $PurityLabel $DuplicateIndex$ServiceMarks({"prefix":" · ","services":[{"provider":"openai","label":"GPT","acceptedStatuses":["available"]}]})`
+	marksNodes := []Node{
+		{ID: 10, LinkName: "us-b1", Link: "ss://10", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierB, UnlockSummary: `{"providers":[{"provider":"openai","status":"available"}]}`},
+		{ID: 11, LinkName: "us-b2", Link: "ss://11", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierB, UnlockSummary: `{"providers":[{"provider":"openai","status":"available"}]}`},
+	}
+	marksPlan := BuildNodeNamePlan(marksNodes, "", marksRule, nil)
+	wantMarks := []string{
+		"🇺🇸美国 · GPT",
+		"🇺🇸美国 1 · GPT",
+	}
+	if !reflect.DeepEqual(marksPlan.NodeNames, wantMarks) {
+		t.Fatalf("marks+purity names = %#v, want %#v", marksPlan.NodeNames, wantMarks)
+	}
+}
+
 func BenchmarkNodeNamePlan(b *testing.B) {
 	nodes := make([]Node, 1000)
 	for i := range nodes {

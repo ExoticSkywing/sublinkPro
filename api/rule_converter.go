@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sublink/models"
+	"sublink/node/protocol"
 	"sublink/utils"
 	"sync"
 	"time"
@@ -324,6 +325,13 @@ func parseProxyGroup(line string) ACLProxyGroup {
 			continue
 		}
 
+		// 服务端 Clash 代理组占位符（如 __ALL_PROXIES__ / __PURITY_SA_NON_HK__ / __PURITY_SA__）
+		// 必须作为 proxies 项保留，绝不进入正则过滤器或触发 include-all。
+		if isClashProxyPlaceholder(part) {
+			pg.Proxies = append(pg.Proxies, part)
+			continue
+		}
+
 		// Bug 1: 先判断 [] 前缀再剥离；显式 []组名永远作为策略组引用
 		isExplicit := strings.HasPrefix(part, "[]")
 		if isExplicit {
@@ -581,6 +589,15 @@ func generateClashProxyGroups(groups []ACLProxyGroup, enableIncludeAll bool) str
 	}
 
 	return strings.Join(lines, "\n")
+}
+
+func isClashProxyPlaceholder(val string) bool {
+	switch val {
+	case "__ALL_PROXIES__", protocol.PuritySANonHKPlaceholder, protocol.PuritySAPlaceholder:
+		return true
+	default:
+		return false
+	}
 }
 
 // isRegexProxyPattern 使用 regexp2/v2 检测并验证非 [] 前缀的正则代理过滤模式。

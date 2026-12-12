@@ -176,7 +176,7 @@ func (rule nodeNameRule) render(info utils.NodeInfo) string {
 		}
 		part.marks.writeTo(&name, info.LookupUnlockResult)
 	}
-	result := strings.TrimSpace(name.String())
+	result := utils.CollapseSpaces(name.String())
 	if result == "" {
 		return info.Name
 	}

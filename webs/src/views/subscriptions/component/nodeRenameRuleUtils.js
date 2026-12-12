@@ -15,6 +15,7 @@ const sampleValues = {
   $Residential: 'Residential',
   $FraudScoreIcon: '🟢',
   $FraudScore: '15',
+  $PurityLabel: '家宽',
   $PurityTier: 'S',
   $PurityScore: '6',
   $Unlock: 'Netflix-US',
@@ -61,7 +62,7 @@ export const parseNodeRenameRule = (rule) => {
     }
   };
   const variablePattern =
-    /\$(Name|LinkName|LinkCountryName|LinkCountry|Flag|SpeedIcon|Speed|DelayIcon|Delay|IpType|Residential|FraudScoreIcon|FraudScore|PurityTier|PurityScore|Unlock\([^)]+\)|UnlockStatus|UnlockLabel|UnlockRegion|Unlock|Group|Source|DuplicateIndex|Index|Protocol|Tags|TagGroup\([^)]+\))/g;
+    /\$(Name|LinkName|LinkCountryName|LinkCountry|Flag|SpeedIcon|Speed|DelayIcon|Delay|IpType|Residential|FraudScoreIcon|FraudScore|PurityLabel|PurityScore|PurityTier|Unlock\([^)]+\)|UnlockStatus|UnlockLabel|UnlockRegion|Unlock|Group|Source|DuplicateIndex|Index|Protocol|Tags|TagGroup\([^)]+\))/g;
   for (const part of splitServiceMarks(rule)) {
     if (part.marks) {
       items.push({ id: `var-${id++}`, type: 'serviceMarks', ...part });
@@ -98,17 +99,39 @@ export const updateServiceMarkAffixes = (previous, items) => {
   });
 };
 
+const collapseAsciiSpaces = (text) => text.replace(/ {2,}/g, ' ');
+
 export const previewNodeRenameItems = (items) => {
-  const preview = items
-    .map((item) => {
-      if (item.type === 'serviceMarks') return previewServiceMarks(item.marks);
-      if (item.type !== 'variable') return item.value;
-      if (item.value.startsWith('$TagGroup(')) return 'Fast';
-      if (item.value.startsWith('$Unlock(')) return 'Unlock-US';
-      return sampleValues[item.value] ?? item.value;
-    })
-    .join('');
-  return items.some((item) => item.type === 'serviceMarks') ? preview.trim() || sampleValues.$Name : preview;
+  const hasServiceMarks = items.some((item) => item.type === 'serviceMarks');
+  let buffer = '';
+  const chunks = [];
+
+  const flushBuffer = () => {
+    if (!buffer) return;
+    chunks.push(collapseAsciiSpaces(buffer));
+    buffer = '';
+  };
+
+  for (const item of items) {
+    if (item.type === 'serviceMarks') {
+      flushBuffer();
+      chunks.push(previewServiceMarks(item.marks));
+      continue;
+    }
+    if (item.type !== 'variable') {
+      buffer += item.value;
+    } else if (item.value.startsWith('$TagGroup(')) {
+      buffer += 'Fast';
+    } else if (item.value.startsWith('$Unlock(')) {
+      buffer += 'Unlock-US';
+    } else {
+      buffer += sampleValues[item.value] ?? item.value;
+    }
+  }
+  flushBuffer();
+
+  const preview = chunks.join('').trim();
+  return hasServiceMarks ? preview || sampleValues.$Name : preview;
 };
 
 export const previewSubscriptionNodeName = (rule) => previewNodeRenameItems(parseNodeRenameRule(rule));

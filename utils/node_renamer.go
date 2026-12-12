@@ -514,6 +514,47 @@ func ISOToFlag(isoCode string) string {
 	return flag
 }
 
+// FormatPurityLabel 根据纯净度档位与住宅属性返回可读优质标签（仅 S/A 档输出“家宽”或“原生”，其余留空）。
+func FormatPurityLabel(purityTier string, isResidential bool, qualityStatus string) string {
+	if qualityStatus != qualityStatusSuccess {
+		return ""
+	}
+	switch strings.ToUpper(strings.TrimSpace(purityTier)) {
+	case "S":
+		return "家宽"
+	case "A":
+		if isResidential {
+			return "家宽"
+		}
+		return "原生"
+	default:
+		return ""
+	}
+}
+
+// CollapseSpaces 将连续 2 个及以上半角空格折叠为单个半角空格并去除首尾空白。
+func CollapseSpaces(s string) string {
+	if !strings.Contains(s, "  ") {
+		return strings.TrimSpace(s)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' {
+			if prevSpace {
+				continue
+			}
+			prevSpace = true
+			b.WriteByte(' ')
+			continue
+		}
+		prevSpace = false
+		b.WriteByte(s[i])
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // RenameNode 根据规则重命名节点
 // rule: 命名规则，如 "$LinkCountry - $Name ($Speed)"
 // info: 节点信息
@@ -522,7 +563,7 @@ func RenameNode(rule string, info NodeInfo) string {
 	if rule == "" {
 		return info.Name
 	}
-	result := strings.TrimSpace(NewNodeNameReplacer(info)(rule))
+	result := CollapseSpaces(NewNodeNameReplacer(info)(rule))
 	if result == "" {
 		return info.Name
 	}
@@ -585,6 +626,7 @@ func NewNodeNameReplacer(info NodeInfo) func(string) string {
 		{"$SpeedIcon", FormatSpeedIcon(info.Speed, info.SpeedStatus)},
 		{"$DelayIcon", FormatDelayIcon(info.DelayTime, info.DelayStatus)},
 		{"$FraudScoreIcon", FormatFraudScoreIcon(info.FraudScore, info.QualityStatus)},
+		{"$PurityLabel", FormatPurityLabel(info.PurityTier, info.IsResidential, info.QualityStatus)},
 		{"$PurityScore", func() string {
 			if info.QualityStatus == qualityStatusSuccess && info.PurityScore >= 0 {
 				return fmt.Sprintf("%d", info.PurityScore)

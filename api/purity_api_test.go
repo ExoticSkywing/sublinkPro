@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -16,10 +18,17 @@ import (
 	"sublink/database"
 	"sublink/internal/testutil"
 	"sublink/models"
+	"sublink/node/protocol"
 	"sublink/services/purity"
+	"sublink/services/subcache"
+	"sublink/utils"
 
+	regexp2 "github.com/dlclark/regexp2/v2"
 	"github.com/gin-gonic/gin"
+	mihomoconfig "github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/constant"
+	_ "github.com/metacubex/mihomo/hub/executor"
+	"gopkg.in/yaml.v3"
 )
 
 func setupPurityAPITestDB(t *testing.T) {
@@ -42,6 +51,7 @@ func setupPurityAPITestDB(t *testing.T) {
 		&models.SubscriptionChainRule{},
 		&models.Script{},
 		&models.Airport{},
+		&models.CountryRule{},
 		&models.SystemSetting{},
 	); err != nil {
 		t.Fatalf("auto migrate purity api tables: %v", err)
@@ -72,9 +82,14 @@ func setupPurityAPITestDB(t *testing.T) {
 	if err := models.InitSettingCache(); err != nil {
 		t.Fatalf("init setting cache: %v", err)
 	}
+	if err := models.InitCountryRuleCache(); err != nil {
+		t.Fatalf("init country rule cache: %v", err)
+	}
+	subcache.ResetForTest()
 
 	t.Cleanup(func() {
 		models.WaitForPendingAccessRecords()
+		subcache.ResetForTest()
 		database.DB = oldDB
 		database.Dialect = oldDialect
 		database.IsInitialized = oldInitialized
@@ -86,6 +101,7 @@ func setupPurityAPITestDB(t *testing.T) {
 			_ = models.InitScriptCache()
 			_ = models.InitAirportCache()
 			_ = models.InitSettingCache()
+			_ = models.InitCountryRuleCache()
 		}
 		testutil.CloseDB(t, db)
 	})
@@ -580,4 +596,298 @@ func TestSubscriptionAndPreviewPurityTiers(t *testing.T) {
 	if clearedSub.PurityTiers != "" {
 		t.Fatalf("cleared PurityTiers = %q, want empty", clearedSub.PurityTiers)
 	}
+}
+
+func TestClashSubscriptionPurityPlaceholderEndToEnd(t *testing.T) {
+	setupPurityAPITestDB(t)
+	for _, rule := range []models.CountryRule{
+		{CountryCode: "HK", CountryName: "香港", Pattern: "HK|香港", Enabled: true},
+		{CountryCode: "TW", CountryName: "台湾", Pattern: "TW|台湾", Enabled: true},
+		{CountryCode: "US", CountryName: "美国", Pattern: "US|美国", Enabled: true},
+		{CountryCode: "JP", CountryName: "日本", Pattern: "JP|日本", Enabled: true},
+	} {
+		r := rule
+		if err := r.Add(); err != nil {
+			t.Fatalf("seed country rule %s: %v", r.CountryCode, err)
+		}
+	}
+	utils.SetProtocolLinkFuncs(protocol.GetProtocolLabelFromLink, protocol.RenameNodeLink)
+	t.Cleanup(func() {
+		utils.SetProtocolLinkFuncs(nil, nil)
+	})
+
+	dir, err := os.MkdirTemp(".", "clash-purity-api-test-*")
+	if err != nil {
+		t.Fatalf("create local temp dir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dir)
+	})
+
+	aclContent := strings.Join([]string{
+		"[custom]",
+		"custom_proxy_group=🚩 节点选择`select`[]👋 手动切换`[]🇭🇰 香港手动 🕹`[]🇹🇼 台湾手动 🕹`[]🇺🇸 美国手动 🕹",
+		"custom_proxy_group=👋 手动切换`select`.*",
+		"custom_proxy_group=💬 AI&谷歌 (建议手动固定)`select`" + protocol.PuritySANonHKPlaceholder,
+		"custom_proxy_group=TikTok`select`" + protocol.PuritySANonHKPlaceholder,
+		"custom_proxy_group=🇭🇰 香港手动 🕹`select`(^(?=.*(?:🇭🇰|香港|[Hh][Kk])).*$)",
+		"custom_proxy_group=🇹🇼 台湾手动 🕹`select`(^(?=.*(?:🇹🇼|台湾|[Tt][Ww])).*$)",
+		"custom_proxy_group=🇺🇸 美国手动 🕹`select`(^(?=.*(?:🇺🇸|美国|[Uu][Ss])).*$)",
+	}, "\n")
+	if diskINI, readErr := os.ReadFile("/root/repo/ApexApple_AE1/config/paraspace_clash.ini"); readErr == nil {
+		aclContent = string(diskINI)
+	}
+
+	_, aclGroups := parseACLConfig(aclContent)
+	proxyGroupsYAML := generateClashProxyGroups(aclGroups, true)
+	clashTemplate := "port: 7890\nmode: rule\nproxies: []\n" + proxyGroupsYAML + "\nrules:\n  - MATCH,🚩 节点选择\n"
+	templatePath := filepath.ToSlash(filepath.Join(dir, "paraspace_clash_template.yaml"))
+	if err := os.WriteFile(templatePath, []byte(clashTemplate), 0o600); err != nil {
+		t.Fatalf("write clash template: %v", err)
+	}
+
+	pullClashSub := func(t *testing.T, subName string, token string, nodes []models.Node) []byte {
+		t.Helper()
+		cfgJSON, err := json.Marshal(map[string]any{"clash": templatePath})
+		if err != nil {
+			t.Fatalf("marshal clash config: %v", err)
+		}
+		sub := models.Subcription{
+			Name:                  subName,
+			Config:                string(cfgJSON),
+			RefreshUsageOnRequest: false,
+			NodeNameRule:          "$Flag$LinkCountryName $PurityLabel $DuplicateIndex",
+			Nodes:                 nodes,
+		}
+		if err := sub.Add(); err != nil {
+			t.Fatalf("add sub %s: %v", subName, err)
+		}
+		if err := sub.AddNode(); err != nil {
+			t.Fatalf("add sub nodes %s: %v", subName, err)
+		}
+		share := models.SubscriptionShare{
+			SubscriptionID: sub.ID,
+			Token:          token,
+			Name:           subName + "-share",
+			ExpireType:     models.ExpireTypeNever,
+			Enabled:        true,
+		}
+		if err := share.Add(); err != nil {
+			t.Fatalf("add share %s: %v", subName, err)
+		}
+
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/c/?token="+token, nil)
+		c.Request.Header.Set("User-Agent", "Clash/1.0")
+		GetClient(c)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GetClient(%s) status = %d, body = %s", subName, rec.Code, rec.Body.String())
+		}
+		return rec.Body.Bytes()
+	}
+
+	parseClashYAML := func(t *testing.T, body []byte) (proxyNames []string, proxyMaps []map[string]any, groupsByName map[string]map[string]any) {
+		t.Helper()
+		var parsed struct {
+			Proxies     []map[string]any `yaml:"proxies"`
+			ProxyGroups []map[string]any `yaml:"proxy-groups"`
+		}
+		if err := yaml.Unmarshal(body, &parsed); err != nil {
+			t.Fatalf("yaml.Unmarshal failed: %v\n%s", err, string(body))
+		}
+		proxyMaps = parsed.Proxies
+		proxyNames = make([]string, 0, len(parsed.Proxies))
+		for _, p := range parsed.Proxies {
+			if name, ok := p["name"].(string); ok {
+				proxyNames = append(proxyNames, name)
+			}
+		}
+		groupsByName = make(map[string]map[string]any, len(parsed.ProxyGroups))
+		for _, g := range parsed.ProxyGroups {
+			if name, ok := g["name"].(string); ok {
+				groupsByName[name] = g
+			}
+		}
+		return proxyNames, proxyMaps, groupsByName
+	}
+
+	groupProxyStrings := func(t *testing.T, groupsByName map[string]map[string]any, groupName string) []string {
+		t.Helper()
+		g, ok := groupsByName[groupName]
+		if !ok {
+			t.Fatalf("missing proxy-group %q", groupName)
+		}
+		raw, ok := g["proxies"].([]any)
+		if !ok {
+			t.Fatalf("group %q has no string list proxies: %#v", groupName, g["proxies"])
+		}
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			s, ok := item.(string)
+			if !ok {
+				t.Fatalf("group %q has non-string proxy entry: %#v", groupName, item)
+			}
+			out = append(out, s)
+		}
+		return out
+	}
+
+	t.Run("non-HK S->A pure nodes injected with readable labels and HK preserved in HK manual group", func(t *testing.T) {
+		hkS := models.Node{
+			Name:          "香港家宽01",
+			LinkName:      "香港家宽01",
+			Link:          "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@203.0.113.1:8388#hk-s",
+			Source:        "manual",
+			LinkCountry:   "HK",
+			QualityStatus: models.QualityStatusSuccess,
+			IsResidential: true,
+			FraudScore:    4,
+			PurityScore:   4,
+			PurityTier:    models.PurityTierS,
+		}
+		usMisnamedA := models.Node{
+			Name:          "香港专线",
+			LinkName:      "香港专线",
+			Link:          "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@203.0.113.2:8388#hk-line-actually-us",
+			Source:        "manual",
+			LinkCountry:   "US",
+			QualityStatus: models.QualityStatusSuccess,
+			IsResidential: false,
+			FraudScore:    14,
+			PurityScore:   14,
+			PurityTier:    models.PurityTierA,
+		}
+		twS := models.Node{
+			Name:          "台湾家宽01",
+			LinkName:      "台湾家宽01",
+			Link:          "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@203.0.113.3:8388#tw-s",
+			Source:        "manual",
+			LinkCountry:   "TW",
+			QualityStatus: models.QualityStatusSuccess,
+			IsResidential: true,
+			FraudScore:    6,
+			PurityScore:   6,
+			PurityTier:    models.PurityTierS,
+		}
+		usB := models.Node{
+			Name:          "美国普通01",
+			LinkName:      "美国普通01",
+			Link:          "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@203.0.113.4:8388#us-b",
+			Source:        "manual",
+			LinkCountry:   "US",
+			QualityStatus: models.QualityStatusSuccess,
+			IsResidential: false,
+			FraudScore:    36,
+			PurityScore:   36,
+			PurityTier:    models.PurityTierB,
+		}
+		for _, n := range []*models.Node{&hkS, &usMisnamedA, &twS, &usB} {
+			if err := n.Add(); err != nil {
+				t.Fatalf("add node %s: %v", n.Name, err)
+			}
+		}
+
+		// Intentionally put US A before TW S to verify S is always sorted ahead of A.
+		body := pullClashSub(t, "clash-purity-populated", "token-purity-populated", []models.Node{hkS, usMisnamedA, twS, usB})
+
+		if _, err := mihomoconfig.Parse(body); err != nil {
+			t.Fatalf("mihomo rejected generated Clash YAML: %v\n%s", err, string(body))
+		}
+
+		proxyNames, proxyMaps, groupsByName := parseClashYAML(t, body)
+		wantAllNames := []string{"🇭🇰香港 家宽", "🇺🇸美国 原生", "🇨🇳台湾 家宽", "🇺🇸美国"}
+		if len(proxyNames) != len(wantAllNames) {
+			t.Fatalf("proxies = %#v, want %#v", proxyNames, wantAllNames)
+		}
+		for i, want := range wantAllNames {
+			if proxyNames[i] != want {
+				t.Fatalf("proxies[%d] = %q, want %q (all=%#v)", i, proxyNames[i], want, proxyNames)
+			}
+		}
+		for _, p := range proxyMaps {
+			for _, forbidden := range []string{"puritytier", "purityscore", "linkcountry", "qualitystatus", "PurityTier", "PurityScore", "LinkCountry", "QualityStatus"} {
+				if _, leaked := p[forbidden]; leaked {
+					t.Fatalf("internal purity field %q leaked into Clash proxy YAML: %#v", forbidden, p)
+				}
+			}
+		}
+
+		wantPureNonHK := []string{"🇨🇳台湾 家宽", "🇺🇸美国 原生"}
+		for _, groupName := range []string{"💬 AI&谷歌 (建议手动固定)", "TikTok"} {
+			got := groupProxyStrings(t, groupsByName, groupName)
+			if len(got) != len(wantPureNonHK) || got[0] != wantPureNonHK[0] || got[1] != wantPureNonHK[1] {
+				t.Fatalf("group %q proxies = %#v, want %#v", groupName, got, wantPureNonHK)
+			}
+		}
+
+		// Verify HK S node still exists in top-level proxies and matches the 🇭🇰 香港手动 🕹 group filter.
+		hkGroup, ok := groupsByName["🇭🇰 香港手动 🕹"]
+		if !ok {
+			t.Fatalf("missing 🇭🇰 香港手动 🕹 group")
+		}
+		hkFilter, _ := hkGroup["filter"].(string)
+		if hkFilter == "" {
+			t.Fatalf("expected regex filter on 🇭🇰 香港手动 🕹, got %#v", hkGroup)
+		}
+		re, err := regexp2.Compile(hkFilter, regexp2.None)
+		if err != nil {
+			t.Fatalf("compile HK group filter: %v", err)
+		}
+		matchedHK, err := re.MatchString("🇭🇰香港 家宽")
+		if err != nil || !matchedHK {
+			t.Fatalf("expected 🇭🇰 香港手动 🕹 filter to match %q (matched=%v err=%v)", "🇭🇰香港 家宽", matchedHK, err)
+		}
+		for _, nonHK := range []string{"🇨🇳台湾 家宽", "🇺🇸美国 原生", "🇺🇸美国"} {
+			matched, matchErr := re.MatchString(nonHK)
+			if matchErr != nil || matched {
+				t.Fatalf("expected 🇭🇰 香港手动 🕹 filter NOT to match %q (matched=%v err=%v)", nonHK, matched, matchErr)
+			}
+		}
+	})
+
+	t.Run("fallback to 🚩 节点选择 when no non-HK S/A nodes exist", func(t *testing.T) {
+		usOnlyB := models.Node{
+			Name:          "us-b-only",
+			LinkName:      "us-b-only",
+			Link:          "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@203.0.113.10:8388#us-b-only",
+			Source:        "manual",
+			LinkCountry:   "US",
+			QualityStatus: models.QualityStatusSuccess,
+			PurityScore:   40,
+			PurityTier:    models.PurityTierB,
+		}
+		jpUntested := models.Node{
+			Name:          "jp-untested",
+			LinkName:      "jp-untested",
+			Link:          "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@203.0.113.11:8388#jp-untested",
+			Source:        "manual",
+			LinkCountry:   "JP",
+			QualityStatus: models.QualityStatusUntested,
+			FraudScore:    -1,
+			PurityScore:   -1,
+			PurityTier:    "",
+		}
+		for _, n := range []*models.Node{&usOnlyB, &jpUntested} {
+			if err := n.Add(); err != nil {
+				t.Fatalf("add fallback node %s: %v", n.Name, err)
+			}
+		}
+
+		body := pullClashSub(t, "clash-purity-fallback", "token-purity-fallback", []models.Node{usOnlyB, jpUntested})
+
+		if _, err := mihomoconfig.Parse(body); err != nil {
+			t.Fatalf("mihomo rejected fallback Clash YAML: %v\n%s", err, string(body))
+		}
+
+		_, _, groupsByName := parseClashYAML(t, body)
+		for _, groupName := range []string{"💬 AI&谷歌 (建议手动固定)", "TikTok"} {
+			got := groupProxyStrings(t, groupsByName, groupName)
+			if len(got) != 1 || got[0] != "🚩 节点选择" {
+				t.Fatalf("fallback group %q proxies = %#v, want [\"🚩 节点选择\"]", groupName, got)
+			}
+		}
+	})
 }

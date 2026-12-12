@@ -1353,3 +1353,204 @@ func TestDecodeClashPreservesFilteredMemberComments(t *testing.T) {
 		t.Errorf("被过滤节点及代理组引用应被移除，实际: %s", output)
 	}
 }
+
+func TestEncodeClashPurityPlaceholdersOrderGeoAndFallback(t *testing.T) {
+	dir, err := os.MkdirTemp(".", "clash-purity-test-*")
+	if err != nil {
+		t.Fatalf("创建本地测试目录失败: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dir)
+	})
+
+	ssLink := func(host, name string) string {
+		return "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@" + host + ":8388#" + name
+	}
+
+	extractGroupProxies := func(t *testing.T, yamlData []byte, groupName string) []string {
+		t.Helper()
+		var parsed struct {
+			ProxyGroups []struct {
+				Name    string   `yaml:"name"`
+				Proxies []string `yaml:"proxies"`
+			} `yaml:"proxy-groups"`
+		}
+		if err := yaml.Unmarshal(yamlData, &parsed); err != nil {
+			t.Fatalf("解析输出 YAML 失败: %v", err)
+		}
+		for _, g := range parsed.ProxyGroups {
+			if g.Name == groupName {
+				return g.Proxies
+			}
+		}
+		t.Fatalf("未找到策略组 %q", groupName)
+		return nil
+	}
+
+	t.Run("S->A ascending pure nodes, strict LinkCountry trust, zero internal YAML leak", func(t *testing.T) {
+		templatePath := filepath.Join(dir, "purity_order_and_geo.yaml")
+		template := `proxy-groups:
+  - name: 🚩 节点选择
+    type: select
+    proxies:
+      - __ALL_PROXIES__
+  - name: 💬 AI&谷歌 (建议手动固定)
+    type: select
+    proxies:
+      - __PURITY_SA_NON_HK__
+  - name: TikTok
+    type: select
+    proxies:
+      - __PURITY_SA_NON_HK__
+  - name: 全部纯净SA
+    type: select
+    proxies:
+      - __PURITY_SA__
+`
+		if err := os.WriteFile(templatePath, []byte(template), 0o600); err != nil {
+			t.Fatalf("写入模板失败: %v", err)
+		}
+
+		urls := []Urls{
+			// A 档（分高）
+			{Url: ssLink("1.1.1.1", "US-A-18"), PurityTier: "A", PurityScore: 18, LinkCountry: "US", QualityStatus: "success"},
+			// 锁区 HK 的 S 档（分极低，必须被 NON_HK 排除，但保留在 __PURITY_SA__）
+			{Url: ssLink("1.1.1.2", "HK-S-1"), PurityTier: "S", PurityScore: 1, LinkCountry: "HK", QualityStatus: "success"},
+			// 锁区 MO/CN/RU 的 S/A 档（必须被 NON_HK 排除）
+			{Url: ssLink("1.1.1.3", "MO-S-2"), PurityTier: "S", PurityScore: 2, LinkCountry: "MO", QualityStatus: "success"},
+			{Url: ssLink("1.1.1.4", "CN-A-5"), PurityTier: "A", PurityScore: 5, LinkCountry: "CN", QualityStatus: "success"},
+			{Url: ssLink("1.1.1.5", "RU-S-3"), PurityTier: "S", PurityScore: 3, LinkCountry: "RU", QualityStatus: "success"},
+			// S 档（8 分、2 分，测试按分升序）
+			{Url: ssLink("1.1.1.6", "TW-S-8"), PurityTier: "S", PurityScore: 8, LinkCountry: "TW", QualityStatus: "success"},
+			{Url: ssLink("1.1.1.7", "US-S-2"), PurityTier: "S", PurityScore: 2, LinkCountry: "US", QualityStatus: "success"},
+			// 原始名字叫“直连-香港01”，但实测落地国家为 US，必须信任 LinkCountry 放行！
+			{Url: ssLink("1.1.1.8", "直连-香港01"), PurityTier: "A", PurityScore: 14, LinkCountry: "US", QualityStatus: "success"},
+			// LinkCountry 为空时的兜底名称判断：香港名排除，DEMO-JP 放行（不误伤 MO 子串）
+			{Url: ssLink("1.1.1.9", "香港-无国家代码"), PurityTier: "S", PurityScore: 4, LinkCountry: "", QualityStatus: "success"},
+			{Url: ssLink("1.1.1.10", "DEMO-JP-01"), PurityTier: "A", PurityScore: 11, LinkCountry: "", QualityStatus: "success"},
+			// B/C/D/未测节点（均不可入选）
+			{Url: ssLink("1.1.1.11", "US-B-25"), PurityTier: "B", PurityScore: 25, LinkCountry: "US", QualityStatus: "success"},
+			{Url: ssLink("1.1.1.12", "US-C-55"), PurityTier: "C", PurityScore: 55, LinkCountry: "US", QualityStatus: "success"},
+			{Url: ssLink("1.1.1.13", "US-D-88"), PurityTier: "D", PurityScore: 88, LinkCountry: "US", QualityStatus: "success"},
+			{Url: ssLink("1.1.1.14", "US-Untested"), PurityTier: "", PurityScore: -1, LinkCountry: "US", QualityStatus: "untested"},
+			// 非法 SNI 的 S 档节点（被 EncodeClash 跳过，绝不能残留在策略组里）
+			{
+				Url:           "trojan://pass@1.1.1.15:443?sni=https://bad.example.com#US-S-BadSNI",
+				PurityTier:    "S",
+				PurityScore:   1,
+				LinkCountry:   "US",
+				QualityStatus: "success",
+			},
+		}
+
+		data, err := EncodeClash(urls, OutputConfig{Clash: templatePath, Udp: true, Cert: true})
+		if err != nil {
+			t.Fatalf("EncodeClash 失败: %v", err)
+		}
+		output := string(data)
+
+		// 确认内部运行时字段绝未泄漏到 YAML
+		for _, forbidden := range []string{"puritytier:", "purityscore:", "linkcountry:", "qualitystatus:", "US-S-BadSNI"} {
+			if strings.Contains(strings.ToLower(output), strings.ToLower(forbidden)) {
+				t.Fatalf("输出 YAML 不应包含 %q:\n%s", forbidden, output)
+			}
+		}
+
+		wantNonHK := []string{"US-S-2", "TW-S-8", "DEMO-JP-01", "直连-香港01", "US-A-18"}
+		gotAI := extractGroupProxies(t, data, "💬 AI&谷歌 (建议手动固定)")
+		gotTT := extractGroupProxies(t, data, "TikTok")
+		if strings.Join(gotAI, ",") != strings.Join(wantNonHK, ",") {
+			t.Fatalf("AI&谷歌 proxies = %v, want %v", gotAI, wantNonHK)
+		}
+		if strings.Join(gotTT, ",") != strings.Join(wantNonHK, ",") {
+			t.Fatalf("TikTok proxies = %v, want %v", gotTT, wantNonHK)
+		}
+
+		wantAllSA := []string{"HK-S-1", "MO-S-2", "US-S-2", "RU-S-3", "香港-无国家代码", "TW-S-8", "CN-A-5", "DEMO-JP-01", "直连-香港01", "US-A-18"}
+		gotAllSA := extractGroupProxies(t, data, "全部纯净SA")
+		if strings.Join(gotAllSA, ",") != strings.Join(wantAllSA, ",") {
+			t.Fatalf("全部纯净SA proxies = %v, want %v", gotAllSA, wantAllSA)
+		}
+
+		// 验证 Mihomo 内核原生解析 100% 通过
+		loadClashWithMihomo(t, data)
+	})
+
+	t.Run("empty SA falls back to 🚩 节点选择 when present", func(t *testing.T) {
+		templatePath := filepath.Join(dir, "purity_fallback_select.yaml")
+		template := `proxy-groups:
+  - name: 🚩 节点选择
+    type: select
+    proxies:
+      - __ALL_PROXIES__
+  - name: 💬 AI&谷歌 (建议手动固定)
+    type: select
+    proxies:
+      - __PURITY_SA_NON_HK__
+  - name: TikTok
+    type: select
+    proxies:
+      - __PURITY_SA_NON_HK__
+`
+		if err := os.WriteFile(templatePath, []byte(template), 0o600); err != nil {
+			t.Fatalf("写入模板失败: %v", err)
+		}
+
+		urls := []Urls{
+			{Url: ssLink("2.2.2.1", "US-B-30"), PurityTier: "B", PurityScore: 30, LinkCountry: "US", QualityStatus: "success"},
+			{Url: ssLink("2.2.2.2", "HK-S-3"), PurityTier: "S", PurityScore: 3, LinkCountry: "HK", QualityStatus: "success"},
+		}
+		data, err := EncodeClash(urls, OutputConfig{Clash: templatePath, Udp: true, Cert: true})
+		if err != nil {
+			t.Fatalf("EncodeClash 失败: %v", err)
+		}
+		gotAI := extractGroupProxies(t, data, "💬 AI&谷歌 (建议手动固定)")
+		gotTT := extractGroupProxies(t, data, "TikTok")
+		if len(gotAI) != 1 || gotAI[0] != "🚩 节点选择" {
+			t.Fatalf("AI&谷歌 fallback = %v, want [🚩 节点选择]", gotAI)
+		}
+		if len(gotTT) != 1 || gotTT[0] != "🚩 节点选择" {
+			t.Fatalf("TikTok fallback = %v, want [🚩 节点选择]", gotTT)
+		}
+		loadClashWithMihomo(t, data)
+	})
+
+	t.Run("empty SA falls back to DIRECT without select group and REJECT when all skipped", func(t *testing.T) {
+		templatePath := filepath.Join(dir, "purity_fallback_direct.yaml")
+		template := `proxy-groups:
+  - name: 💬 AI&谷歌 (建议手动固定)
+    type: select
+    proxies:
+      - __PURITY_SA_NON_HK__
+`
+		if err := os.WriteFile(templatePath, []byte(template), 0o600); err != nil {
+			t.Fatalf("写入模板失败: %v", err)
+		}
+
+		// 正常 B 档节点存在但无 S/A -> DIRECT
+		dataDirect, err := EncodeClash([]Urls{
+			{Url: ssLink("3.3.3.1", "US-B-40"), PurityTier: "B", PurityScore: 40, LinkCountry: "US", QualityStatus: "success"},
+		}, OutputConfig{Clash: templatePath, Udp: true, Cert: true})
+		if err != nil {
+			t.Fatalf("EncodeClash DIRECT fallback 失败: %v", err)
+		}
+		gotDirect := extractGroupProxies(t, dataDirect, "💬 AI&谷歌 (建议手动固定)")
+		if len(gotDirect) != 1 || gotDirect[0] != "DIRECT" {
+			t.Fatalf("fallback without select group = %v, want [DIRECT]", gotDirect)
+		}
+		loadClashWithMihomo(t, dataDirect)
+
+		// 所有节点均因非法 SNI 被过滤且无 🚩 节点选择 -> REJECT
+		dataReject, err := EncodeClash([]Urls{
+			{Url: "trojan://pass@3.3.3.2:443?sni=https://bad.example.com#Bad-S", PurityTier: "S", PurityScore: 2, LinkCountry: "US", QualityStatus: "success"},
+		}, OutputConfig{Clash: templatePath, Udp: true, Cert: true})
+		if err != nil {
+			t.Fatalf("EncodeClash REJECT fallback 失败: %v", err)
+		}
+		gotReject := extractGroupProxies(t, dataReject, "💬 AI&谷歌 (建议手动固定)")
+		if len(gotReject) != 1 || gotReject[0] != "REJECT" {
+			t.Fatalf("fallback when all skipped = %v, want [REJECT]", gotReject)
+		}
+		loadClashWithMihomo(t, dataReject)
+	})
+}

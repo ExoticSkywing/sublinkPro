@@ -1016,6 +1016,10 @@ func buildPreparedMihomoYAML(c *gin.Context, prepared preparedClientResponse) (m
 				urls = append(urls, protocol.Urls{
 					Url:             renamedLink,
 					DialerProxyName: dialerProxy,
+					PurityTier:      v.PurityTier,
+					PurityScore:     v.PurityScore,
+					LinkCountry:     v.LinkCountry,
+					QualityStatus:   v.QualityStatus,
 				})
 			}
 			continue
@@ -1034,6 +1038,7 @@ func buildPreparedMihomoYAML(c *gin.Context, prepared preparedClientResponse) (m
 				urls = append(urls, protocol.Urls{
 					Url:             link,
 					DialerProxyName: dialerProxy,
+					PurityScore:     -1,
 				})
 			}
 		// 默认
@@ -1046,6 +1051,10 @@ func buildPreparedMihomoYAML(c *gin.Context, prepared preparedClientResponse) (m
 				Url:             nodeLink,
 				DialerProxyName: dialerProxy,
 				ClashExtra:      clashExtra,
+				PurityTier:      v.PurityTier,
+				PurityScore:     v.PurityScore,
+				LinkCountry:     v.LinkCountry,
+				QualityStatus:   v.QualityStatus,
 			})
 		}
 	}

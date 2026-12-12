@@ -2606,6 +2606,8 @@
         "tagsDesc": "All tags (pipe separated)",
         "tagGroup": "Tag group",
         "tagGroupDesc": "Tags in the specified tag group (click to select a tag group)",
+        "purityLabel": "Purity Label",
+        "purityLabelDesc": "Outputs Residential/Native for S/A tier nodes only; empty for other tiers",
         "purityTier": "Purity tier",
         "purityTierDesc": "5-tier multi-source IP purity grade (S/A/B/C/D)",
         "purityScore": "Purity score",
@@ -3378,6 +3380,7 @@
         "varTags": "All tags (pipe separated)",
         "varTagGroup": "Tags in specific tag group (e.g. $TagGroup(Name))",
         "preview": "Preview:",
+        "varPurityLabel": "Purity quality label (outputs Residential/Native for S/A tiers only; empty otherwise)",
         "varPurityTier": "Multi-source IP purity tier (S / A / B / C / D)",
         "varPurityScore": "Multi-source IP purity composite score (0-100, lower is cleaner)"
       },
