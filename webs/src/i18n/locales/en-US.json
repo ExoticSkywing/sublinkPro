@@ -3524,7 +3524,8 @@
       "actions": "Actions",
       "useProxy": "Use proxy to download remote rules",
       "proxyNode": "Proxy node",
-      "includeAll": "Use Include-All mode"
+      "includeAll": "Use Include-All mode",
+      "syncRuleBase": "Sync remote base template (clash_rule_base)"
     },
     "placeholders": {
       "filename": "For example: clash.yaml",
@@ -3535,7 +3536,8 @@
       "ruleSource": "Enter a remote ACL rule configuration URL. Rules are loaded dynamically when generating subscriptions.",
       "proxyNode": "Select any existing node or manually enter an external proxy link. Leave blank for automatic best-node selection.",
       "includeAllOn": "• Enabled: more compact configuration, using client include-all to match nodes automatically. System sorting is not followed.",
-      "includeAllOff": "• Disabled (recommended): the system inserts nodes in order and follows system sorting and filtering rules."
+      "includeAllOff": "• Disabled (recommended): the system inserts nodes in order and follows system sorting and filtering rules.",
+      "syncRuleBase": "• When enabled, rule generation/conversion automatically fetches clash_rule_base= from the INI to replace the base configuration header before merging proxy groups and rules (off by default, Clash only)."
     },
     "dialog": {
       "addTitle": "Add Template",
@@ -3932,14 +3934,31 @@
       "usageGuide": "Usage guide",
       "fullscreen": "Fullscreen",
       "exitFullscreen": "Exit fullscreen",
-      "continueDelete": "Continue deleting"
+      "continueDelete": "Continue deleting",
+      "syncNow": "Sync now",
+      "syncing": "Syncing..."
     },
     "fields": {
       "name": "Name",
       "version": "Version",
+      "remoteSync": "Remote sync",
+      "sourceUrl": "Remote script URL",
+      "useProxy": "Use proxy to download remote script",
+      "proxyNode": "Proxy node",
       "createdAt": "Created at",
       "updatedAt": "Updated at",
       "actions": "Actions"
+    },
+    "helpers": {
+      "sourceUrlCreate": "Optional. Enter a remote JS URL; clear the editor content before saving to auto-pull, or click Sync now after saving.",
+      "sourceUrlEdit": "Optional. Click Sync now anytime to fetch the remote script; network failures or JS syntax errors preserve the existing script."
+    },
+    "sync": {
+      "sectionTitle": "Remote Sync Source (Optional)",
+      "statusSuccess": "Synced",
+      "statusFailed": "Sync failed",
+      "statusPending": "Not synced",
+      "lastSyncAt": "Last synced"
     },
     "dialog": {
       "addTitle": "Add Script",
@@ -3962,7 +3981,12 @@
       "updateSuccess": "Updated successfully",
       "updateFailed": "Update failed",
       "createSuccess": "Created successfully",
-      "createFailed": "Create failed"
+      "createFailed": "Create failed",
+      "sourceUrlRequired": "Please enter a remote script URL first",
+      "syncSuccess": "Remote script synced successfully",
+      "syncFailed": "Failed to sync remote script",
+      "createAndSyncSuccess": "Script created and synced successfully",
+      "createSyncFailed": "Script created, but initial remote sync failed: {{message}}"
     },
     "template": {
       "modifyNodes": "Modify node list",

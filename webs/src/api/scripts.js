@@ -45,3 +45,12 @@ export function getScriptUsage(params) {
     params
   });
 }
+
+// 从远程 URL 立即拉取同步脚本内容
+export function syncScript(id) {
+  return request({
+    url: '/v1/script/sync',
+    method: 'post',
+    data: { id }
+  });
+}

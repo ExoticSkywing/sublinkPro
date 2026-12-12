@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 	"sort"
 	"strings"
@@ -141,13 +140,14 @@ func previewSavedSubscription(subID int) (*models.PreviewResult, error) {
 	}
 
 	return &models.PreviewResult{
-		Nodes:         previewNodes,
-		TotalCount:    totalCount,
-		FilteredCount: filteredCount,
-		UsageUpload:   upload,
-		UsageDownload: download,
-		UsageTotal:    total,
-		UsageExpire:   expire,
+		Nodes:          previewNodes,
+		TotalCount:     totalCount,
+		FilteredCount:  filteredCount,
+		UsageUpload:    upload,
+		UsageDownload:  download,
+		UsageTotal:     total,
+		UsageExpire:    expire,
+		ScriptWarnings: sub.ScriptWarnings,
 	}, nil
 }
 
@@ -191,46 +191,73 @@ func previewFormSubscription(req PreviewRequest) (*models.PreviewResult, error) 
 	// 使用与 GetSub 相同的混合排序逻辑构建节点列表
 	allNodes := buildNodesWithMixedSort(req)
 	totalCount := len(allNodes)
+	tempSub.Nodes = allNodes
 
-	// 应用脚本处理（filterNode 脚本）
-	if len(req.Scripts) > 0 && len(allNodes) > 0 {
-		for _, scriptID := range req.Scripts {
-			var script models.Script
-			if err := database.DB.Where("id = ?", scriptID).First(&script).Error; err != nil {
-				continue // 跳过不存在的脚本
+	// 计算用量信息（与 PreviewSub 一致，基于过滤前节点关联机场）
+	upload, download, total, expire := tempSub.CalculateUsageInfo()
+
+	// 严格对齐生产 GetSub 管线顺序：先执行过滤规则（ApplyFilters），再执行节点过滤脚本（filterNode）
+	filteredNodes := tempSub.ApplyFilters(allNodes)
+
+	var scriptWarnings []string
+	if len(req.Scripts) > 0 && len(filteredNodes) > 0 {
+		scriptsWithSort := make([]models.ScriptWithSort, 0, len(req.Scripts))
+		for idx, scriptID := range req.Scripts {
+			script, err := models.GetScriptByID(scriptID)
+			if err != nil || script == nil {
+				if database.DB == nil {
+					continue
+				}
+				var dbScript models.Script
+				if err := database.DB.Where("id = ?", scriptID).First(&dbScript).Error; err != nil {
+					continue
+				}
+				script = &dbScript
 			}
-
-			nodesJSON, err := json.Marshal(allNodes)
-			if err != nil {
-				continue
-			}
-
-			resultJSON, err := utils.RunNodeFilterScript(script.Content, nodesJSON, "preview")
-			if err != nil {
-				continue
-			}
-
-			var processedNodes []models.Node
-			if err := json.Unmarshal(resultJSON, &processedNodes); err != nil {
-				continue
-			}
-
-			allNodes = processedNodes
+			scriptsWithSort = append(scriptsWithSort, models.ScriptWithSort{
+				Script: *script,
+				Sort:   idx,
+			})
+		}
+		if len(scriptsWithSort) > 0 {
+			filteredNodes, scriptWarnings = tempSub.ApplyNodeFilterScriptsWithWarnings(filteredNodes, scriptsWithSort, "preview")
 		}
 	}
 
-	tempSub.Nodes = allNodes
+	tempSub.Nodes = filteredNodes
+	tempSub.ScriptWarnings = scriptWarnings
 
-	// 调用 PreviewSub 方法获取预览结果（包含过滤和重命名）
-	result, err := tempSub.PreviewSub()
-	if err != nil {
-		return nil, err
+	filteredCount := len(filteredNodes)
+	previewNodes := make([]models.PreviewNode, 0, filteredCount)
+	nodeNamePlan := models.BuildNodeNamePlan(filteredNodes, tempSub.NodeNamePreprocess, tempSub.NodeNameRule, utils.GetProtocolFromLink)
+
+	for idx, node := range filteredNodes {
+		previewName := node.EffectiveName()
+		previewLink := node.Link
+		if tempSub.NodeNameRule != "" {
+			previewName = nodeNamePlan.NodeNameAt(idx, node.ID)
+			previewLink = utils.RenameNodeLink(node.Link, previewName)
+		}
+		previewNodes = append(previewNodes, models.PreviewNode{
+			Node:         node,
+			OriginalName: node.LinkName,
+			PreviewName:  previewName,
+			PreviewLink:  previewLink,
+			Protocol:     utils.GetProtocolFromLink(node.Link),
+			CountryFlag:  utils.ISOToFlag(node.LinkCountry),
+		})
 	}
 
-	// 更新原始节点数
-	result.TotalCount = totalCount
-
-	return result, nil
+	return &models.PreviewResult{
+		Nodes:          previewNodes,
+		TotalCount:     totalCount,
+		FilteredCount:  filteredCount,
+		UsageUpload:    upload,
+		UsageDownload:  download,
+		UsageTotal:     total,
+		UsageExpire:    expire,
+		ScriptWarnings: scriptWarnings,
+	}, nil
 }
 
 // buildNodesWithMixedSort 使用与 GetSub 相同的混合排序逻辑构建节点列表

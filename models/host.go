@@ -48,6 +48,7 @@ func RegisterHostChangeCallback(callback func()) {
 
 // notifyHostChanged 通知所有注册的回调函数
 func notifyHostChanged() {
+	cache.BumpSubscriptionRenderVersion()
 	hostChangeCallbackMu.RLock()
 	callbacks := make([]func(), len(hostChangeCallbacks))
 	copy(callbacks, hostChangeCallbacks)

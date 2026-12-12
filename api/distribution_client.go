@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"sublink/node/protocol"
 	"sublink/services/distribution"
 	"sublink/services/geoip"
+	"sublink/services/subcache"
 	"sublink/utils"
 
 	"github.com/gin-gonic/gin"
@@ -39,6 +41,11 @@ const (
 	distributionIntervalPaidHours   = 12
 	distributionIntervalFreeHours   = 6
 	distributionIntervalNoticeHours = 2
+)
+
+var (
+	errDistributionResourcesUnavailable = errors.New("distribution resources unavailable")
+	errDistributionGenerationFailed     = errors.New("distribution generation failed")
 )
 
 type distributionCredRateEvent struct {
@@ -585,24 +592,20 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 		keepQuota = distributionNotice(c, cfg, client, decision.Credential.Name, distributionDecisionMessage(result, city, cfg), result == "expired", &noticeCred, parsedToken)
 		return
 	}
-	prepared, ok := distributionPrepared(c, client, decision.Credential.SubscriptionID)
-	if !ok {
+	sub := models.Subcription{ID: decision.Credential.SubscriptionID}
+	if err := sub.Find(); err != nil ||
+		(sub.IPBlacklist != "" && utils.IsIpInCidr(c.ClientIP(), sub.IPBlacklist)) ||
+		(sub.IPWhitelist != "" && !utils.IsIpInCidr(c.ClientIP(), sub.IPWhitelist)) {
 		c.String(http.StatusServiceUnavailable, "Subscription resources unavailable")
 		return
 	}
 	intervalHours := distributionUpdateIntervalHours(decision.Credential, now)
-	prepared.Subscription.UpdateInterval = intervalHours
-	if cfg.ExposeExpiry {
-		prepared.Subscription.RefreshUsageOnRequest = false
-	}
-	setDistributionName(&prepared, decision.Credential.Name)
-	buffer := renderDistribution(c, prepared)
-	if buffer.failed || buffer.status != http.StatusOK || !validDistributionOutput(buffer.body.Bytes(), client) {
-		c.String(http.StatusServiceUnavailable, "Subscription generation failed; please retry")
-		return
-	}
-	body, err := distributionBodyPolicyWithInterval(c, buffer.body.Bytes(), client, cfg, intervalHours)
-	if err != nil {
+	entry, renderErr := renderDistributionCached(c.Request.Context(), c, sub, client, cfg, intervalHours)
+	if renderErr != nil {
+		if errors.Is(renderErr, errDistributionResourcesUnavailable) {
+			c.String(http.StatusServiceUnavailable, "Subscription resources unavailable")
+			return
+		}
 		c.String(http.StatusServiceUnavailable, "Subscription generation failed; please retry")
 		return
 	}
@@ -618,17 +621,24 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 		return
 	}
 	if finalInterval := distributionUpdateIntervalHours(decision.Credential, now); finalInterval != intervalHours {
-		updatedBody, policyErr := distributionBodyPolicyWithInterval(c, buffer.body.Bytes(), client, cfg, finalInterval)
-		if policyErr == nil {
-			body = updatedBody
-			intervalHours = finalInterval
+		intervalHours = finalInterval
+		if client == "surge" || client == "surfboard" {
+			if updatedEntry, updateErr := renderDistributionCached(c.Request.Context(), c, sub, client, cfg, finalInterval); updateErr == nil {
+				entry = updatedEntry
+			}
 		}
 	}
-	for key, values := range buffer.headers {
-		for _, value := range values {
-			c.Writer.Header().Add(key, value)
-		}
+	contentType := entry.ContentType
+	if contentType == "" {
+		contentType = subscriptionDefaultContentType(client)
 	}
+	c.Header("Content-Type", contentType)
+	profileName := strings.TrimSpace(decision.Credential.Name)
+	if profileName == "" {
+		profileName = "订阅"
+	}
+	c.Header("profile-title", "base64:"+base64.StdEncoding.EncodeToString([]byte(profileName)))
+	c.Header("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": profileName + subscriptionFilenameExt(client)}))
 	c.Header("Cache-Control", "no-store, private")
 	c.Header("Referrer-Policy", "no-referrer")
 	c.Header("profile-update-interval", strconv.Itoa(intervalHours))
@@ -638,22 +648,89 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 		if userinfo := distributionExpiryUserinfo(decision.Credential); userinfo != "" {
 			c.Header("subscription-userinfo", userinfo)
 		}
-	} else if prepared.Subscription.RefreshUsageOnRequest {
+	} else if sub.RefreshUsageOnRequest {
 		// Traffic follows the resource pool; expiry belongs to this recipient,
 		// not the airport. Never recreate a header when usage display is off.
-		usage := regexp.MustCompile(`(?:^|;\s*)expire=\d+`).ReplaceAllString(c.Writer.Header().Get("subscription-userinfo"), "")
+		liveUsage := computeLiveSubscriptionUsageHeader(sub, client)
+		usage := regexp.MustCompile(`(?:^|;\s*)expire=\d+`).ReplaceAllString(liveUsage, "")
 		if !decision.Credential.Permanent && decision.Credential.ExpiresAt != nil {
 			usage += "; expire=" + strconv.FormatInt(decision.Credential.ExpiresAt.Unix(), 10)
 		}
 		c.Header("subscription-userinfo", strings.Trim(usage, "; "))
+	} else {
+		c.Writer.Header().Del("subscription-userinfo")
 	}
 	if decision.Emergency {
 		result = "emergency_allowed"
 	} else {
 		result = "allowed"
 	}
-	_, _ = c.Writer.Write(body)
+	_, _ = subcache.WriteBytes(c.Writer, c.Request, entry)
 	keepQuota = true
+}
+
+func distributionSurgeOrigin(c *gin.Context, cfg distribution.Settings) string {
+	if cfg.Domain != "" {
+		return "https://" + cfg.Domain
+	}
+	if c != nil && c.Request != nil {
+		return "https://" + c.Request.Host
+	}
+	return ""
+}
+
+func buildDistributionCacheKey(c *gin.Context, sub models.Subcription, client string, cfg distribution.Settings, intervalHours int) subcache.Key {
+	extraParts := []string{
+		"domain=" + cfg.Domain,
+		"portal=" + cfg.PortalURL,
+	}
+	if (client == "surge" || client == "surfboard") && c != nil && c.Request != nil {
+		extraParts = append(extraParts,
+			"surge="+distributionSurgeOrigin(c, cfg)+c.Request.URL.RequestURI(),
+			"iv="+strconv.Itoa(intervalHours),
+		)
+	}
+	if isConvertedClientType(client) {
+		extraParts = append(extraParts, "substore="+subStoreCacheSig())
+	}
+	return subcache.Key{
+		Namespace:   fmt.Sprintf("dist:%d", sub.ID),
+		SubID:       sub.ID,
+		ClientType:  client,
+		TemplateSig: templateSigForConfig(sub.Config, client),
+		Extra:       strings.Join(extraParts, "|"),
+	}
+}
+
+func renderDistributionCached(ctx context.Context, c *gin.Context, sub models.Subcription, client string, cfg distribution.Settings, intervalHours int) (*subcache.Entry, error) {
+	key := buildDistributionCacheKey(c, sub, client, cfg, intervalHours)
+	entry, _, err := subcache.GetOrRender(ctx, key, func(renderCtx context.Context) (subcache.RenderResult, error) {
+		prepared, ok := distributionPrepared(c, client, sub.ID)
+		if !ok {
+			return subcache.RenderResult{}, errDistributionResourcesUnavailable
+		}
+		recordSubscriptionAirportIDs(sub.ID, prepared.Subscription.Nodes)
+		prepared.Subscription.UpdateInterval = intervalHours
+		prepared.Subscription.RefreshUsageOnRequest = false
+		setDistributionName(&prepared, sub.Name)
+
+		renderRes, err := renderPreparedToCacheResult(renderCtx, c, prepared)
+		if err != nil || !validDistributionOutput(renderRes.Body, client) {
+			return subcache.RenderResult{}, errDistributionGenerationFailed
+		}
+		body, policyErr := distributionBodyPolicyWithInterval(c, renderRes.Body, client, cfg, intervalHours)
+		if policyErr != nil {
+			return subcache.RenderResult{}, errDistributionGenerationFailed
+		}
+		if (client == "clash" || client == "mihomo") && cfg.Domain != "" {
+			body = []byte(readableClashYAML(body))
+		}
+		return subcache.RenderResult{
+			ContentType: renderRes.ContentType,
+			Body:        body,
+		}, nil
+	})
+	return entry, err
 }
 
 func validDistributionOutput(body []byte, client string) bool {

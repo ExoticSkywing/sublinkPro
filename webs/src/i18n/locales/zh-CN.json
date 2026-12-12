@@ -3522,7 +3522,8 @@
       "actions": "操作",
       "useProxy": "使用代理下载远程规则",
       "proxyNode": "代理节点",
-      "includeAll": "使用 Include-All 模式"
+      "includeAll": "使用 Include-All 模式",
+      "syncRuleBase": "同步远程基础模板（clash_rule_base）"
     },
     "placeholders": {
       "filename": "例如: clash.yaml",
@@ -3533,7 +3534,8 @@
       "ruleSource": "可填写远程 ACL 规则配置地址，生成订阅时会动态加载规则",
       "proxyNode": "可选择任意现有节点，也可手动输入外部代理链接；留空时系统会自动选择最佳节点。",
       "includeAllOn": "• 开启：配置更精简，使用客户端 include-all 自动匹配节点，不遵循系统排序",
-      "includeAllOff": "• 关闭（推荐）：由系统按顺序插入节点，遵循系统排序和过滤规则"
+      "includeAllOff": "• 关闭（推荐）：由系统按顺序插入节点，遵循系统排序和过滤规则",
+      "syncRuleBase": "• 开启后，点击规则生成/转换时会自动拉取 INI 中的 clash_rule_base= 替换基础配置头部，再合并策略组与规则（默认关闭，仅 Clash 生效）"
     },
     "dialog": {
       "addTitle": "添加模板",
@@ -3930,14 +3932,31 @@
       "usageGuide": "使用说明",
       "fullscreen": "全屏",
       "exitFullscreen": "退出全屏",
-      "continueDelete": "继续删除"
+      "continueDelete": "继续删除",
+      "syncNow": "立即拉取同步",
+      "syncing": "同步中..."
     },
     "fields": {
       "name": "名称",
       "version": "版本",
+      "remoteSync": "远程同步",
+      "sourceUrl": "远程脚本 URL",
+      "useProxy": "使用代理下载远程脚本",
+      "proxyNode": "代理节点",
       "createdAt": "创建时间",
       "updatedAt": "更新时间",
       "actions": "操作"
+    },
+    "helpers": {
+      "sourceUrlCreate": "可选；填入远程 JS 链接后，清空编辑器内容并保存将自动拉取，也可保存后手动点击「立即拉取同步」",
+      "sourceUrlEdit": "可选；填入远程 JS 链接后可随时点击「立即拉取同步」，拉取失败或 JS 语法校验不通过将保留原脚本"
+    },
+    "sync": {
+      "sectionTitle": "远程同步来源（可选）",
+      "statusSuccess": "已同步",
+      "statusFailed": "同步失败",
+      "statusPending": "未同步",
+      "lastSyncAt": "最近同步"
     },
     "dialog": {
       "addTitle": "添加脚本",
@@ -3960,7 +3979,12 @@
       "updateSuccess": "更新成功",
       "updateFailed": "更新失败",
       "createSuccess": "创建成功",
-      "createFailed": "创建失败"
+      "createFailed": "创建失败",
+      "sourceUrlRequired": "请先填写远程脚本 URL",
+      "syncSuccess": "远程脚本同步成功",
+      "syncFailed": "远程脚本同步失败",
+      "createAndSyncSuccess": "脚本创建并同步成功",
+      "createSyncFailed": "脚本已创建，但首次远程同步失败：{{message}}"
     },
     "template": {
       "modifyNodes": "修改节点列表",

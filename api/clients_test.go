@@ -18,6 +18,7 @@ import (
 	"sublink/internal/testutil"
 	"sublink/models"
 	"sublink/node/protocol"
+	"sublink/services/subcache"
 	"sublink/utils"
 
 	"github.com/gin-gonic/gin"
@@ -87,10 +88,14 @@ func setupClientsAPITestDB(t *testing.T) {
 	if err := models.InitSettingCache(); err != nil {
 		t.Fatalf("init setting cache: %v", err)
 	}
+	subcache.ResetForTest()
+	resetSubscriptionAirportIDsCacheForTest()
 
 	t.Cleanup(func() {
 		// 等待在飞的异步访问统计写入完成，避免其在拆库后解引用 nil 的 database.DB。
 		models.WaitForPendingAccessRecords()
+		subcache.ResetForTest()
+		resetSubscriptionAirportIDsCacheForTest()
 		testGetClientAfterResolveSubscriptionNameHook = oldHook
 		database.DB = oldDB
 		database.Dialect = oldDialect

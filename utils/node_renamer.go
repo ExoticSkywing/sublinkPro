@@ -5,8 +5,12 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"sublink/constants"
+
+	regexp2 "github.com/dlclark/regexp2/v2"
 )
 
 // TagGroupTagsFn 标签组标签查询函数类型
@@ -214,6 +218,183 @@ func FormatDelayIcon(delay int, delayStatus string) string {
 	return "⛔️"
 }
 
+const (
+	nodeRenamerRuleCacheMax  = 256
+	nodeRenamerMaxCacheBytes = 64 * 1024
+)
+
+// NodeRenamerMatchTimeout 控制节点预处理与名称过滤正则的 ReDoS 防护匹配超时（默认 200ms）。
+var NodeRenamerMatchTimeout = 200 * time.Millisecond
+
+type compiledPreprocessRule struct {
+	isRegex     bool
+	pattern     string
+	replacement string
+	re          *regexp2.Regexp
+}
+
+type compiledNodeNameFilterRule struct {
+	isRegex bool
+	pattern string
+	re      *regexp2.Regexp
+}
+
+type compiledNodeNameFilterSet struct {
+	hasActive bool
+	rules     []compiledNodeNameFilterRule
+}
+
+type boundedRuleCache[V any] struct {
+	mu      sync.RWMutex
+	entries map[string]V
+	order   []string
+}
+
+func newBoundedRuleCache[V any]() *boundedRuleCache[V] {
+	return &boundedRuleCache[V]{
+		entries: make(map[string]V, 32),
+	}
+}
+
+func (c *boundedRuleCache[V]) get(key string) (V, bool) {
+	c.mu.RLock()
+	val, ok := c.entries[key]
+	c.mu.RUnlock()
+	return val, ok
+}
+
+func (c *boundedRuleCache[V]) put(key string, val V) {
+	if len(key) > nodeRenamerMaxCacheBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.entries[key]; exists {
+		c.entries[key] = val
+		return
+	}
+	if len(c.entries) >= nodeRenamerRuleCacheMax && len(c.order) > 0 {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		delete(c.entries, oldest)
+	}
+	c.entries[key] = val
+	c.order = append(c.order, key)
+}
+
+func (c *boundedRuleCache[V]) reset() {
+	c.mu.Lock()
+	c.entries = make(map[string]V, 32)
+	c.order = nil
+	c.mu.Unlock()
+}
+
+var (
+	preprocessRuleCache     = newBoundedRuleCache[[]compiledPreprocessRule]()
+	nodeNameFilterRuleCache = newBoundedRuleCache[compiledNodeNameFilterSet]()
+)
+
+// ResetNodeRenamerCacheForTest 清空节点预处理与名称过滤预编译规则缓存（仅用于测试隔离）。
+func ResetNodeRenamerCacheForTest() {
+	preprocessRuleCache.reset()
+	nodeNameFilterRuleCache.reset()
+}
+
+func compileNodeRenamerRegex(pattern string) (*regexp2.Regexp, error) {
+	re, err := regexp2.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	timeout := NodeRenamerMatchTimeout
+	if timeout <= 0 {
+		timeout = 200 * time.Millisecond
+	}
+	re.MatchTimeout = timeout
+	return re, nil
+}
+
+func getCompiledPreprocessRules(rulesJSON string) []compiledPreprocessRule {
+	if cached, ok := preprocessRuleCache.get(rulesJSON); ok {
+		return cached
+	}
+
+	var rawRules []PreprocessRule
+	if err := json.Unmarshal([]byte(rulesJSON), &rawRules); err != nil {
+		preprocessRuleCache.put(rulesJSON, nil)
+		return nil
+	}
+
+	compiled := make([]compiledPreprocessRule, 0, len(rawRules))
+	for _, rule := range rawRules {
+		if !rule.Enabled || rule.Pattern == "" {
+			continue
+		}
+		if rule.MatchMode == "regex" {
+			re, err := compileNodeRenamerRegex(rule.Pattern)
+			if err != nil {
+				continue // 跳过无效的正则表达式
+			}
+			compiled = append(compiled, compiledPreprocessRule{
+				isRegex:     true,
+				pattern:     rule.Pattern,
+				replacement: rule.Replacement,
+				re:          re,
+			})
+		} else {
+			compiled = append(compiled, compiledPreprocessRule{
+				isRegex:     false,
+				pattern:     rule.Pattern,
+				replacement: rule.Replacement,
+			})
+		}
+	}
+
+	preprocessRuleCache.put(rulesJSON, compiled)
+	return compiled
+}
+
+func getCompiledNodeNameFilterRules(rulesJSON string) compiledNodeNameFilterSet {
+	if cached, ok := nodeNameFilterRuleCache.get(rulesJSON); ok {
+		return cached
+	}
+
+	var rawRules []NodeNameFilterRule
+	if err := json.Unmarshal([]byte(rulesJSON), &rawRules); err != nil {
+		empty := compiledNodeNameFilterSet{}
+		nodeNameFilterRuleCache.put(rulesJSON, empty)
+		return empty
+	}
+
+	set := compiledNodeNameFilterSet{
+		rules: make([]compiledNodeNameFilterRule, 0, len(rawRules)),
+	}
+	for _, rule := range rawRules {
+		if !rule.Enabled || rule.Pattern == "" {
+			continue
+		}
+		set.hasActive = true
+		if rule.MatchMode == "regex" {
+			re, err := compileNodeRenamerRegex(rule.Pattern)
+			if err != nil {
+				continue // 跳过无效的正则表达式
+			}
+			set.rules = append(set.rules, compiledNodeNameFilterRule{
+				isRegex: true,
+				pattern: rule.Pattern,
+				re:      re,
+			})
+		} else {
+			set.rules = append(set.rules, compiledNodeNameFilterRule{
+				isRegex: false,
+				pattern: rule.Pattern,
+			})
+		}
+	}
+
+	nodeNameFilterRuleCache.put(rulesJSON, set)
+	return set
+}
+
 // PreprocessRule 原名预处理规则结构体
 type PreprocessRule struct {
 	MatchMode   string `json:"matchMode"`   // 匹配模式: "text" 或 "regex"
@@ -231,27 +412,22 @@ func PreprocessNodeName(rulesJSON string, linkName string) string {
 		return linkName
 	}
 
-	var rules []PreprocessRule
-	if err := json.Unmarshal([]byte(rulesJSON), &rules); err != nil {
+	rules := getCompiledPreprocessRules(rulesJSON)
+	if len(rules) == 0 {
 		return linkName
 	}
 
 	result := linkName
 	for _, rule := range rules {
-		if !rule.Enabled || rule.Pattern == "" {
-			continue
-		}
-
-		if rule.MatchMode == "regex" {
-			// 正则表达式匹配
-			re, err := regexp.Compile(rule.Pattern)
+		if rule.isRegex {
+			replaced, err := rule.re.Replace(result, rule.replacement, -1, -1)
 			if err != nil {
-				continue // 跳过无效的正则表达式
+				Warn("节点原名正则预处理超时或失败 pattern=%q: %v", rule.pattern, err)
+				continue
 			}
-			result = re.ReplaceAllString(result, rule.Replacement)
+			result = replaced
 		} else {
-			// 纯文本匹配 (默认)
-			result = strings.ReplaceAll(result, rule.Pattern, rule.Replacement)
+			result = strings.ReplaceAll(result, rule.pattern, rule.replacement)
 		}
 	}
 
@@ -274,30 +450,19 @@ func MatchesNodeNameFilter(rulesJSON string, nodeName string) bool {
 		return false
 	}
 
-	var rules []NodeNameFilterRule
-	if err := json.Unmarshal([]byte(rulesJSON), &rules); err != nil {
-		return false
-	}
-
-	for _, rule := range rules {
-		if !rule.Enabled || rule.Pattern == "" {
-			continue
-		}
-
-		if rule.MatchMode == "regex" {
-			// 正则表达式匹配
-			re, err := regexp.Compile(rule.Pattern)
+	set := getCompiledNodeNameFilterRules(rulesJSON)
+	for _, rule := range set.rules {
+		if rule.isRegex {
+			matched, err := rule.re.MatchString(nodeName)
 			if err != nil {
-				continue // 跳过无效的正则表达式
+				Warn("节点名称正则过滤超时或失败 pattern=%q: %v", rule.pattern, err)
+				continue
 			}
-			if re.MatchString(nodeName) {
+			if matched {
 				return true
 			}
-		} else {
-			// 纯文本匹配 (默认) - 检查是否包含关键字
-			if strings.Contains(nodeName, rule.Pattern) {
-				return true
-			}
+		} else if strings.Contains(nodeName, rule.pattern) {
+			return true
 		}
 	}
 
@@ -312,18 +477,7 @@ func HasActiveNodeNameFilter(rulesJSON string) bool {
 		return false
 	}
 
-	var rules []NodeNameFilterRule
-	if err := json.Unmarshal([]byte(rulesJSON), &rules); err != nil {
-		return false
-	}
-
-	for _, rule := range rules {
-		if rule.Enabled && rule.Pattern != "" {
-			return true
-		}
-	}
-
-	return false
+	return getCompiledNodeNameFilterRules(rulesJSON).hasActive
 }
 
 // ISOToFlag 将国家ISO代码转换为国旗emoji

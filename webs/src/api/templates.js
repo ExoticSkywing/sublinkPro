@@ -281,11 +281,14 @@ export function getACL4SSRPresets() {
   });
 }
 
-// 转换规则
+// 转换规则（支持 syncRuleBase 可选拉取 INI 中的 clash_rule_base）
 export function convertRules(data) {
   return request({
     url: '/v1/template/convert',
     method: 'post',
-    data
+    data: {
+      ...data,
+      ...(data?.syncRuleBase !== undefined ? { syncRuleBase: Boolean(data.syncRuleBase) } : {})
+    }
   });
 }

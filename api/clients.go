@@ -166,16 +166,7 @@ func GetClient(c *gin.Context) {
 	}
 
 	clientType := resolveSubscriptionClient(c)
-	prepared, ok := prepareClientResponse(c, clientType, strings.ToLower(token))
-	if !ok {
-		return
-	}
-	setResolvedSubscriptionName(c, prepared.SubName)
-	if testGetClientAfterResolveSubscriptionNameHook != nil {
-		testGetClientAfterResolveSubscriptionNameHook(c)
-	}
-	c.Set("shareID", prepared.ShareID)
-	dispatchPreparedClientResponse(c, prepared)
+	serveClientByToken(c, clientType, strings.ToLower(token), false)
 }
 
 // GetLegacyParaspaceClient 处理旧服务订阅路径: /paraspace/*action (兼容 /paraspace/:group/:token 等任意层级)
@@ -208,36 +199,101 @@ func GetLegacyParaspaceClient(c *gin.Context) {
 	c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
 	c.Header("Pragma", "no-cache")
 
-	tokenLower := strings.ToLower(token)
-	prepared, ok := prepareClientResponse(c, clientType, tokenLower)
-	if !ok {
+	serveClientByToken(c, clientType, strings.ToLower(token), true)
+}
+
+func evaluateDecoyDecision(c *gin.Context, originalSub models.Subcription, shareID int) *decoy.Decision {
+	ip := c.ClientIP()
+	ua := c.GetHeader("User-Agent")
+	currentLogCount := models.GetSubLogCount(originalSub.ID, shareID, ip)
+	decision, matched := decoy.Evaluate(decoy.EvalInput{
+		IP:              ip,
+		UA:              ua,
+		SubscriptionID:  originalSub.ID,
+		ShareID:         shareID,
+		CurrentLogCount: currentLogCount,
+	})
+	if !matched || decision == nil {
+		return nil
+	}
+	return decision
+}
+
+func serveClientByToken(c *gin.Context, clientType, tokenLower string, allowLegacyParaspaceFallback bool) {
+	share, err := models.GetSubscriptionShareByToken(tokenLower)
+	if err != nil {
 		// 关键容灾兜底：针对老系统公开过渡 Token (ck17dk3zy13x7rkn)，即便数据库记录不存在也兜底映射到 elexfree (ID: 1)
-		if strings.EqualFold(token, "ck17dk3zy13x7rkn") {
+		if allowLegacyParaspaceFallback && strings.EqualFold(tokenLower, "ck17dk3zy13x7rkn") {
 			var fallbackSub models.Subcription
 			fallbackSub.ID = 1
-			if err := fallbackSub.Find(); err == nil {
-				if p, matched := maybeBuildDecoyResponse(c, fallbackSub, clientType, 0); matched {
-					setResolvedSubscriptionName(c, p.SubName)
-					c.Set("shareID", p.ShareID)
-					dispatchPreparedClientResponse(c, p)
-					return
-				}
-				if p, okSub := buildPreparedResponseFromSubscription(fallbackSub, clientType, 0); okSub {
-					setResolvedSubscriptionName(c, p.SubName)
-					dispatchPreparedClientResponse(c, p)
-					return
-				}
+			if findErr := fallbackSub.Find(); findErr == nil {
+				decision := evaluateDecoyDecision(c, fallbackSub, 0)
+				serveCachedSubscriptionResponse(c, fallbackSub, clientType, 0, decision)
+				return
 			}
 		}
+		utils.Warn("无效的分享token: %s", tokenLower)
+		prepared := buildSyntheticFallbackResponse(clientType, "无效的分享链接")
+		setResolvedSubscriptionName(c, prepared.SubName)
+		if testGetClientAfterResolveSubscriptionNameHook != nil {
+			testGetClientAfterResolveSubscriptionNameHook(c)
+		}
+		c.Set("shareID", prepared.ShareID)
+		dispatchPreparedClientResponse(c, prepared)
 		return
 	}
 
-	setResolvedSubscriptionName(c, prepared.SubName)
-	if testGetClientAfterResolveSubscriptionNameHook != nil {
-		testGetClientAfterResolveSubscriptionNameHook(c)
+	if share.IsExpired() {
+		utils.Warn("分享链接已过期: %s", tokenLower)
+		var expiredSub models.Subcription
+		expiredSub.ID = share.SubscriptionID
+		if err := expiredSub.Find(); err != nil {
+			utils.Warn("过期分享关联订阅不存在: %d", share.SubscriptionID)
+			prepared := buildSyntheticFallbackResponse(clientType, "订阅不存在")
+			setResolvedSubscriptionName(c, prepared.SubName)
+			c.Set("shareID", prepared.ShareID)
+			dispatchPreparedClientResponse(c, prepared)
+			return
+		}
+		prepared, ok := buildPreparedExpiredShareResponse(expiredSub, clientType, "订阅已过期", share.ID)
+		if !ok {
+			return
+		}
+		setResolvedSubscriptionName(c, prepared.SubName)
+		c.Set("shareID", prepared.ShareID)
+		dispatchPreparedClientResponse(c, prepared)
+		return
 	}
-	c.Set("shareID", prepared.ShareID)
-	dispatchPreparedClientResponse(c, prepared)
+
+	var sub models.Subcription
+	sub.ID = share.SubscriptionID
+	if err := sub.Find(); err != nil {
+		utils.Warn("订阅不存在: %d", share.SubscriptionID)
+		prepared := buildSyntheticFallbackResponse(clientType, "订阅不存在")
+		setResolvedSubscriptionName(c, prepared.SubName)
+		c.Set("shareID", prepared.ShareID)
+		dispatchPreparedClientResponse(c, prepared)
+		return
+	}
+
+	// IP 黑白名单检查
+	if sub.IPBlacklist != "" && utils.IsIpInCidr(c.ClientIP(), sub.IPBlacklist) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"msg": "IP受限(IP已被加入黑名单)",
+		})
+		return
+	}
+	if sub.IPWhitelist != "" && !utils.IsIpInCidr(c.ClientIP(), sub.IPWhitelist) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"msg": "IP受限(您的IP不在允许访问列表)",
+		})
+		return
+	}
+
+	// 异步更新访问统计，避免订阅生成热路径等待数据库写入。
+	share.RecordAccessAsync()
+	decision := evaluateDecoyDecision(c, sub, share.ID)
+	serveCachedSubscriptionResponse(c, sub, clientType, share.ID, decision)
 }
 
 func prepareClientResponse(c *gin.Context, clientType, token string) (preparedClientResponse, bool) {

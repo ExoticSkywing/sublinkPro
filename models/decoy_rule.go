@@ -416,6 +416,7 @@ func (r *DecoyRule) Create() error {
 	r.hydrateTargetGroups()
 	decoyRuleCache.Set(r.ID, cloneDecoyRule(*r))
 	decoyRuleCacheLoaded.Store(true)
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -467,6 +468,7 @@ func (r *DecoyRule) Update() error {
 	updated.hydrateTargetGroups()
 	*r = cloneDecoyRule(updated)
 	decoyRuleCache.Set(updated.ID, cloneDecoyRule(updated))
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -486,6 +488,7 @@ func (r *DecoyRule) Delete() error {
 	if res.RowsAffected == 0 {
 		return gorm.ErrRecordNotFound
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 

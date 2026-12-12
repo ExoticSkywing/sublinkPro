@@ -23,6 +23,14 @@ type MapCache[K comparable, V any] struct {
 	lock     sync.RWMutex
 	getKey   func(V) K
 	indexers map[string]func(V) string
+	onMutate func()
+}
+
+// SetOnMutate 注册缓存写/删变更回调（在解锁后触发，不响应 LoadAll）。
+func (c *MapCache[K, V]) SetOnMutate(fn func()) {
+	c.lock.Lock()
+	c.onMutate = fn
+	c.lock.Unlock()
 }
 
 // secondaryIndex 二级索引结构
@@ -93,7 +101,6 @@ func (c *MapCache[K, V]) GetAllSorted(less func(a, b V) bool) []V {
 // Set 设置实体到缓存
 func (c *MapCache[K, V]) Set(key K, value V) {
 	c.lock.Lock()
-	defer c.lock.Unlock()
 
 	// 如果已存在，先从索引中移除旧值
 	if oldValue, exists := c.data[key]; exists {
@@ -105,16 +112,28 @@ func (c *MapCache[K, V]) Set(key K, value V) {
 
 	// 添加到索引
 	c.addToIndexes(key, value)
+	cb := c.onMutate
+	c.lock.Unlock()
+
+	if cb != nil {
+		cb()
+	}
 }
 
 // Delete 从缓存中删除实体
 func (c *MapCache[K, V]) Delete(key K) {
 	c.lock.Lock()
-	defer c.lock.Unlock()
 
+	var cb func()
 	if value, exists := c.data[key]; exists {
 		c.removeFromIndexes(key, value)
 		delete(c.data, key)
+		cb = c.onMutate
+	}
+	c.lock.Unlock()
+
+	if cb != nil {
+		cb()
 	}
 }
 
@@ -128,11 +147,16 @@ func (c *MapCache[K, V]) Count() int {
 // Clear 清空缓存
 func (c *MapCache[K, V]) Clear() {
 	c.lock.Lock()
-	defer c.lock.Unlock()
 
 	c.data = make(map[K]V)
 	for field := range c.indexes {
 		c.indexes[field].data = make(map[string][]K)
+	}
+	cb := c.onMutate
+	c.lock.Unlock()
+
+	if cb != nil {
+		cb()
 	}
 }
 

@@ -2,6 +2,8 @@ package api
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"path"
@@ -13,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	regexp2 "github.com/dlclark/regexp2/v2"
 	"github.com/gin-gonic/gin"
 	"gopkg.in/yaml.v3"
 )
@@ -26,6 +29,7 @@ type ConvertRulesRequest struct {
 	UseProxy         bool   `json:"useProxy"`         // 是否使用代理
 	ProxyLink        string `json:"proxyLink"`        // 代理节点链接（可选）
 	EnableIncludeAll bool   `json:"enableIncludeAll"` // 是否启用 include-all 模式
+	SyncRuleBase     bool   `json:"syncRuleBase"`     // 是否同步 INI 中的 clash_rule_base 基础模板
 }
 
 // ConvertRulesResponse 规则转换响应
@@ -48,18 +52,24 @@ type parsedRulesetSource struct {
 	Interval   int
 }
 
-var ruleProviderNumericPrefix = regexp.MustCompile(`^\d+`)
+var ruleProviderTimingPattern = regexp.MustCompile(`^\d+(?:,\d*){0,2}$`)
 
 // ACLProxyGroup ACL 代理组定义
 type ACLProxyGroup struct {
-	Name       string   // 组名
-	Type       string   // 类型: select, url-test, fallback, load-balance
-	Proxies    []string // 代理列表（策略组引用）
-	URL        string   // 测速 URL (url-test 类型)
-	Interval   int      // 测速间隔
-	Tolerance  int      // 容差 (url-test 类型)
-	IncludeAll bool     // 是否包含所有节点（.* 通配符）
-	Filter     string   // 正则过滤器（合并后的正则表达式）
+	Name           string   // 组名
+	Type           string   // 类型: select, url-test, fallback, load-balance
+	Proxies        []string // 代理列表（策略组引用）
+	URL            string   // 测速 URL (url-test / fallback / load-balance)
+	Interval       int      // 测速间隔（秒）
+	Timeout        int      // 测速超时（秒，可选）
+	Tolerance      int      // 容差 (仅 url-test)
+	Strategy       string   // 负载均衡策略 (load-balance 可选)
+	Lazy           *bool    // 可选 lazy 标记
+	Hidden         *bool    // 可选 hidden 标记
+	Icon           string   // 可选 icon URL
+	IncludeAll     bool     // 是否包含所有节点（.* 通配符或正则）
+	HasWildcardAll bool     // 是否显式存在 .* / (.*) 全量通配符
+	Filter         string   // 正则过滤器（合并后的正则表达式）
 }
 
 // ConvertRules 规则转换 API
@@ -79,16 +89,13 @@ func ConvertRules(c *gin.Context) {
 		req.Category = "clash"
 	}
 
-	// 检测模板类型与选择的类别是否匹配
-	templateType := detectTemplateType(req.Template)
-	if templateType != "" && templateType != req.Category {
-		utils.FailWithMsg(c, fmt.Sprintf("模板内容与选择的类别不匹配：检测到 %s 格式的模板，但选择的类别是 %s", templateType, req.Category))
-		return
-	}
-
-	// 如果模板为空，自动补全默认内容
-	if strings.TrimSpace(req.Template) == "" {
-		req.Template = getDefaultTemplate(req.Category)
+	// 检测模板类型与选择的类别是否匹配（同步 clash_rule_base 时会替换基础模板，仅在未替换或已有不匹配模板时校验）
+	if !(req.Category == "clash" && req.SyncRuleBase) {
+		templateType := detectTemplateType(req.Template)
+		if templateType != "" && templateType != req.Category {
+			utils.FailWithMsg(c, fmt.Sprintf("模板内容与选择的类别不匹配：检测到 %s 格式的模板，但选择的类别是 %s", templateType, req.Category))
+			return
+		}
 	}
 
 	// 获取远程 ACL 配置
@@ -98,8 +105,26 @@ func ConvertRules(c *gin.Context) {
 		return
 	}
 
-	// 解析 ACL 配置
-	rulesets, proxyGroups := parseACLConfig(aclContent)
+	// 解析 ACL 配置（含可选 clash_rule_base）
+	rulesets, proxyGroups, ruleBaseURL := parseACLConfigWithRuleBase(aclContent)
+
+	// 可选：同步远程 clash_rule_base 基础模板
+	if req.Category == "clash" && req.SyncRuleBase && ruleBaseURL != "" {
+		resolvedBaseURL := resolveRuleBaseURL(req.RuleSource, ruleBaseURL)
+		baseTemplate, fetchErr := fetchRemoteContent(resolvedBaseURL, req.UseProxy, req.ProxyLink)
+		if fetchErr != nil {
+			utils.FailWithMsg(c, "获取远程基础模板失败: "+fetchErr.Error())
+			return
+		}
+		if strings.TrimSpace(baseTemplate) != "" {
+			req.Template = baseTemplate
+		}
+	}
+
+	// 如果模板为空，自动补全默认内容
+	if strings.TrimSpace(req.Template) == "" {
+		req.Template = getDefaultTemplate(req.Category)
+	}
 
 	// 根据类型生成配置
 	var proxyGroupsStr, rulesStr string
@@ -122,6 +147,26 @@ func ConvertRules(c *gin.Context) {
 	utils.OkDetailed(c, "ok", ConvertRulesResponse{
 		Content: finalContent,
 	})
+}
+
+func resolveRuleBaseURL(ruleSource, ruleBase string) string {
+	trimmed := strings.TrimSpace(ruleBase)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return trimmed
+	}
+	baseParsed, err := url.Parse(strings.TrimSpace(ruleSource))
+	if err != nil {
+		return trimmed
+	}
+	refParsed, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	return baseParsed.ResolveReference(refParsed).String()
 }
 
 // fetchRemoteContent 获取远程内容
@@ -180,8 +225,15 @@ func isSupportedRulesetType(sourceType string) bool {
 
 // parseACLConfig 解析 ACL 配置
 func parseACLConfig(content string) ([]ACLRuleset, []ACLProxyGroup) {
+	rulesets, proxyGroups, _ := parseACLConfigWithRuleBase(content)
+	return rulesets, proxyGroups
+}
+
+// parseACLConfigWithRuleBase 解析 ACL 配置及可选 clash_rule_base 基础模板地址
+func parseACLConfigWithRuleBase(content string) ([]ACLRuleset, []ACLProxyGroup, string) {
 	var rulesets []ACLRuleset
 	var proxyGroups []ACLProxyGroup
+	var ruleBaseURL string
 
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	for scanner.Scan() {
@@ -189,6 +241,14 @@ func parseACLConfig(content string) ([]ACLRuleset, []ACLProxyGroup) {
 
 		// 跳过注释和空行
 		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
+			continue
+		}
+
+		// 解析 clash_rule_base=
+		if strings.HasPrefix(line, "clash_rule_base=") {
+			if val := strings.TrimSpace(line[len("clash_rule_base="):]); val != "" {
+				ruleBaseURL = val
+			}
 			continue
 		}
 
@@ -212,15 +272,37 @@ func parseACLConfig(content string) ([]ACLRuleset, []ACLProxyGroup) {
 		}
 	}
 
-	return rulesets, proxyGroups
+	return rulesets, proxyGroups, ruleBaseURL
+}
+
+func parseOptionalBool(val string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "true", "1", "yes":
+		return true, true
+	case "false", "0", "no":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func isLoadBalanceStrategy(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "consistent-hashing", "round-robin", "sticky-sessions":
+		return true
+	default:
+		return false
+	}
 }
 
 // parseProxyGroup 解析代理组定义
-// 格式: name`type`proxy1`proxy2`...`url`interval,,tolerance
+// 格式: name`type`proxy1`proxy2`...`url`interval,timeout,tolerance
 // 支持识别:
-//   - .* 通配符: 匹配所有节点，生成 include-all: true
-//   - (港|HK) 正则: 匹配特定节点，生成 include-all: true + filter
-//   - []组名: 策略组引用，如 []🚀 节点选择
+//   - []组名: 显式策略组引用（即使名称包含正则元字符也始终作为策略组引用）
+//   - .* / (.*) 通配符: 匹配所有节点（同组若同时存在正则过滤，不覆盖全量通配）
+//   - 正则表达式模式: 使用 regexp2/v2 校验并收集为 filter
+//   - 计时参数: 2 段 interval,timeout；3 段 interval,timeout,tolerance（支持空段如 300,,70）
+//   - 可选键值对: timeout=/lazy=/hidden=/icon=/strategy=/url=/interval=/tolerance=
 func parseProxyGroup(line string) ACLProxyGroup {
 	parts := strings.Split(line, "`")
 	if len(parts) < 2 {
@@ -228,8 +310,8 @@ func parseProxyGroup(line string) ACLProxyGroup {
 	}
 
 	pg := ACLProxyGroup{
-		Name:    parts[0],
-		Type:    parts[1],
+		Name:    strings.TrimSpace(parts[0]),
+		Type:    strings.TrimSpace(parts[1]),
 		Proxies: make([]string, 0),
 	}
 
@@ -237,7 +319,74 @@ func parseProxyGroup(line string) ACLProxyGroup {
 	var regexFilters []string
 
 	for i := 2; i < len(parts); i++ {
-		part := parts[i]
+		part := strings.TrimSpace(parts[i])
+		if part == "" {
+			continue
+		}
+
+		// Bug 1: 先判断 [] 前缀再剥离；显式 []组名永远作为策略组引用
+		isExplicit := strings.HasPrefix(part, "[]")
+		if isExplicit {
+			proxyName := strings.TrimSpace(part[2:])
+			if proxyName != "" {
+				pg.Proxies = append(pg.Proxies, proxyName)
+			}
+			continue
+		}
+
+		// 可选键值对属性（timeout/lazy/hidden/icon/strategy/url/interval/tolerance）
+		if k, v, hasEq := strings.Cut(part, "="); hasEq {
+			key := strings.ToLower(strings.TrimSpace(k))
+			val := strings.TrimSpace(v)
+			handled := true
+			switch key {
+			case "url":
+				if strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://") {
+					pg.URL = val
+				} else {
+					handled = false
+				}
+			case "icon":
+				pg.Icon = val
+			case "strategy":
+				pg.Strategy = val
+			case "timeout":
+				if n, err := strconv.Atoi(val); err == nil && n > 0 {
+					pg.Timeout = n
+				} else {
+					handled = false
+				}
+			case "interval":
+				if n, err := strconv.Atoi(val); err == nil && n > 0 {
+					pg.Interval = n
+				} else {
+					handled = false
+				}
+			case "tolerance":
+				if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+					pg.Tolerance = n
+				} else {
+					handled = false
+				}
+			case "lazy":
+				if b, ok := parseOptionalBool(val); ok {
+					pg.Lazy = &b
+				} else {
+					handled = false
+				}
+			case "hidden":
+				if b, ok := parseOptionalBool(val); ok {
+					pg.Hidden = &b
+				} else {
+					handled = false
+				}
+			default:
+				handled = false
+			}
+			if handled {
+				continue
+			}
+		}
 
 		// 检测测速 URL
 		if strings.HasPrefix(part, "http://") || strings.HasPrefix(part, "https://") {
@@ -245,61 +394,114 @@ func parseProxyGroup(line string) ACLProxyGroup {
 			continue
 		}
 
-		// 检测数字格式 interval,,tolerance 或 interval
-		if ruleProviderNumericPrefix.MatchString(part) {
-			// 检查是否有 ,, 分隔符 (interval,,tolerance)
-			if strings.Contains(part, ",") {
-				numParts := strings.Split(part, ",")
-				if len(numParts) >= 1 && numParts[0] != "" {
-					_, _ = fmt.Sscanf(numParts[0], "%d", &pg.Interval)
+		// Bug 3: 严格区分 interval / interval,timeout / interval,timeout,tolerance
+		if ruleProviderTimingPattern.MatchString(part) {
+			numParts := strings.Split(part, ",")
+			if len(numParts) >= 1 && numParts[0] != "" {
+				if v, err := strconv.Atoi(numParts[0]); err == nil && v > 0 {
+					pg.Interval = v
 				}
-				// tolerance 在最后一个非空元素
-				for j := len(numParts) - 1; j >= 0; j-- {
-					if numParts[j] != "" && j > 0 {
-						_, _ = fmt.Sscanf(numParts[j], "%d", &pg.Tolerance)
-						break
-					}
+			}
+			if len(numParts) >= 2 && numParts[1] != "" {
+				if v, err := strconv.Atoi(numParts[1]); err == nil && v > 0 {
+					pg.Timeout = v
 				}
-			} else {
-				_, _ = fmt.Sscanf(part, "%d", &pg.Interval)
+			}
+			if len(numParts) >= 3 && numParts[2] != "" {
+				if v, err := strconv.Atoi(numParts[2]); err == nil && v >= 0 {
+					pg.Tolerance = v
+				}
 			}
 			continue
 		}
 
-		// 代理名称，去掉 [] 前缀
-		proxyName := part
-		if strings.HasPrefix(part, "[]") {
-			proxyName = part[2:]
-		}
-
-		// 跳过空字符串
-		if proxyName == "" {
+		// load-balance 裸策略名（如 consistent-hashing / round-robin）
+		if pg.Type == "load-balance" && isLoadBalanceStrategy(part) {
+			pg.Strategy = strings.ToLower(part)
 			continue
 		}
 
-		// 检测 .* 或 (.*) 通配符: 匹配所有节点
-		if proxyName == ".*" || proxyName == "(.*)" {
+		// Bug 2: 检测 .* 或 (.*) 全量通配符
+		if part == ".*" || part == "(.*)" {
+			pg.HasWildcardAll = true
 			pg.IncludeAll = true
 			continue
 		}
 
-		// 检测正则表达式模式: (选项1|选项2|...)
-		if isRegexProxyPattern(proxyName) {
-			regexFilters = append(regexFilters, proxyName)
+		// Bug 1: 非显式 [] 且包含正则元字符并能被 regexp2/v2 编译的模式，一律作为 regexFilters
+		if isRegexProxyPattern(part) {
+			regexFilters = append(regexFilters, part)
 			continue
 		}
 
-		// 普通策略组引用
-		pg.Proxies = append(pg.Proxies, proxyName)
+		// 普通策略组/内置策略引用
+		pg.Proxies = append(pg.Proxies, part)
 	}
 
-	// 如果有正则过滤器，设置 IncludeAll 并合并 filter
-	if len(regexFilters) > 0 {
+	// Bug 2: 若同组同时包含 .* 全量通配与正则，不让 pg.Filter 覆盖全量匹配
+	if pg.HasWildcardAll {
+		pg.IncludeAll = true
+		pg.Filter = ""
+	} else if len(regexFilters) > 0 {
 		pg.IncludeAll = true
 		pg.Filter = mergeRegexFilters(regexFilters)
 	}
 
 	return pg
+}
+
+// formatYAMLScalar 输出合法的 YAML 标量，保留可读 UTF-8/Emoji，同时安全转义所有特殊字符避免破坏 YAML 结构。
+func formatYAMLScalar(s string) string {
+	if !needsYAMLQuoting(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func needsYAMLQuoting(s string) bool {
+	if s == "" || strings.TrimSpace(s) != s {
+		return true
+	}
+	switch strings.ToLower(s) {
+	case "true", "false", "yes", "no", "on", "off", "null", "~", ".inf", "+.inf", "-.inf", ".nan":
+		return true
+	}
+	if _, err := strconv.ParseFloat(s, 64); err == nil {
+		return true
+	}
+	first := s[0]
+	switch first {
+	case '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`', '(':
+		return true
+	}
+	if strings.HasSuffix(s, ":") {
+		return true
+	}
+	if strings.Contains(s, ": ") || strings.Contains(s, " #") || strings.Contains(s, "\t") ||
+		strings.Contains(s, "\n") || strings.Contains(s, "\r") || strings.ContainsAny(s, "\"'\\[]{}") {
+		return true
+	}
+	return false
 }
 
 // generateClashProxyGroups 生成 Clash 格式的代理组
@@ -311,15 +513,16 @@ func generateClashProxyGroups(groups []ACLProxyGroup, enableIncludeAll bool) str
 	lines = append(lines, "proxy-groups:")
 
 	for _, g := range groups {
-		lines = append(lines, fmt.Sprintf("  - name: %s", g.Name))
-		lines = append(lines, fmt.Sprintf("    type: %s", g.Type))
+		lines = append(lines, fmt.Sprintf("  - name: %s", formatYAMLScalar(g.Name)))
+		lines = append(lines, fmt.Sprintf("    type: %s", formatYAMLScalar(g.Type)))
 
-		if g.Type == "url-test" || g.Type == "fallback" {
-			url := g.URL
-			if url == "" {
-				url = "http://www.gstatic.com/generate_204"
+		switch g.Type {
+		case "url-test", "fallback", "load-balance":
+			testURL := g.URL
+			if testURL == "" {
+				testURL = "http://www.gstatic.com/generate_204"
 			}
-			lines = append(lines, fmt.Sprintf("    url: %s", url))
+			lines = append(lines, fmt.Sprintf("    url: %s", formatYAMLScalar(testURL)))
 
 			interval := g.Interval
 			if interval <= 0 {
@@ -327,11 +530,30 @@ func generateClashProxyGroups(groups []ACLProxyGroup, enableIncludeAll bool) str
 			}
 			lines = append(lines, fmt.Sprintf("    interval: %d", interval))
 
-			tolerance := g.Tolerance
-			if tolerance <= 0 {
-				tolerance = 150
+			if g.Timeout > 0 {
+				lines = append(lines, fmt.Sprintf("    timeout: %d", g.Timeout))
 			}
-			lines = append(lines, fmt.Sprintf("    tolerance: %d", tolerance))
+
+			// Bug 3: 仅 url-test 输出 tolerance；fallback 不输出 tolerance；load-balance 可选输出 strategy
+			if g.Type == "url-test" {
+				tolerance := g.Tolerance
+				if tolerance <= 0 {
+					tolerance = 150
+				}
+				lines = append(lines, fmt.Sprintf("    tolerance: %d", tolerance))
+			} else if g.Type == "load-balance" && g.Strategy != "" {
+				lines = append(lines, fmt.Sprintf("    strategy: %s", formatYAMLScalar(g.Strategy)))
+			}
+		}
+
+		if g.Lazy != nil {
+			lines = append(lines, fmt.Sprintf("    lazy: %t", *g.Lazy))
+		}
+		if g.Hidden != nil {
+			lines = append(lines, fmt.Sprintf("    hidden: %t", *g.Hidden))
+		}
+		if g.Icon != "" {
+			lines = append(lines, fmt.Sprintf("    icon: %s", formatYAMLScalar(g.Icon)))
 		}
 
 		// Include-All 模式逻辑：
@@ -341,49 +563,128 @@ func generateClashProxyGroups(groups []ACLProxyGroup, enableIncludeAll bool) str
 		if g.Filter != "" || (g.IncludeAll && enableIncludeAll) {
 			lines = append(lines, "    include-all: true")
 			if g.Filter != "" {
-				lines = append(lines, fmt.Sprintf("    filter: %s", g.Filter))
+				lines = append(lines, fmt.Sprintf("    filter: %s", formatYAMLScalar(g.Filter)))
 			}
 		}
 
-		// 输出 proxies（策略组引用，如 DIRECT、其他代理组等）
-		// 关闭模式下，如果有 .* 通配符，添加占位符让 DecodeClash 追加节点
-		lines = append(lines, "    proxies:")
-		for _, proxy := range g.Proxies {
-			lines = append(lines, fmt.Sprintf("      - %s", proxy))
-		}
-		// 关闭模式 + .* 通配符：添加占位符，由 DecodeClash 替换为所有节点
-		if g.IncludeAll && !enableIncludeAll && g.Filter == "" {
-			lines = append(lines, "      - __ALL_PROXIES__")
+		// Bug 4: 当无显式 proxies 且无需 __ALL_PROXIES__ 占位符时省略空 proxies: 键
+		needsAllPlaceholder := g.IncludeAll && !enableIncludeAll && g.Filter == ""
+		if len(g.Proxies) > 0 || needsAllPlaceholder {
+			lines = append(lines, "    proxies:")
+			for _, proxy := range g.Proxies {
+				lines = append(lines, fmt.Sprintf("      - %s", formatYAMLScalar(proxy)))
+			}
+			if needsAllPlaceholder {
+				lines = append(lines, "      - __ALL_PROXIES__")
+			}
 		}
 	}
 
 	return strings.Join(lines, "\n")
 }
 
-// isRegexProxyPattern 检测是否是正则代理模式
-// 格式: (选项1|选项2|选项3)
+// isRegexProxyPattern 使用 regexp2/v2 检测并验证非 [] 前缀的正则代理过滤模式。
 func isRegexProxyPattern(proxy string) bool {
 	proxy = strings.TrimSpace(proxy)
-	if len(proxy) < 3 {
+	if proxy == "" {
 		return false
 	}
-	return strings.HasPrefix(proxy, "(") && strings.HasSuffix(proxy, ")") && strings.Contains(proxy, "|")
+	switch strings.ToUpper(proxy) {
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+		return false
+	}
+	hasRegexMeta := strings.ContainsAny(proxy, "|()[]{}?*+^$\\") ||
+		strings.Contains(proxy, ".*") || strings.Contains(proxy, ".+")
+	if !hasRegexMeta {
+		return false
+	}
+	_, err := regexp2.Compile(proxy)
+	return err == nil
 }
 
-// mergeRegexFilters 合并多个正则过滤器
-// 输入: ["(香港|HK)", "(日本|JP)"]
-// 输出: "(香港|HK|日本|JP)"
+func canUnwrapSimpleGroup(f string) bool {
+	if len(f) < 3 || !strings.HasPrefix(f, "(") || !strings.HasSuffix(f, ")") || strings.HasPrefix(f, "(?") {
+		return false
+	}
+	depth := 0
+	escaped := false
+	for i := 0; i < len(f); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if f[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if f[i] == '(' {
+			depth++
+		} else if f[i] == ')' {
+			depth--
+			if depth == 0 && i < len(f)-1 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+// mergeRegexFilters 合并多个正则过滤器（保留复杂零宽/标志语义，简单分组保持整洁）
 func mergeRegexFilters(filters []string) string {
 	if len(filters) == 1 {
 		return filters[0]
 	}
-	var allOptions []string
+	allSimple := true
 	for _, f := range filters {
-		// 去除首尾括号，提取内部选项
-		inner := strings.TrimPrefix(strings.TrimSuffix(f, ")"), "(")
-		allOptions = append(allOptions, inner)
+		if !canUnwrapSimpleGroup(f) {
+			allSimple = false
+			break
+		}
 	}
-	return "(" + strings.Join(allOptions, "|") + ")"
+	if allSimple {
+		var allOptions []string
+		for _, f := range filters {
+			allOptions = append(allOptions, f[1:len(f)-1])
+		}
+		return "(" + strings.Join(allOptions, "|") + ")"
+	}
+	wrapped := make([]string, 0, len(filters))
+	for _, f := range filters {
+		wrapped = append(wrapped, "(?:"+f+")")
+	}
+	return strings.Join(wrapped, "|")
+}
+
+// resolveProviderNames 为全部远程规则集解析唯一的 provider 名称。
+// 不同 URL 映射到相同 basename 时，为冲突项附加 6 位 URL SHA256 后缀（<name>_<hash6>）；不冲突保持原干净名称。
+func resolveProviderNames(rulesets []ACLRuleset) map[string]string {
+	baseToURLs := make(map[string]map[string]struct{})
+	for _, rs := range rulesets {
+		source := parseRulesetSource(rs.RuleURL)
+		if source.IsInline || source.URL == "" {
+			continue
+		}
+		base := providerNameFromURL(source.URL)
+		if baseToURLs[base] == nil {
+			baseToURLs[base] = make(map[string]struct{})
+		}
+		baseToURLs[base][source.URL] = struct{}{}
+	}
+	resolved := make(map[string]string)
+	for base, urls := range baseToURLs {
+		if len(urls) == 1 {
+			for u := range urls {
+				resolved[u] = base
+			}
+			continue
+		}
+		for u := range urls {
+			sum := sha256.Sum256([]byte(u))
+			suffix := hex.EncodeToString(sum[:])[:6]
+			resolved[u] = base + "_" + suffix
+		}
+	}
+	return resolved
 }
 
 // generateClashRules 生成 Clash 格式的规则
@@ -391,6 +692,7 @@ func generateClashRules(rulesets []ACLRuleset, expand bool, useProxy bool, proxy
 	var rules []string
 	var providers []string // rule-providers
 	providerIndex := make(map[string]bool)
+	providerNames := resolveProviderNames(rulesets)
 
 	if expand {
 		// 并发获取所有规则列表
@@ -409,8 +711,11 @@ func generateClashRules(rulesets []ACLRuleset, expand bool, useProxy bool, proxy
 					rules = append(rules, buildInlineRule(rule, rs.Group))
 				}
 			} else if source.URL != "" {
-				// 远程规则，解析出名称
+				// 远程规则，解析出唯一名称（同名不同 URL 自动附加 6 位 hash）
 				providerName, behavior, format := parseProviderInfo(source, useProxy, proxyLink)
+				if uniqueName, ok := providerNames[source.URL]; ok && uniqueName != "" {
+					providerName = uniqueName
+				}
 
 				// 添加 RULE-SET 引用
 				rules = append(rules, fmt.Sprintf("RULE-SET,%s,%s", providerName, rs.Group))
@@ -432,7 +737,7 @@ func generateClashRules(rulesets []ACLRuleset, expand bool, useProxy bool, proxy
 		if isUnsupportedClashRule(rule, expand) {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("  - %s", rule))
+		lines = append(lines, fmt.Sprintf("  - %s", formatYAMLScalar(rule)))
 	}
 
 	// 如果有 providers，添加 rule-providers 部分
@@ -454,17 +759,17 @@ func parseProviderInfo(source parsedRulesetSource, useProxy bool, proxyLink stri
 }
 
 // generateProvider 生成单个 provider 的 YAML
-func generateProvider(name, url, behavior, format string, interval int) string {
+func generateProvider(name, rawURL, behavior, format string, interval int) string {
 	if interval <= 0 {
 		interval = 86400
 	}
 	var lines []string
-	lines = append(lines, fmt.Sprintf("  %s:", name))
+	lines = append(lines, fmt.Sprintf("  %s:", formatYAMLScalar(name)))
 	lines = append(lines, "    type: http")
-	lines = append(lines, fmt.Sprintf("    behavior: %s", behavior))
-	lines = append(lines, fmt.Sprintf("    url: %s", url))
-	lines = append(lines, fmt.Sprintf("    format: %s", format))
-	lines = append(lines, fmt.Sprintf("    path: ./providers/%s.%s", strings.ReplaceAll(name, " ", "_"), providerFileExtension(format)))
+	lines = append(lines, fmt.Sprintf("    behavior: %s", formatYAMLScalar(behavior)))
+	lines = append(lines, fmt.Sprintf("    url: %s", formatYAMLScalar(rawURL)))
+	lines = append(lines, fmt.Sprintf("    format: %s", formatYAMLScalar(format)))
+	lines = append(lines, fmt.Sprintf("    path: %s", formatYAMLScalar(fmt.Sprintf("./providers/%s.%s", strings.ReplaceAll(name, " ", "_"), providerFileExtension(format)))))
 	lines = append(lines, fmt.Sprintf("    interval: %d", interval))
 	return strings.Join(lines, "\n")
 }
@@ -889,39 +1194,28 @@ func generateSurgeProxyGroups(groups []ACLProxyGroup, enableIncludeAll bool) str
 			if interval <= 0 {
 				interval = 300
 			}
+			timeout := g.Timeout
+			if timeout <= 0 {
+				timeout = 5
+			}
 			tolerance := g.Tolerance
 			if tolerance <= 0 {
 				tolerance = 150
 			}
 
+			params := fmt.Sprintf("url=%s, interval=%d, timeout=%d", url, interval, timeout)
+			if g.Type == "url-test" {
+				params += fmt.Sprintf(", tolerance=%d", tolerance)
+			}
 			if useIncludeAll && g.Filter != "" {
-				// 开启模式 + 有正则过滤器
-				if proxiesStr != "" {
-					line = fmt.Sprintf("%s = %s, %s, url=%s, interval=%d, timeout=5, tolerance=%d, policy-regex-filter=%s, include-all-proxies=1",
-						g.Name, g.Type, proxiesStr, url, interval, tolerance, surgeFilter)
-				} else {
-					line = fmt.Sprintf("%s = %s, url=%s, interval=%d, timeout=5, tolerance=%d, policy-regex-filter=%s, include-all-proxies=1",
-						g.Name, g.Type, url, interval, tolerance, surgeFilter)
-				}
+				params += fmt.Sprintf(", policy-regex-filter=%s, include-all-proxies=1", surgeFilter)
 			} else if useIncludeAll {
-				// 开启模式 + .* 通配符
-				if proxiesStr != "" {
-					line = fmt.Sprintf("%s = %s, %s, url=%s, interval=%d, timeout=5, tolerance=%d, include-all-proxies=1",
-						g.Name, g.Type, proxiesStr, url, interval, tolerance)
-				} else {
-					line = fmt.Sprintf("%s = %s, url=%s, interval=%d, timeout=5, tolerance=%d, include-all-proxies=1",
-						g.Name, g.Type, url, interval, tolerance)
-				}
+				params += ", include-all-proxies=1"
+			}
+			if proxiesStr != "" {
+				line = fmt.Sprintf("%s = %s, %s, %s", g.Name, g.Type, proxiesStr, params)
 			} else {
-				// 关闭模式：不添加 include-all-proxies，由 DecodeSurge 追加节点
-				if proxiesStr != "" {
-					line = fmt.Sprintf("%s = %s, %s, url=%s, interval=%d, timeout=5, tolerance=%d",
-						g.Name, g.Type, proxiesStr, url, interval, tolerance)
-				} else {
-					// proxies 为空，DecodeSurge 会追加节点
-					line = fmt.Sprintf("%s = %s, url=%s, interval=%d, timeout=5, tolerance=%d",
-						g.Name, g.Type, url, interval, tolerance)
-				}
+				line = fmt.Sprintf("%s = %s, %s", g.Name, g.Type, params)
 			}
 		} else {
 			// select, load-balance 等类型
@@ -1034,36 +1328,37 @@ func mergeClashTemplate(template, proxyGroups, rules string) string {
 	lines := strings.Split(template, "\n")
 	var result []string
 	skipSection := ""
-	sectionsToReplace := map[string]bool{
-		"proxy-groups:":   true,
-		"rules:":          true,
-		"rule-providers:": true,
+	replacePrefixes := []string{"proxy-groups:", "rules:", "rule-providers:"}
+
+	matchReplaceSection := func(rawLine, trimmed string) string {
+		if strings.HasPrefix(rawLine, " ") || strings.HasPrefix(rawLine, "\t") {
+			return ""
+		}
+		for _, prefix := range replacePrefixes {
+			if trimmed == prefix || strings.HasPrefix(trimmed, prefix+" ") || strings.HasPrefix(trimmed, prefix+"\t") {
+				return prefix
+			}
+		}
+		return ""
 	}
 
-	for i, line := range lines {
+	for _, line := range lines {
 		trimmedLine := strings.TrimSpace(line)
 
-		// 检查是否进入需要替换的 section
-		if sectionsToReplace[trimmedLine] {
-			skipSection = trimmedLine
+		// 检查是否进入需要替换的顶级 section（含 proxy-groups: [] / rules: ~ 等内联形式）
+		if sec := matchReplaceSection(line, trimmedLine); sec != "" {
+			skipSection = sec
 			continue
 		}
 
 		// 如果当前在需要跳过的 section 中
 		if skipSection != "" {
-			// 检查是否到了新的顶级 key（不以空格开头且以 : 结尾）
-			if trimmedLine != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
-				// 检查下一行是否是列表或嵌套内容
-				if strings.HasSuffix(trimmedLine, ":") || (i+1 < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i+1]), "-")) {
-					skipSection = ""
-					result = append(result, line)
-					continue
-				}
+			// 跳过空行与注释行，只有遇到新的非注释顶级 YAML 键才结束跳过
+			if trimmedLine != "" && !strings.HasPrefix(trimmedLine, "#") && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
 				skipSection = ""
 				result = append(result, line)
 				continue
 			}
-			// 仍在需要跳过的 section 中，跳过此行
 			continue
 		}
 

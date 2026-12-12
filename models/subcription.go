@@ -37,6 +37,7 @@ type Subcription struct {
 	AirportsWithSort      []AirportWithSort `gorm:"-" json:"Airports"`
 	Scripts               []Script          `gorm:"-" json:"-"` // 内部使用
 	ScriptsWithSort       []ScriptWithSort  `gorm:"-" json:"Scripts"`
+	ScriptWarnings        []string          `gorm:"-" json:"-"`                                // 最近一次 GetSub 执行过滤脚本产生的告警信息
 	IPWhitelist           string            `json:"IPWhitelist"`                               //IP白名单
 	IPBlacklist           string            `json:"IPBlacklist"`                               //IP黑名单
 	DelayTime             int               `json:"DelayTime"`                                 // 最大延迟(ms)
@@ -153,6 +154,7 @@ func (sub *Subcription) Add() error {
 		return err
 	}
 	subcriptionCache.Set(sub.ID, *sub)
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -169,6 +171,7 @@ func (sub *Subcription) AddNode() error {
 			return err
 		}
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -187,6 +190,7 @@ func (sub *Subcription) AddGroups(groups []string) error {
 			return err
 		}
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -244,6 +248,7 @@ func (sub *Subcription) AddAirports(airportIDs []int) error {
 			return err
 		}
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -259,6 +264,7 @@ func (sub *Subcription) AddScripts(scriptIDs []int) error {
 			return err
 		}
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -306,6 +312,7 @@ func (sub *Subcription) Update() error {
 	if err := database.DB.First(&updated, sub.ID).Error; err == nil {
 		subcriptionCache.Set(sub.ID, updated)
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -326,6 +333,7 @@ func (sub *Subcription) UpdateNodes() error {
 			return err
 		}
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -349,6 +357,7 @@ func (sub *Subcription) UpdateGroups(groups []string) error {
 			return err
 		}
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -372,6 +381,7 @@ func (sub *Subcription) UpdateAirports(airportIDs []int) error {
 			return err
 		}
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -392,6 +402,7 @@ func (sub *Subcription) UpdateScripts(scriptIDs []int) error {
 			return err
 		}
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -847,7 +858,7 @@ func (sub *Subcription) GetSub(clientType string) error {
 	sub.ScriptsWithSort = scriptsWithSort
 
 	// 执行节点过滤脚本
-	sub.Nodes = sub.ApplyNodeFilterScripts(sub.Nodes, scriptsWithSort, clientType)
+	sub.Nodes, sub.ScriptWarnings = sub.ApplyNodeFilterScriptsWithWarnings(sub.Nodes, scriptsWithSort, clientType)
 
 	return nil
 }
@@ -1166,6 +1177,7 @@ func (sub *Subcription) Del() error {
 	for _, chainRule := range chainRules {
 		chainRuleCache.Delete(chainRule.ID)
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -1310,6 +1322,7 @@ func (sub *Subcription) Copy() (*Subcription, error) {
 	if err := CreateDefaultShareForSubscription(newSub.ID); err != nil {
 		utils.Warn("创建默认分享链接失败: %v", err)
 	}
+	cache.BumpSubscriptionRenderVersion()
 
 	return newSub, nil
 }
@@ -1360,6 +1373,7 @@ func (sub *Subcription) Sort(subNodeSort dto.SubcriptionNodeSortUpdate) error {
 	if err := tx.Commit().Error; err != nil {
 		return fmt.Errorf("提交事务失败: %w", err)
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -1450,6 +1464,7 @@ func (sub *Subcription) BatchSort(sortBy, sortOrder string) error {
 	if err := tx.Commit().Error; err != nil {
 		return fmt.Errorf("提交事务失败: %w", err)
 	}
+	cache.BumpSubscriptionRenderVersion()
 
 	return nil
 }
@@ -1488,10 +1503,11 @@ type PreviewResult struct {
 	TotalCount    int           `json:"TotalCount"`    // 原始节点总数
 	FilteredCount int           `json:"FilteredCount"` // 过滤后节点数
 	// 用量信息
-	UsageUpload   int64 `json:"UsageUpload"`   // 已上传流量（字节）
-	UsageDownload int64 `json:"UsageDownload"` // 已下载流量（字节）
-	UsageTotal    int64 `json:"UsageTotal"`    // 总流量配额（字节）
-	UsageExpire   int64 `json:"UsageExpire"`   // 最近到期时间（Unix时间戳）
+	UsageUpload    int64    `json:"UsageUpload"`              // 已上传流量（字节）
+	UsageDownload  int64    `json:"UsageDownload"`            // 已下载流量（字节）
+	UsageTotal     int64    `json:"UsageTotal"`               // 总流量配额（字节）
+	UsageExpire    int64    `json:"UsageExpire"`              // 最近到期时间（Unix时间戳）
+	ScriptWarnings []string `json:"ScriptWarnings,omitempty"` // 节点过滤脚本执行告警
 }
 
 // PreviewSub 预览订阅节点
@@ -1535,13 +1551,14 @@ func (sub *Subcription) PreviewSub() (*PreviewResult, error) {
 	}
 
 	return &PreviewResult{
-		Nodes:         previewNodes,
-		TotalCount:    totalCount,
-		FilteredCount: filteredCount,
-		UsageUpload:   upload,
-		UsageDownload: download,
-		UsageTotal:    total,
-		UsageExpire:   expire,
+		Nodes:          previewNodes,
+		TotalCount:     totalCount,
+		FilteredCount:  filteredCount,
+		UsageUpload:    upload,
+		UsageDownload:  download,
+		UsageTotal:     total,
+		UsageExpire:    expire,
+		ScriptWarnings: sub.ScriptWarnings,
 	}, nil
 }
 
@@ -1615,12 +1632,49 @@ func stripNodeLinkFragment(link string) string {
 	return link
 }
 
+func scriptWarningLabel(script ScriptWithSort) string {
+	if strings.TrimSpace(script.Name) != "" {
+		return script.Name
+	}
+	if script.ID > 0 {
+		return fmt.Sprintf("#%d", script.ID)
+	}
+	return "unnamed"
+}
+
 // ApplyNodeFilterScripts 执行节点过滤脚本
 // 遍历订阅关联的脚本，依次执行 filterNode 函数处理节点列表
 // clientType 参数传递给脚本，默认建议使用 "clash"
 func (sub *Subcription) ApplyNodeFilterScripts(nodes []Node, scripts []ScriptWithSort, clientType string) []Node {
+	result, _ := sub.ApplyNodeFilterScriptsWithWarnings(nodes, scripts, clientType)
+	return result
+}
+
+// ApplyNodeFilterScriptsWithWarnings 执行节点过滤脚本并返回执行告警列表。
+// 当所有脚本均未定义 filterNode 时走零序列化、零 Goja VM 快速路径，直接返回原 nodes。
+func (sub *Subcription) ApplyNodeFilterScriptsWithWarnings(nodes []Node, scripts []ScriptWithSort, clientType string) ([]Node, []string) {
 	if len(scripts) == 0 || len(nodes) == 0 {
-		return nodes
+		return nodes, nil
+	}
+
+	var warnings []string
+	activeScripts := make([]ScriptWithSort, 0, len(scripts))
+	for _, script := range scripts {
+		if strings.TrimSpace(script.Content) == "" {
+			continue
+		}
+		if err := utils.ValidateScriptSyntax(script.Content); err != nil {
+			msg := fmt.Sprintf("脚本[%s]语法错误: %v", scriptWarningLabel(script), err)
+			utils.Error("节点过滤%s", msg)
+			warnings = append(warnings, msg)
+			continue
+		}
+		if utils.ScriptHasFilterNode(script.Content) {
+			activeScripts = append(activeScripts, script)
+		}
+	}
+	if len(activeScripts) == 0 {
+		return nodes, warnings
 	}
 
 	snapshotsByID := make(map[int]filterScriptNodeSnapshot, len(nodes))
@@ -1654,23 +1708,29 @@ func (sub *Subcription) ApplyNodeFilterScripts(nodes []Node, scripts []ScriptWit
 	result := nodes
 	nodesJSON, err := json.Marshal(nodesForFilterScript(result))
 	if err != nil {
-		utils.Error("序列化节点失败: %v", err)
-		return nodes
+		msg := fmt.Sprintf("序列化节点失败: %v", err)
+		utils.Error("%s", msg)
+		warnings = append(warnings, msg)
+		return nodes, warnings
 	}
 
-	for _, script := range scripts {
+	for _, script := range activeScripts {
 		resJSON, err := utils.RunNodeFilterScript(script.Content, nodesJSON, clientType)
 		if err != nil {
 			// filterNode 函数不存在时跳过，不报错（脚本可能只定义了 subMod）
 			if strings.Contains(err.Error(), "filterNode function not found") {
 				continue
 			}
-			utils.Error("节点过滤脚本执行失败: %v", err)
+			msg := fmt.Sprintf("脚本[%s]执行失败: %v", scriptWarningLabel(script), err)
+			utils.Error("节点过滤%s", msg)
+			warnings = append(warnings, msg)
 			continue
 		}
 		var newNodes []Node
 		if err := json.Unmarshal(resJSON, &newNodes); err != nil {
-			utils.Error("反序列化过滤后节点失败: %v", err)
+			msg := fmt.Sprintf("脚本[%s]反序列化过滤后节点失败: %v", scriptWarningLabel(script), err)
+			utils.Error("节点过滤%s", msg)
+			warnings = append(warnings, msg)
 			continue
 		}
 		for i := range newNodes {
@@ -1698,7 +1758,7 @@ func (sub *Subcription) ApplyNodeFilterScripts(nodes []Node, scripts []ScriptWit
 		nodesJSON = resJSON
 	}
 
-	return result
+	return result, warnings
 }
 
 func nodesForFilterScript(nodes []Node) []Node {

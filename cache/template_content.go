@@ -48,12 +48,14 @@ func SetTemplateContent(filename, content string) {
 func InvalidateTemplateContent(filename string) {
 	cache := getTemplateContentCache()
 	cache.Delete(filename)
+	BumpSubscriptionRenderVersion()
 }
 
 // InvalidateAllTemplateContent 清空所有模板内容缓存
 func InvalidateAllTemplateContent() {
 	cache := getTemplateContentCache()
 	cache.Clear()
+	BumpSubscriptionRenderVersion()
 }
 
 // InitTemplateContentCache 初始化模板内容缓存（注册到管理器）

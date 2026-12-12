@@ -361,6 +361,7 @@ export default function TemplateList() {
 
   const [useProxy, setUseProxy] = useState(false);
   const [proxyLink, setProxyLink] = useState('');
+  const [syncRuleBase, setSyncRuleBase] = useState(false);
   const [proxyNodeOptions, setProxyNodeOptions] = useState([]);
   const [loadingProxyNodes, setLoadingProxyNodes] = useState(false);
 
@@ -446,6 +447,7 @@ export default function TemplateList() {
     setFormData({ filename: '', text: '', category: 'clash', ruleSource: '', enableIncludeAll: false });
     setUseProxy(false);
     setProxyLink('');
+    setSyncRuleBase(false);
     setEditorFullscreen(false);
     resetTemplateAIAssistant();
     setDialogOpen(true);
@@ -464,6 +466,7 @@ export default function TemplateList() {
     });
     setUseProxy(template.useProxy || false);
     setProxyLink(template.proxyLink || '');
+    setSyncRuleBase(false);
     if (template.useProxy) {
       fetchProxyNodes();
     }
@@ -819,7 +822,8 @@ export default function TemplateList() {
         template: formData.text,
         useProxy: useProxy,
         proxyLink: proxyLink,
-        enableIncludeAll: formData.enableIncludeAll
+        enableIncludeAll: formData.enableIncludeAll,
+        syncRuleBase: formData.category === 'clash' && syncRuleBase
       });
       if (res.code === 200 && res.data && res.data.content) {
         setFormData({ ...formData, text: res.data.content });
@@ -1841,7 +1845,13 @@ export default function TemplateList() {
                     <Select
                       value={formData.category}
                       label={t('templates.fields.category')}
-                      onChange={(e) => setFormData({ ...formData, category: e.target.value })}
+                      onChange={(e) => {
+                        const nextCategory = e.target.value;
+                        setFormData({ ...formData, category: nextCategory });
+                        if (nextCategory !== 'clash') {
+                          setSyncRuleBase(false);
+                        }
+                      }}
                     >
                       <MenuItem value="clash">Clash</MenuItem>
                       <MenuItem value="surge">Surge</MenuItem>
@@ -1943,6 +1953,17 @@ export default function TemplateList() {
                 <Typography variant="caption" color="textSecondary" component="div" sx={{ ml: 6, lineHeight: 1.6 }}>
                   {t('templates.helpers.includeAllOff')}
                 </Typography>
+                {formData.category === 'clash' && (
+                  <>
+                    <FormControlLabel
+                      control={<Switch checked={syncRuleBase} onChange={(e) => setSyncRuleBase(e.target.checked)} />}
+                      label={t('templates.fields.syncRuleBase')}
+                    />
+                    <Typography variant="caption" color="textSecondary" component="div" sx={{ ml: 6, mt: -0.5, lineHeight: 1.6 }}>
+                      {t('templates.helpers.syncRuleBase')}
+                    </Typography>
+                  </>
+                )}
                 <Stack direction="row" spacing={1}>
                   <Button
                     variant="outlined"

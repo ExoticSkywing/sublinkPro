@@ -463,6 +463,13 @@ func RunMigrations() error {
 		utils.Error("执行迁移 0043_add_airport_priority 失败: %v", err)
 	}
 
+	// 0044_add_script_remote_sync_fields - 为脚本表补充远程同步来源及状态字段（老库幂等升级零丢失）
+	if err := database.RunCustomMigration("0044_add_script_remote_sync_fields", func() error {
+		return migrateScriptRemoteSyncFields(db)
+	}); err != nil {
+		utils.Error("执行迁移 0044_add_script_remote_sync_fields 失败: %v", err)
+	}
+
 	if err := database.RunCustomMigration("0024_migrate_legacy_webhook_settings", func() error {
 		legacyURL, _ := GetSetting("webhook_url")
 		legacyMethod, _ := GetSetting("webhook_method")
@@ -1325,6 +1332,46 @@ DIRECT = direct
 	// 设置初始化标志为 true
 	database.IsInitialized = true
 	utils.Info("数据库初始化成功")
+	return nil
+}
+
+func migrateScriptRemoteSyncFields(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	if !db.Migrator().HasTable(&Script{}) {
+		return db.AutoMigrate(&Script{})
+	}
+	columns := []string{
+		"source_url",
+		"use_proxy",
+		"proxy_link",
+		"last_sync_at",
+		"last_sync_status",
+		"last_sync_error",
+	}
+	for _, col := range columns {
+		if !db.Migrator().HasColumn(&Script{}, col) {
+			if err := db.Migrator().AddColumn(&Script{}, col); err != nil {
+				return fmt.Errorf("添加 scripts.%s 列失败: %w", col, err)
+			}
+		}
+	}
+	if err := db.Model(&Script{}).Where("source_url IS NULL").Update("source_url", "").Error; err != nil {
+		return err
+	}
+	if err := db.Model(&Script{}).Where("use_proxy IS NULL").Update("use_proxy", false).Error; err != nil {
+		return err
+	}
+	if err := db.Model(&Script{}).Where("proxy_link IS NULL").Update("proxy_link", "").Error; err != nil {
+		return err
+	}
+	if err := db.Model(&Script{}).Where("last_sync_status IS NULL").Update("last_sync_status", "").Error; err != nil {
+		return err
+	}
+	if err := db.Model(&Script{}).Where("last_sync_error IS NULL").Update("last_sync_error", "").Error; err != nil {
+		return err
+	}
 	return nil
 }
 

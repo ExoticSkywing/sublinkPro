@@ -66,6 +66,7 @@ func (t *Template) Add() error {
 		return err
 	}
 	templateCache.Set(t.ID, *t)
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -75,6 +76,7 @@ func (t *Template) Update() error {
 		return err
 	}
 	templateCache.Set(t.ID, *t)
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -84,6 +86,7 @@ func (t *Template) Delete() error {
 		return err
 	}
 	templateCache.Delete(t.ID)
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 

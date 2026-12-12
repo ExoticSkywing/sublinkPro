@@ -27,19 +27,26 @@ import Link from '@mui/material/Link';
 import Box from '@mui/material/Box';
 import Typography from '@mui/material/Typography';
 import Divider from '@mui/material/Divider';
+import FormControlLabel from '@mui/material/FormControlLabel';
+import Switch from '@mui/material/Switch';
+import Tooltip from '@mui/material/Tooltip';
+import CircularProgress from '@mui/material/CircularProgress';
 
 // icons
 import AddIcon from '@mui/icons-material/Add';
 import EditIcon from '@mui/icons-material/Edit';
 import DeleteIcon from '@mui/icons-material/Delete';
 import RefreshIcon from '@mui/icons-material/Refresh';
+import SyncIcon from '@mui/icons-material/Sync';
 import HelpOutlineIcon from '@mui/icons-material/HelpOutline';
 import FullscreenIcon from '@mui/icons-material/Fullscreen';
 import FullscreenExitIcon from '@mui/icons-material/FullscreenExit';
 
 import MainCard from 'ui-component/cards/MainCard';
 import Pagination from 'components/Pagination';
-import { getScripts, addScript, updateScript, deleteScript, getScriptUsage } from 'api/scripts';
+import SearchableNodeSelect from 'components/SearchableNodeSelect';
+import { getScripts, addScript, updateScript, deleteScript, getScriptUsage, syncScript } from 'api/scripts';
+import { getNodes } from 'api/nodes';
 import { formatDateTime } from 'i18n/locales';
 
 // Monaco Editor (local bundled, zero CDN requests)
@@ -70,6 +77,20 @@ function subMod(input, clientType) {
     return input;
 }`;
 
+const spinSx = {
+  animation: 'spin 1s linear infinite',
+  '@keyframes spin': { from: { transform: 'rotate(0deg)' }, to: { transform: 'rotate(360deg)' } }
+};
+
+const createDefaultFormData = (t) => ({
+  name: '',
+  version: '0.0.0',
+  content: buildDefaultScript(t),
+  source_url: '',
+  use_proxy: false,
+  proxy_link: ''
+});
+
 // ==============================|| 脚本管理 ||============================== //
 
 export default function ScriptList() {
@@ -82,8 +103,13 @@ export default function ScriptList() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [isEdit, setIsEdit] = useState(false);
   const [currentScript, setCurrentScript] = useState(null);
-  const [formData, setFormData] = useState(() => ({ name: '', version: '0.0.0', content: buildDefaultScript(t) }));
+  const [formData, setFormData] = useState(() => createDefaultFormData(t));
   const [editorFullscreen, setEditorFullscreen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [syncingId, setSyncingId] = useState(null);
+  const [syncDialogError, setSyncDialogError] = useState('');
+  const [proxyNodeOptions, setProxyNodeOptions] = useState([]);
+  const [loadingProxyNodes, setLoadingProxyNodes] = useState(false);
   const [snackbar, setSnackbar] = useState({ open: false, message: '', severity: 'success' });
   const [usageDialog, setUsageDialog] = useState({ open: false, title: '', message: '', subscriptions: [], action: null });
   const [page, setPage] = useState(0);
@@ -117,22 +143,41 @@ export default function ScriptList() {
     setConfirmOpen(false);
   };
 
+  const fetchProxyNodes = async () => {
+    setLoadingProxyNodes(true);
+    try {
+      const res = await getNodes({ pageSize: 100 });
+      if (res.data) {
+        const items = res.data.items || res.data || [];
+        setProxyNodeOptions(items);
+      }
+    } catch (error) {
+      console.error('Failed to load proxy nodes:', error);
+    } finally {
+      setLoadingProxyNodes(false);
+    }
+  };
+
   const fetchScripts = async (currentPage, currentPageSize) => {
     setLoading(true);
     try {
       const response = await getScripts({ page: currentPage + 1, pageSize: currentPageSize });
       // 处理分页响应
       if (response.data && response.data.items !== undefined) {
-        setScripts(response.data.items || []);
+        const items = response.data.items || [];
+        setScripts(items);
         setTotalItems(response.data.total || 0);
-      } else {
-        // 向后兼容：老格式直接返回数组
-        setScripts(response.data || []);
-        setTotalItems((response.data || []).length);
+        return items;
       }
+      // 向后兼容：老格式直接返回数组
+      const items = response.data || [];
+      setScripts(items);
+      setTotalItems(items.length);
+      return items;
     } catch (error) {
       console.error(error);
       showMessage(error.message || t('scripts.messages.loadFailed'), 'error');
+      return [];
     } finally {
       setLoading(false);
     }
@@ -153,7 +198,8 @@ export default function ScriptList() {
   const handleAdd = () => {
     setIsEdit(false);
     setCurrentScript(null);
-    setFormData({ name: '', version: '0.0.0', content: buildDefaultScript(t) });
+    setFormData(createDefaultFormData(t));
+    setSyncDialogError('');
     setEditorFullscreen(false);
     setDialogOpen(true);
   };
@@ -161,7 +207,18 @@ export default function ScriptList() {
   const handleEdit = (script) => {
     setIsEdit(true);
     setCurrentScript(script);
-    setFormData({ name: script.name, version: script.version, content: script.content });
+    setFormData({
+      name: script.name || '',
+      version: script.version || '0.0.0',
+      content: script.content || '',
+      source_url: script.source_url || '',
+      use_proxy: Boolean(script.use_proxy),
+      proxy_link: script.proxy_link || ''
+    });
+    setSyncDialogError('');
+    if (script.use_proxy) {
+      fetchProxyNodes();
+    }
     setEditorFullscreen(false);
     setDialogOpen(true);
   };
@@ -203,21 +260,113 @@ export default function ScriptList() {
     openConfirm(t('scripts.delete.title'), t('scripts.delete.confirm', { name: script.name }), deleteAction);
   };
 
-  const handleSubmit = async () => {
+  const handleSyncScript = async (script, fromDialog = false) => {
+    if (!script?.id || syncingId !== null || saving) return;
+    const targetSourceUrl = fromDialog ? formData.source_url.trim() : String(script.source_url || '').trim();
+    if (!targetSourceUrl) {
+      showMessage(t('scripts.messages.sourceUrlRequired'), 'warning');
+      return;
+    }
+
+    setSyncingId(script.id);
+    if (fromDialog) {
+      setSyncDialogError('');
+    }
     try {
+      if (fromDialog) {
+        const nextUseProxy = Boolean(formData.use_proxy);
+        const nextProxyLink = nextUseProxy ? formData.proxy_link.trim() : '';
+        const remoteConfigChanged =
+          targetSourceUrl !== String(script.source_url || '').trim() ||
+          nextUseProxy !== Boolean(script.use_proxy) ||
+          nextProxyLink !== String(script.proxy_link || '').trim();
+        if (remoteConfigChanged) {
+          await updateScript({
+            id: script.id,
+            name: formData.name.trim() || script.name,
+            version: formData.version.trim() || script.version,
+            content: script.content,
+            source_url: targetSourceUrl,
+            use_proxy: nextUseProxy,
+            proxy_link: nextProxyLink
+          });
+        }
+      }
+
+      const res = await syncScript(script.id);
+      const refreshed = await fetchScripts(page, rowsPerPage);
+      const synced = res?.data?.script || (res?.data?.id ? res.data : null) || refreshed.find((item) => item.id === script.id);
+      if (dialogOpen && currentScript?.id === script.id && synced) {
+        setCurrentScript(synced);
+        setFormData((prev) => ({
+          ...prev,
+          content: synced.content ?? prev.content,
+          source_url: synced.source_url ?? prev.source_url,
+          use_proxy: synced.use_proxy !== undefined ? Boolean(synced.use_proxy) : prev.use_proxy,
+          proxy_link: synced.proxy_link ?? prev.proxy_link
+        }));
+      }
+      showMessage(t('scripts.messages.syncSuccess'));
+    } catch (error) {
+      console.error(error);
+      const errMsg = error?.response?.data?.msg || error?.message || t('scripts.messages.syncFailed');
+      showMessage(errMsg, 'error');
+      if (fromDialog) {
+        setSyncDialogError(errMsg);
+      }
+      const refreshed = await fetchScripts(page, rowsPerPage);
+      const updated = refreshed.find((item) => item.id === script.id);
+      if (dialogOpen && currentScript?.id === script.id && updated) {
+        setCurrentScript(updated);
+      }
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const handleSubmit = async () => {
+    if (saving || syncingId !== null) return;
+    setSaving(true);
+    setSyncDialogError('');
+    try {
+      const payload = {
+        name: formData.name.trim(),
+        version: formData.version.trim() || '0.0.0',
+        content: formData.content,
+        source_url: formData.source_url.trim(),
+        use_proxy: Boolean(formData.use_proxy),
+        proxy_link: formData.use_proxy ? formData.proxy_link.trim() : ''
+      };
+
       if (isEdit) {
-        await updateScript({ ...formData, id: currentScript.id });
+        await updateScript({ ...payload, id: currentScript.id });
         showMessage(t('scripts.messages.updateSuccess'));
       } else {
-        await addScript(formData);
-        showMessage(t('scripts.messages.createSuccess'));
+        const res = await addScript(payload);
+        const created = res?.data?.script || (res?.data?.id ? res.data : null);
+        if (!payload.content.trim() && payload.source_url && created?.id && !created?.content) {
+          try {
+            await syncScript(created.id);
+            showMessage(t('scripts.messages.createAndSyncSuccess'));
+          } catch (syncError) {
+            const syncMsg = syncError?.response?.data?.msg || syncError?.message || t('scripts.messages.syncFailed');
+            showMessage(t('scripts.messages.createSyncFailed', { message: syncMsg }), 'warning');
+          }
+        } else {
+          showMessage(t('scripts.messages.createSuccess'));
+        }
       }
       setEditorFullscreen(false);
       setDialogOpen(false);
       fetchScripts(page, rowsPerPage);
     } catch (error) {
       console.error(error);
-      showMessage(error.message || (isEdit ? t('scripts.messages.updateFailed') : t('scripts.messages.createFailed')), 'error');
+      showMessage(
+        error?.response?.data?.msg || error.message || (isEdit ? t('scripts.messages.updateFailed') : t('scripts.messages.createFailed')),
+        'error'
+      );
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -227,9 +376,38 @@ export default function ScriptList() {
     return formatDateTime(date, i18n.resolvedLanguage || i18n.language);
   };
 
+  const renderSyncStatusChip = (script) => {
+    if (!script?.source_url) return null;
+    const status = String(script.last_sync_status || '').toLowerCase();
+    const syncTimeText = script.last_sync_at ? formatDate(script.last_sync_at) : '';
+    if (status === 'success') {
+      const tip = syncTimeText ? `${script.source_url} · ${syncTimeText}` : script.source_url;
+      return (
+        <Tooltip title={tip} arrow>
+          <Chip label={t('scripts.sync.statusSuccess')} color="success" variant="outlined" size="small" />
+        </Tooltip>
+      );
+    }
+    if (status === 'failed' || status === 'error' || Boolean(script.last_sync_error)) {
+      const tip = [script.last_sync_error || t('scripts.messages.syncFailed'), syncTimeText].filter(Boolean).join(' · ');
+      return (
+        <Tooltip title={tip} arrow>
+          <Chip label={t('scripts.sync.statusFailed')} color="error" variant="outlined" size="small" />
+        </Tooltip>
+      );
+    }
+    return (
+      <Tooltip title={script.source_url} arrow>
+        <Chip label={t('scripts.sync.statusPending')} color="info" variant="outlined" size="small" />
+      </Tooltip>
+    );
+  };
+
   const handleCloseDialog = () => {
+    if (saving || syncingId !== null) return;
     setDialogOpen(false);
     setEditorFullscreen(false);
+    setSyncDialogError('');
   };
 
   return (
@@ -283,20 +461,42 @@ export default function ScriptList() {
           {scripts.map((script) => (
             <MainCard key={script.id} content={false} border shadow={theme.shadows[1]}>
               <Box p={2}>
-                <Stack direction="row" justifyContent="space-between" alignItems="center" mb={1}>
+                <Stack direction="row" justifyContent="space-between" alignItems="center" mb={1} spacing={1}>
                   <Chip label={script.name} color="success" variant="outlined" size="small" />
-                  <Typography variant="caption" color="textSecondary">
-                    v{script.version}
-                  </Typography>
+                  <Stack direction="row" spacing={0.75} alignItems="center">
+                    {renderSyncStatusChip(script)}
+                    <Typography variant="caption" color="textSecondary">
+                      v{script.version}
+                    </Typography>
+                  </Stack>
                 </Stack>
 
                 <Typography variant="caption" color="textSecondary" display="block">
                   {t('scripts.fields.updatedAt')}: {formatDate(script.updated_at)}
                 </Typography>
+                {script.source_url && (
+                  <Typography
+                    variant="caption"
+                    color="textSecondary"
+                    display="block"
+                    sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                  >
+                    {t('scripts.fields.sourceUrl')}: {script.source_url}
+                  </Typography>
+                )}
 
                 <Divider sx={{ my: 1 }} />
 
                 <Stack direction="row" justifyContent="flex-end" spacing={1}>
+                  {script.source_url && (
+                    <Tooltip title={t('scripts.actions.syncNow')}>
+                      <span>
+                        <IconButton size="small" color="primary" disabled={syncingId !== null} onClick={() => handleSyncScript(script)}>
+                          <SyncIcon fontSize="small" sx={syncingId === script.id ? spinSx : undefined} />
+                        </IconButton>
+                      </span>
+                    </Tooltip>
+                  )}
                   <IconButton size="small" onClick={() => handleEdit(script)}>
                     <EditIcon fontSize="small" />
                   </IconButton>
@@ -315,6 +515,7 @@ export default function ScriptList() {
               <TableRow>
                 <TableCell>{t('scripts.fields.name')}</TableCell>
                 <TableCell>{t('scripts.fields.version')}</TableCell>
+                <TableCell>{t('scripts.fields.remoteSync')}</TableCell>
                 <TableCell>{t('scripts.fields.createdAt')}</TableCell>
                 <TableCell>{t('scripts.fields.updatedAt')}</TableCell>
                 <TableCell align="right">{t('scripts.fields.actions')}</TableCell>
@@ -327,9 +528,19 @@ export default function ScriptList() {
                     <Chip label={script.name} color="success" variant="outlined" size="small" />
                   </TableCell>
                   <TableCell>{script.version}</TableCell>
+                  <TableCell>{script.source_url ? renderSyncStatusChip(script) : '-'}</TableCell>
                   <TableCell>{formatDate(script.created_at)}</TableCell>
                   <TableCell>{formatDate(script.updated_at)}</TableCell>
-                  <TableCell align="right">
+                  <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
+                    {script.source_url && (
+                      <Tooltip title={t('scripts.actions.syncNow')}>
+                        <span>
+                          <IconButton size="small" color="primary" disabled={syncingId !== null} onClick={() => handleSyncScript(script)}>
+                            <SyncIcon fontSize="small" sx={syncingId === script.id ? spinSx : undefined} />
+                          </IconButton>
+                        </span>
+                      </Tooltip>
+                    )}
                     <IconButton size="small" onClick={() => handleEdit(script)}>
                       <EditIcon fontSize="small" />
                     </IconButton>
@@ -426,15 +637,106 @@ export default function ScriptList() {
                     label={t('scripts.fields.name')}
                     value={formData.name}
                     onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                    disabled={saving}
                   />
                   <TextField
                     label={t('scripts.fields.version')}
                     value={formData.version}
                     onChange={(e) => setFormData({ ...formData, version: e.target.value })}
                     placeholder="0.0.0"
-                    sx={{ width: 150 }}
+                    sx={{ width: { xs: '100%', sm: 150 } }}
+                    disabled={saving}
                   />
                 </Stack>
+                <Box sx={{ p: 1.5, borderRadius: 1.5, border: 1, borderColor: 'divider', bgcolor: 'background.default' }}>
+                  <Stack spacing={1.25}>
+                    <Stack direction="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={1}>
+                      <Typography variant="subtitle2">{t('scripts.sync.sectionTitle')}</Typography>
+                      {isEdit && currentScript && formData.source_url.trim() && (
+                        <Button
+                          variant="outlined"
+                          size="small"
+                          startIcon={syncingId === currentScript.id ? <CircularProgress size={14} /> : <SyncIcon fontSize="small" />}
+                          disabled={syncingId !== null || saving}
+                          onClick={() => handleSyncScript(currentScript, true)}
+                        >
+                          {syncingId === currentScript.id ? t('scripts.actions.syncing') : t('scripts.actions.syncNow')}
+                        </Button>
+                      )}
+                    </Stack>
+                    <TextField
+                      fullWidth
+                      size="small"
+                      label={t('scripts.fields.sourceUrl')}
+                      placeholder="https://raw.githubusercontent.com/.../script.js"
+                      value={formData.source_url}
+                      onChange={(e) => setFormData({ ...formData, source_url: e.target.value })}
+                      helperText={t(isEdit ? 'scripts.helpers.sourceUrlEdit' : 'scripts.helpers.sourceUrlCreate')}
+                      disabled={saving || syncingId !== null}
+                    />
+                    {formData.source_url.trim() && (
+                      <>
+                        <FormControlLabel
+                          control={
+                            <Switch
+                              size="small"
+                              checked={Boolean(formData.use_proxy)}
+                              disabled={saving || syncingId !== null}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setFormData({ ...formData, use_proxy: checked });
+                                if (checked) {
+                                  fetchProxyNodes();
+                                }
+                              }}
+                            />
+                          }
+                          label={t('scripts.fields.useProxy')}
+                        />
+                        {formData.use_proxy && (
+                          <SearchableNodeSelect
+                            nodes={proxyNodeOptions}
+                            loading={loadingProxyNodes}
+                            value={
+                              proxyNodeOptions.find((n) => n.Link === formData.proxy_link) ||
+                              (formData.proxy_link ? { Link: formData.proxy_link, Name: '', ID: 0 } : null)
+                            }
+                            onChange={(newValue) =>
+                              setFormData({
+                                ...formData,
+                                proxy_link: typeof newValue === 'string' ? newValue : newValue?.Link || ''
+                              })
+                            }
+                            displayField="Name"
+                            valueField="Link"
+                            label={t('scripts.fields.proxyNode')}
+                            placeholder={t('templates.placeholders.proxyNode')}
+                            helperText={t('templates.helpers.proxyNode')}
+                            freeSolo={true}
+                            limit={50}
+                          />
+                        )}
+                      </>
+                    )}
+                    {isEdit && currentScript && (currentScript.last_sync_at || currentScript.last_sync_status) && (
+                      <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+                        {renderSyncStatusChip(currentScript)}
+                        {currentScript.last_sync_at && (
+                          <Typography variant="caption" color="textSecondary">
+                            {t('scripts.sync.lastSyncAt')}: {formatDate(currentScript.last_sync_at)}
+                          </Typography>
+                        )}
+                      </Stack>
+                    )}
+                    {isEdit &&
+                      (syncDialogError ||
+                        (currentScript?.last_sync_error && String(currentScript?.last_sync_status || '').toLowerCase() !== 'success')) && (
+                        <Alert severity="error" sx={{ py: 0.25 }}>
+                          {syncDialogError || currentScript.last_sync_error}
+                        </Alert>
+                      )}
+                  </Stack>
+                </Box>
                 <Stack direction="row" justifyContent="flex-end">
                   <Button variant="outlined" size="small" startIcon={<FullscreenIcon />} onClick={() => setEditorFullscreen(true)}>
                     {t('scripts.actions.fullscreen')}
@@ -474,9 +776,11 @@ export default function ScriptList() {
         </DialogContent>
         {!editorFullscreen && (
           <DialogActions>
-            <Button onClick={handleCloseDialog}>{t('common.cancel')}</Button>
-            <Button variant="contained" onClick={handleSubmit}>
-              {t('common.confirm')}
+            <Button onClick={handleCloseDialog} disabled={saving || syncingId !== null}>
+              {t('common.cancel')}
+            </Button>
+            <Button variant="contained" onClick={handleSubmit} disabled={saving || syncingId !== null}>
+              {saving ? t('common.saving') : t('common.confirm')}
             </Button>
           </DialogActions>
         )}

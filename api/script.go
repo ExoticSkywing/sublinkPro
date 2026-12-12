@@ -1,13 +1,29 @@
 package api
 
 import (
+	"errors"
+	"net/url"
 	"strconv"
+	"strings"
 	"sublink/database"
 	"sublink/models"
 	"sublink/utils"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
+
+func validateScriptSourceURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || strings.TrimSpace(parsed.Host) == "" {
+		return "", errors.New("远程同步地址必须为有效的 http:// 或 https:// URL")
+	}
+	return trimmed, nil
+}
 
 // ScriptAdd 添加脚本
 func ScriptAdd(c *gin.Context) {
@@ -16,9 +32,46 @@ func ScriptAdd(c *gin.Context) {
 		utils.FailWithMsg(c, err.Error())
 		return
 	}
-	if data.Name == "" || data.Content == "" {
+	data.Name = strings.TrimSpace(data.Name)
+	sourceURL, err := validateScriptSourceURL(data.SourceURL)
+	if err != nil {
+		utils.FailWithMsg(c, err.Error())
+		return
+	}
+	data.SourceURL = sourceURL
+
+	if data.Name == "" {
 		utils.FailWithMsg(c, "名称和内容不能为空")
 		return
+	}
+	if data.SourceURL != "" && strings.TrimSpace(data.Content) == "" {
+		fetched, fetchErr := fetchRemoteContent(data.SourceURL, data.UseProxy, data.ProxyLink)
+		if fetchErr != nil {
+			utils.FailWithMsg(c, "拉取远程脚本失败: "+fetchErr.Error())
+			return
+		}
+		if strings.TrimSpace(fetched) == "" {
+			utils.FailWithMsg(c, "远程脚本内容为空")
+			return
+		}
+		if synErr := utils.ValidateScriptSyntax(fetched); synErr != nil {
+			utils.FailWithMsg(c, "远程脚本语法错误: "+synErr.Error())
+			return
+		}
+		now := time.Now()
+		data.Content = fetched
+		data.LastSyncAt = &now
+		data.LastSyncStatus = "success"
+		data.LastSyncError = ""
+	} else {
+		if strings.TrimSpace(data.Content) == "" {
+			utils.FailWithMsg(c, "名称和内容不能为空")
+			return
+		}
+		if synErr := utils.ValidateScriptSyntax(data.Content); synErr != nil {
+			utils.FailWithMsg(c, "脚本语法错误: "+synErr.Error())
+			return
+		}
 	}
 	if data.Version == "" {
 		data.Version = "0.0.0"
@@ -106,6 +159,49 @@ func ScriptUpdate(c *gin.Context) {
 		utils.FailWithMsg(c, err.Error())
 		return
 	}
+	if data.ID <= 0 {
+		utils.FailWithMsg(c, "无效的脚本 ID")
+		return
+	}
+	existing, err := models.GetScriptByID(data.ID)
+	if err != nil {
+		utils.FailWithMsg(c, "脚本不存在")
+		return
+	}
+
+	data.Name = strings.TrimSpace(data.Name)
+	if data.Name == "" {
+		data.Name = existing.Name
+	}
+	if strings.TrimSpace(data.Version) == "" {
+		data.Version = existing.Version
+	}
+	sourceURL, err := validateScriptSourceURL(data.SourceURL)
+	if err != nil {
+		utils.FailWithMsg(c, err.Error())
+		return
+	}
+	data.SourceURL = sourceURL
+
+	if strings.TrimSpace(data.Content) != "" {
+		if synErr := utils.ValidateScriptSyntax(data.Content); synErr != nil {
+			utils.FailWithMsg(c, "脚本语法错误: "+synErr.Error())
+			return
+		}
+	} else {
+		data.Content = existing.Content
+	}
+
+	if data.SourceURL == "" {
+		data.LastSyncAt = nil
+		data.LastSyncStatus = ""
+		data.LastSyncError = ""
+	} else {
+		data.LastSyncAt = existing.LastSyncAt
+		data.LastSyncStatus = existing.LastSyncStatus
+		data.LastSyncError = existing.LastSyncError
+	}
+
 	if data.CheckNameVersion() {
 		utils.FailWithMsg(c, "该名称和版本的脚本已存在")
 		return
@@ -115,6 +211,65 @@ func ScriptUpdate(c *gin.Context) {
 		return
 	}
 	utils.OkDetailed(c, "更新成功", data)
+}
+
+// ScriptSync 手动从脚本配置的 SourceURL 拉取远程脚本内容并完成语法校验后入库。
+// 拉取或校验失败时仅记录失败状态与错误信息，绝不覆盖旧脚本内容。
+func ScriptSync(c *gin.Context) {
+	var req struct {
+		ID int `json:"id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.FailWithMsg(c, "参数错误: "+err.Error())
+		return
+	}
+	if req.ID <= 0 {
+		utils.FailWithMsg(c, "无效的脚本 ID")
+		return
+	}
+
+	script, err := models.GetScriptByID(req.ID)
+	if err != nil {
+		utils.FailWithMsg(c, "脚本不存在")
+		return
+	}
+
+	sourceURL, err := validateScriptSourceURL(script.SourceURL)
+	if err != nil {
+		utils.FailWithMsg(c, err.Error())
+		return
+	}
+	if sourceURL == "" {
+		utils.FailWithMsg(c, "该脚本未配置远程同步地址")
+		return
+	}
+
+	now := time.Now()
+	fetched, err := fetchRemoteContent(sourceURL, script.UseProxy, script.ProxyLink)
+	if err != nil {
+		errMsg := "拉取远程脚本失败: " + err.Error()
+		_ = script.UpdateSyncResult("", false, now, "failed", errMsg)
+		utils.FailWithMsg(c, errMsg)
+		return
+	}
+	if strings.TrimSpace(fetched) == "" {
+		errMsg := "远程脚本内容为空"
+		_ = script.UpdateSyncResult("", false, now, "failed", errMsg)
+		utils.FailWithMsg(c, errMsg)
+		return
+	}
+	if synErr := utils.ValidateScriptSyntax(fetched); synErr != nil {
+		errMsg := "远程脚本语法错误: " + synErr.Error()
+		_ = script.UpdateSyncResult("", false, now, "failed", errMsg)
+		utils.FailWithMsg(c, errMsg)
+		return
+	}
+
+	if err := script.UpdateSyncResult(fetched, true, now, "success", ""); err != nil {
+		utils.FailWithMsg(c, "保存同步结果失败: "+err.Error())
+		return
+	}
+	utils.OkDetailed(c, "同步成功", script)
 }
 
 // ScriptList 获取脚本列表

@@ -132,6 +132,7 @@ func init() {
 	nodeCache.AddIndex("sourceID", func(n Node) string { return fmt.Sprintf("%d", n.SourceID) })
 	nodeCache.AddIndex("name", func(n Node) string { return n.Name })
 	nodeCache.AddIndex("contentHash", func(n Node) string { return n.ContentHash })
+	nodeCache.SetOnMutate(func() { cache.BumpSubscriptionRenderVersion() })
 }
 
 func hashNodeLink(link string) string {
@@ -475,6 +476,7 @@ func UpdateNodeFields(id int, updates map[string]any) error {
 		cachedNode.EffectiveNameValue = cachedNode.EffectiveName()
 		nodeCache.Set(id, cachedNode)
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -492,6 +494,7 @@ func (node *Node) Add() error {
 	}
 	// 再更新缓存
 	nodeCache.Set(node.ID, *node)
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -534,6 +537,7 @@ func (node *Node) Update() error {
 			nodeCache.Set(node.ID, fullNode)
 		}
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -562,6 +566,7 @@ func (node *Node) UpdateSpeed() error {
 		cachedNode.UnlockCheckAt = node.UnlockCheckAt
 		nodeCache.Set(node.ID, cachedNode)
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -644,6 +649,9 @@ func BatchUpdateSpeedResults(results []SpeedTestResult) error {
 		}
 	}
 
+	if successCount > 0 {
+		cache.BumpSubscriptionRenderVersion()
+	}
 	utils.Info("批量更新测速结果完成: 尝试 %d 个，成功 %d 个 (其中 %d 个跳过速度更新)", totalAttempts, successCount, len(skipSpeedResults))
 	return nil
 }
@@ -1494,6 +1502,7 @@ func (node *Node) Del() error {
 	}
 	// 再更新缓存
 	nodeCache.Delete(node.ID)
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -1519,6 +1528,7 @@ func (node *Node) UpsertNode() error {
 		nodeCache.Set(updatedNode.ID, updatedNode)
 		*node = updatedNode
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -1548,6 +1558,7 @@ func DeleteAutoSubscriptionNodes(sourceId int) error {
 	for _, n := range nodesToDelete {
 		nodeCache.Delete(n.ID)
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -1571,6 +1582,7 @@ func BatchDel(ids []int) error {
 	for _, id := range ids {
 		nodeCache.Delete(id)
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -1604,6 +1616,7 @@ func BatchUpdateGroup(ids []int, group string) error {
 			nodeCache.Set(id, n)
 		}
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -1629,6 +1642,7 @@ func BatchUpdateDialerProxy(ids []int, dialerProxyName string) error {
 			nodeCache.Set(id, n)
 		}
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -1654,6 +1668,7 @@ func BatchUpdateSource(ids []int, source string) error {
 			nodeCache.Set(id, n)
 		}
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -1679,6 +1694,7 @@ func BatchUpdateCountry(ids []int, country string) error {
 			nodeCache.Set(id, n)
 		}
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -1760,6 +1776,7 @@ func UpdateNodesBySourceID(sourceID int, sourceName string, group string) error 
 		n.Group = group
 		nodeCache.Set(n.ID, n)
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -1818,6 +1835,9 @@ func BatchUpdateNodeInfo(updates []NodeInfoUpdate) (int, error) {
 		successCount += fallbackToIndividualNodeInfoUpdate(chunk)
 	}
 
+	if successCount > 0 {
+		cache.BumpSubscriptionRenderVersion()
+	}
 	return successCount, nil
 }
 

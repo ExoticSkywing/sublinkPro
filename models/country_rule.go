@@ -177,6 +177,7 @@ func (r *CountryRule) Add() error {
 	if r.Enabled {
 		compileAndCacheRegex(r.ID, r.Pattern)
 	}
+	cache.BumpSubscriptionRenderVersion()
 
 	return nil
 }
@@ -218,6 +219,7 @@ func (r *CountryRule) Update() error {
 	} else {
 		clearRegexCache(r.ID)
 	}
+	cache.BumpSubscriptionRenderVersion()
 
 	return nil
 }
@@ -236,6 +238,7 @@ func (r *CountryRule) Delete() error {
 
 	// 清除正则表达式缓存
 	clearRegexCache(r.ID)
+	cache.BumpSubscriptionRenderVersion()
 
 	return nil
 }
@@ -618,6 +621,9 @@ func SyncCountryRulesFromText(text string) (added, updated, deleted int, err err
 		}
 	}
 	countryRuleCacheMu.Unlock()
+	if added > 0 || updated > 0 || deleted > 0 {
+		cache.BumpSubscriptionRenderVersion()
+	}
 
 	return added, updated, deleted, nil
 }

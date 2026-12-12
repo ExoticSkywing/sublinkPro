@@ -339,11 +339,12 @@ func UpdateTemp(c *gin.Context) {
 		return
 	}
 
-	// 同步更新模板内容缓存
+	// 同步更新模板内容缓存并递增订阅渲染版本号，确保渲染缓存立即失效
 	if req.OldName != req.Filename {
 		// 文件名变更，先删除旧缓存
 		cache.InvalidateTemplateContent(req.OldName)
 	}
+	cache.InvalidateTemplateContent(req.Filename)
 	cache.SetTemplateContent(req.Filename, req.Text)
 
 	// 更新数据库中的模板元数据
@@ -422,6 +423,7 @@ func writeTemplateFileAndMeta(filename, oldname, text, category, ruleSource stri
 	if err := os.WriteFile(newFullPath, []byte(text), 0666); err != nil {
 		return fmt.Errorf("写入模板失败: %w", err)
 	}
+	cache.InvalidateTemplateContent(filename)
 	cache.SetTemplateContent(filename, text)
 	var tmpl models.Template
 	if lookupName := oldResolvedName; lookupName != "" {

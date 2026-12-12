@@ -172,3 +172,109 @@ func TestPreviewFormSubscriptionIncludesAirportIDs(t *testing.T) {
 		t.Fatalf("second preview node = %q, want %q", got, want)
 	}
 }
+
+func TestPreviewFormSubscriptionMatchesProductionOrderPreservesClashExtraAndWarnings(t *testing.T) {
+	setupClientsAPITestDB(t)
+
+	usNode := models.Node{
+		Name:        "US-Fast",
+		LinkName:    "US-Fast",
+		Link:        "ss://YWVzLTEyOC1nY206cGFzc0B1cy5leGFtcGxlLmNvbTo0NDM=#US-Fast",
+		LinkHash:    "us-fast-hash",
+		Protocol:    "ss",
+		LinkCountry: "US",
+		Source:      "manual",
+		ClashExtra:  "smux:\n  enabled: true\n",
+	}
+	hkNode := models.Node{
+		Name:        "HK-Blocked",
+		LinkName:    "HK-Blocked",
+		Link:        "ss://YWVzLTEyOC1nY206cGFzc0Boay5leGFtcGxlLmNvbTo0NDM=#HK-Blocked",
+		LinkHash:    "hk-blocked-hash",
+		Protocol:    "ss",
+		LinkCountry: "HK",
+		Source:      "manual",
+	}
+	if err := usNode.Add(); err != nil {
+		t.Fatalf("add usNode: %v", err)
+	}
+	if err := hkNode.Add(); err != nil {
+		t.Fatalf("add hkNode: %v", err)
+	}
+
+	// Script checks that HK-Blocked was ALREADY removed by ApplyFilters before filterNode runs.
+	orderScript := models.Script{
+		Name:    "order-and-rename",
+		Version: "1.0.0",
+		Content: `function filterNode(nodes, clientType) {
+			if (nodes.length !== 1 || nodes[0].LinkCountry !== "US") {
+				throw new Error("unexpected pre-filter nodes: " + nodes.length);
+			}
+			nodes[0].Name = nodes[0].Name + "-AfterScript";
+			return nodes;
+		}`,
+	}
+	if err := orderScript.Add(); err != nil {
+		t.Fatalf("add orderScript: %v", err)
+	}
+
+	failingScript := models.Script{
+		Name:    "warn-script",
+		Version: "1.0.0",
+		Content: `function filterNode(nodes) { throw new Error("preview-warning-boom"); }`,
+	}
+	if err := failingScript.Add(); err != nil {
+		t.Fatalf("add failingScript: %v", err)
+	}
+
+	result, err := previewFormSubscription(PreviewRequest{
+		NodeIDs:          []int{usNode.ID, hkNode.ID},
+		CountryBlacklist: "HK",
+		Scripts:          []int{orderScript.ID, failingScript.ID},
+	})
+	if err != nil {
+		t.Fatalf("previewFormSubscription: %v", err)
+	}
+	if result.TotalCount != 2 || result.FilteredCount != 1 || len(result.Nodes) != 1 {
+		t.Fatalf("unexpected counts: total=%d filtered=%d len=%d", result.TotalCount, result.FilteredCount, len(result.Nodes))
+	}
+	gotNode := result.Nodes[0]
+	if gotNode.PreviewName != "US-Fast-AfterScript" {
+		t.Fatalf("PreviewName = %q, want US-Fast-AfterScript", gotNode.PreviewName)
+	}
+	if gotNode.ClashExtra != "smux:\n  enabled: true\n" {
+		t.Fatalf("ClashExtra lost in previewFormSubscription: %q", gotNode.ClashExtra)
+	}
+	if gotNode.LinkHash != usNode.LinkHash || gotNode.LinkHash == "" {
+		t.Fatalf("LinkHash lost in previewFormSubscription: got %q want %q", gotNode.LinkHash, usNode.LinkHash)
+	}
+	if len(result.ScriptWarnings) != 1 || !strings.Contains(result.ScriptWarnings[0], "preview-warning-boom") {
+		t.Fatalf("expected ScriptWarnings from failingScript, got %v", result.ScriptWarnings)
+	}
+
+	// Saved subscription preview must match draft preview behavior & surface ScriptWarnings.
+	sub := models.Subcription{
+		Name:             "saved-order-sub",
+		CountryBlacklist: "HK",
+		Nodes:            []models.Node{usNode, hkNode},
+	}
+	if err := sub.Add(); err != nil {
+		t.Fatalf("add sub: %v", err)
+	}
+	if err := sub.AddNode(); err != nil {
+		t.Fatalf("add sub nodes: %v", err)
+	}
+	if err := sub.AddScripts([]int{orderScript.ID, failingScript.ID}); err != nil {
+		t.Fatalf("add sub scripts: %v", err)
+	}
+	savedResult, err := previewSavedSubscription(sub.ID)
+	if err != nil {
+		t.Fatalf("previewSavedSubscription: %v", err)
+	}
+	if len(savedResult.Nodes) != 1 || savedResult.Nodes[0].PreviewName != "US-Fast-AfterScript" || savedResult.Nodes[0].ClashExtra != "smux:\n  enabled: true\n" {
+		t.Fatalf("saved preview mismatch: %+v", savedResult.Nodes)
+	}
+	if len(savedResult.ScriptWarnings) != 1 || !strings.Contains(savedResult.ScriptWarnings[0], "preview-warning-boom") {
+		t.Fatalf("saved preview missing ScriptWarnings: %v", savedResult.ScriptWarnings)
+	}
+}

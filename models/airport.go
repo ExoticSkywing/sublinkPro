@@ -152,6 +152,7 @@ func (a *Airport) Add() error {
 		return err
 	}
 	airportCache.Set(a.ID, *a)
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -180,6 +181,7 @@ func (a *Airport) Update(priority ...*int32) error {
 	if err := database.DB.First(&updated, a.ID).Error; err == nil {
 		airportCache.Set(a.ID, updated)
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -314,6 +316,7 @@ func (a *Airport) Del() error {
 	airportCache.Delete(a.ID)
 	// 级联清理该机场在分组排序表中的记录
 	CleanupAirportSortRecords(a.ID)
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
@@ -470,6 +473,7 @@ func BatchUpdateAirports(ids []int, params AirportBatchUpdateParams) ([]Airport,
 		updatedAirports = append(updatedAirports, refreshed)
 	}
 
+	cache.BumpSubscriptionRenderVersion()
 	return updatedAirports, nil
 }
 
@@ -492,6 +496,7 @@ func (a *Airport) UpdateUsageInfo(upload, download, total, expire int64) error {
 		cached.UsageExpire = expire
 		airportCache.Set(a.ID, cached)
 	}
+	cache.BumpSubscriptionRenderVersion()
 	return nil
 }
 
