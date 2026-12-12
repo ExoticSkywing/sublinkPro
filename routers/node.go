@@ -32,6 +32,7 @@ func Nodes(r *gin.Engine) {
 		NodesGroup.GET("/ip-cache/stats", api.GetIPCacheStats)
 		NodesGroup.DELETE("/ip-cache", api.ClearIPCache)
 		NodesGroup.GET("/protocols", api.GetNodeProtocols)
+		NodesGroup.POST("/purity-check", middlewares.DemoModeRestrict, api.NodePurityCheck)
 		// 节点原始信息相关
 		NodesGroup.GET("/protocol-ui-meta", api.GetProtocolUIMeta)
 		NodesGroup.GET("/parse-link", api.ParseNodeLinkAPI)

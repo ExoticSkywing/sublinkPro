@@ -58,13 +58,16 @@ import { withAlpha } from 'utils/colorUtils';
 import { QUALITY_STATUS_OPTIONS } from 'utils/fraudScore';
 import { formatCountry } from 'utils/countryDisplay';
 import {
+  formatPurityTiersCsv,
   formatUnlockProviderLabel,
   getNodeUnlockSummaryDisplay,
   getUnlockProviderOptions,
   getUnlockRenameVariables,
   getUnlockRuleModeOptions,
   getUnlockStatusOptions,
-  createEmptyUnlockRule
+  createEmptyUnlockRule,
+  parsePurityTiersCsv,
+  PURITY_TIER_OPTIONS
 } from 'views/nodes/utils';
 
 const normalizeCountryCode = (value) => (typeof value === 'string' ? value.trim().toUpperCase() : '');
@@ -246,11 +249,24 @@ export default function SubscriptionFormDialog({
     if (formData.nodeNameBlacklist) count++;
     if (formData.MaxFraudScore > 0) count++;
     if (formData.QualityStatus) count++;
+    if (formData.PurityTiers) count++;
     if (formData.ResidentialType) count++;
     if (formData.IPType) count++;
     if (unlockRules.some((rule) => rule.provider || rule.status || rule.keyword)) count++;
     return count;
   }, [formData, unlockRules]);
+
+  const selectedPurityTiers = useMemo(() => parsePurityTiersCsv(formData.PurityTiers), [formData.PurityTiers]);
+
+  const handleTogglePurityTier = (tier) => {
+    const exists = selectedPurityTiers.includes(tier);
+    const nextTiers = exists ? selectedPurityTiers.filter((item) => item !== tier) : [...selectedPurityTiers, tier];
+    setFormData({ ...formData, PurityTiers: formatPurityTiersCsv(nextTiers) });
+  };
+
+  const handleClearPurityTiers = () => {
+    setFormData({ ...formData, PurityTiers: '' });
+  };
 
   const updateUnlockRule = (index, patch) => {
     const nextRules = unlockRules.map((rule, ruleIndex) => (ruleIndex === index ? { ...rule, ...patch } : rule));
@@ -868,6 +884,68 @@ export default function SubscriptionFormDialog({
                     </Typography>
                   </Grid>
                   <Grid item xs={12}>
+                    <Box
+                      sx={{
+                        p: 1.5,
+                        borderRadius: 2,
+                        bgcolor: mutedPanelSurface,
+                        border: '1px solid',
+                        borderColor: panelBorder
+                      }}
+                    >
+                      <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1} sx={{ mb: 1 }}>
+                        <Typography variant="subtitle2" sx={{ color: primaryText }}>
+                          {t('subscriptions.form.nodeFilter.purityTiers')}
+                        </Typography>
+                        <Stack direction="row" alignItems="center" spacing={1}>
+                          <Typography variant="caption" sx={{ color: secondaryText }}>
+                            {selectedPurityTiers.length === 0
+                              ? t('subscriptions.form.nodeFilter.purityTiersUnrestricted')
+                              : t('subscriptions.form.nodeFilter.purityTiersSelected', {
+                                  count: selectedPurityTiers.length
+                                })}
+                          </Typography>
+                          {selectedPurityTiers.length > 0 && (
+                            <Button size="small" variant="text" onClick={handleClearPurityTiers} sx={{ minWidth: 0, py: 0, px: 0.75 }}>
+                              {t('common.clear')}
+                            </Button>
+                          )}
+                        </Stack>
+                      </Stack>
+                      <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+                        {PURITY_TIER_OPTIONS.map((opt) => {
+                          const selected = selectedPurityTiers.includes(opt.value);
+                          const accent = isDark ? opt.darkColor : opt.color;
+                          return (
+                            <Tooltip key={`sub-purity-${opt.value}`} title={t(opt.descKey)} arrow enterDelay={200}>
+                              <Chip
+                                clickable
+                                size="small"
+                                label={t(opt.labelKey, opt.label)}
+                                variant={selected ? 'filled' : 'outlined'}
+                                onClick={() => handleTogglePurityTier(opt.value)}
+                                sx={{
+                                  fontWeight: selected ? 700 : 500,
+                                  color: selected ? (isDark ? '#0f172a' : '#ffffff') : accent,
+                                  bgcolor: selected ? accent : withAlpha(accent, isDark ? 0.08 : 0.05),
+                                  border: '1px solid',
+                                  borderColor: selected ? accent : withAlpha(accent, isDark ? 0.38 : 0.3),
+                                  '&:hover': {
+                                    bgcolor: selected ? accent : withAlpha(accent, isDark ? 0.18 : 0.12),
+                                    borderColor: accent
+                                  }
+                                }}
+                              />
+                            </Tooltip>
+                          );
+                        })}
+                      </Stack>
+                      <Typography variant="caption" sx={{ ...helperCaptionSx, mt: 1 }}>
+                        {t('subscriptions.form.nodeFilter.purityTiersHelper')}
+                      </Typography>
+                    </Box>
+                  </Grid>
+                  <Grid item xs={12}>
                     <Stack spacing={1.5}>
                       <Typography variant="subtitle2">{t('subscriptions.form.nodeFilter.unlockRules')}</Typography>
                       <Alert severity="info" variant="outlined">
@@ -1219,6 +1297,8 @@ export default function SubscriptionFormDialog({
                           <code>$Residential</code> -{t('subscriptions.form.nameProcessing.varResidential')}
                           <br />• <code>$FraudScore</code> - {t('subscriptions.form.nameProcessing.varFraudScore')} &nbsp;&nbsp; •{' '}
                           <code>$FraudScoreIcon</code> -{t('subscriptions.form.nameProcessing.varFraudScoreIcon')}
+                          <br />• <code>$PurityTier</code> - {t('subscriptions.form.nameProcessing.varPurityTier')} &nbsp;&nbsp; •{' '}
+                          <code>$PurityScore</code> - {t('subscriptions.form.nameProcessing.varPurityScore')}
                           {unlockRenameVariables.length > 0 && (
                             <>
                               <br />•{' '}

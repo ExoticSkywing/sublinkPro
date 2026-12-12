@@ -197,11 +197,12 @@ export default function NodeList() {
   const [residentialType, setResidentialType] = useState('');
   const [ipType, setIpType] = useState('');
   const [qualityStatus, setQualityStatus] = useState('');
+  const [purityTiers, setPurityTiers] = useState([]);
   const [unlockRules, setUnlockRules] = useState([]);
   const [unlockRuleMode, setUnlockRuleMode] = useState('or');
 
   // 排序
-  const [sortBy, setSortBy] = useState(''); // 'delay' | 'speed' | ''
+  const [sortBy, setSortBy] = useState(''); // 'delay' | 'speed' | 'purity' | ''
   const [sortOrder, setSortOrder] = useState('asc'); // 'asc' | 'desc'
 
   // 列宽配置
@@ -337,6 +338,9 @@ export default function NodeList() {
         if (filterParams.residentialType) params.residentialType = filterParams.residentialType;
         if (filterParams.ipType) params.ipType = filterParams.ipType;
         if (filterParams.qualityStatus) params.qualityStatus = filterParams.qualityStatus;
+        if (filterParams.purityTiers && filterParams.purityTiers.length > 0) {
+          params['purityTiers[]'] = filterParams.purityTiers;
+        }
         if (filterParams.unlockRules?.some((rule) => rule.provider || rule.status || rule.keyword)) {
           params.unlockRules = buildUnlockRulesPayload(filterParams.unlockRules);
           params.unlockRuleMode = filterParams.unlockRuleMode || 'or';
@@ -473,6 +477,7 @@ export default function NodeList() {
         residentialType: residentialType,
         ipType: ipType,
         qualityStatus: qualityStatus,
+        purityTiers: purityTiers,
         unlockRules: unlockRules,
         unlockRuleMode: unlockRuleMode,
         countries: countryFilter,
@@ -505,6 +510,7 @@ export default function NodeList() {
     residentialType,
     ipType,
     qualityStatus,
+    purityTiers,
     unlockRules,
     unlockRuleMode,
     countryFilter,
@@ -539,6 +545,7 @@ export default function NodeList() {
     setResidentialType('');
     setIpType('');
     setQualityStatus('');
+    setPurityTiers([]);
     setUnlockRules([]);
     setUnlockRuleMode('or');
     setSortBy('');
@@ -558,6 +565,7 @@ export default function NodeList() {
     residentialType: residentialType,
     ipType: ipType,
     qualityStatus: qualityStatus,
+    purityTiers: purityTiers,
     unlockRules: unlockRules,
     unlockRuleMode: unlockRuleMode,
     countries: countryFilter,
@@ -582,6 +590,9 @@ export default function NodeList() {
     if (filters.residentialType) params.residentialType = filters.residentialType;
     if (filters.ipType) params.ipType = filters.ipType;
     if (filters.qualityStatus) params.qualityStatus = filters.qualityStatus;
+    if (filters.purityTiers && filters.purityTiers.length > 0) {
+      params['purityTiers[]'] = filters.purityTiers;
+    }
     if (filters.unlockRules?.some((rule) => rule.provider || rule.status || rule.keyword)) {
       params.unlockRules = buildUnlockRulesPayload(filters.unlockRules);
       params.unlockRuleMode = filters.unlockRuleMode || 'or';
@@ -660,6 +671,7 @@ export default function NodeList() {
     residentialType,
     ipType,
     qualityStatus,
+    purityTiers,
     unlockRules,
     unlockRuleMode,
     sortBy,
@@ -1173,6 +1185,9 @@ export default function NodeList() {
         if (filters.residentialType) params.residentialType = filters.residentialType;
         if (filters.ipType) params.ipType = filters.ipType;
         if (filters.qualityStatus) params.qualityStatus = filters.qualityStatus;
+        if (filters.purityTiers && filters.purityTiers.length > 0) {
+          params['purityTiers[]'] = filters.purityTiers;
+        }
         if (filters.unlockRules?.some((rule) => rule.provider || rule.status || rule.keyword)) {
           params.unlockRules = buildUnlockRulesPayload(filters.unlockRules);
           params.unlockRuleMode = filters.unlockRuleMode || 'or';
@@ -1359,6 +1374,8 @@ export default function NodeList() {
         setIpType={setIpType}
         qualityStatus={qualityStatus}
         setQualityStatus={setQualityStatus}
+        purityTiers={purityTiers}
+        setPurityTiers={setPurityTiers}
         unlockRules={unlockRules}
         setUnlockRules={setUnlockRules}
         unlockRuleMode={unlockRuleMode}
@@ -1602,8 +1619,11 @@ export default function NodeList() {
           setSelectedIP(ip);
           setIpDialogOpen(true);
         }}
-        onNodeUpdate={() => {
-          // 节点原始信息更新后刷新列表
+        onNodeUpdate={(updatedNode) => {
+          if (updatedNode) {
+            setDetailsNode(updatedNode);
+          }
+          // 节点信息更新后刷新列表
           fetchNodes(getCurrentFilters());
         }}
         showMessage={showMessage}

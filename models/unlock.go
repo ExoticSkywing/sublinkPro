@@ -564,6 +564,8 @@ func BuildNodeRenameInfo(node Node, processedLinkName string, protocol string, i
 		IsBroadcast:        node.IsBroadcast,
 		IsResidential:      node.IsResidential,
 		FraudScore:         node.FraudScore,
+		PurityTier:         node.PurityTier,
+		PurityScore:        node.PurityScore,
 		QualityStatus:      node.QualityStatus,
 		QualityFamily:      node.QualityFamily,
 		LookupUnlockResult: buildRenameUnlockLookup(providers),

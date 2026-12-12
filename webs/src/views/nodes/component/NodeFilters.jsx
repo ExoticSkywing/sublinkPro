@@ -31,9 +31,11 @@ import {
   createEmptyUnlockRule,
   formatCountry,
   formatUnlockProviderLabel,
+  getPurityTierMeta,
   getUnlockProviderOptions,
   getUnlockRuleModeOptions,
   getUnlockStatusOptions,
+  PURITY_TIER_OPTIONS,
   QUALITY_STATUS_OPTIONS,
   STATUS_OPTIONS
 } from '../utils';
@@ -65,6 +67,8 @@ export default function NodeFilters({
   setIpType,
   qualityStatus,
   setQualityStatus,
+  purityTiers,
+  setPurityTiers,
   unlockRules,
   setUnlockRules,
   unlockRuleMode,
@@ -226,6 +230,74 @@ export default function NodeFilters({
           ))}
         </Select>
       </FormControl>
+      <Autocomplete
+        multiple
+        size="small"
+        disableCloseOnSelect
+        options={PURITY_TIER_OPTIONS.map((opt) => opt.value)}
+        value={purityTiers}
+        onChange={(_, newValue) => setPurityTiers(newValue)}
+        sx={{ minWidth: 190, maxWidth: 280, ...fieldControlSx }}
+        getOptionLabel={(option) => {
+          const meta = getPurityTierMeta(option);
+          return t(meta.shortLabelKey, meta.label);
+        }}
+        renderOption={(props, option) => {
+          const { key, ...otherProps } = props;
+          const meta = getPurityTierMeta(option);
+          const accent = isDark ? meta.darkColor : meta.color;
+          return (
+            <li key={key} {...otherProps}>
+              <Stack direction="row" spacing={1} alignItems="center">
+                <Box
+                  sx={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: '50%',
+                    bgcolor: accent,
+                    flexShrink: 0
+                  }}
+                />
+                <Typography variant="body2">{t(meta.labelKey, meta.label)}</Typography>
+              </Stack>
+            </li>
+          );
+        }}
+        renderTags={(value, getTagProps) =>
+          value.map((option, index) => {
+            const { key, ...tagProps } = getTagProps({ index });
+            const meta = getPurityTierMeta(option);
+            const accent = isDark ? meta.darkColor : meta.color;
+            return (
+              <Chip
+                key={key}
+                size="small"
+                label={t(meta.shortLabelKey, meta.value)}
+                {...tagProps}
+                sx={{
+                  height: 22,
+                  fontWeight: 700,
+                  color: accent,
+                  bgcolor: withAlpha(accent, isDark ? 0.18 : 0.11),
+                  border: '1px solid',
+                  borderColor: withAlpha(accent, isDark ? 0.42 : 0.34),
+                  '& .MuiChip-deleteIcon': {
+                    color: withAlpha(accent, 0.78),
+                    '&:hover': { color: accent }
+                  }
+                }}
+              />
+            );
+          })
+        }
+        renderInput={(params) => (
+          <TextField
+            {...params}
+            label={t('nodes.filters.purityTiers')}
+            placeholder={purityTiers.length === 0 ? t('nodes.filters.purityTiersPlaceholder') : ''}
+          />
+        )}
+      />
       <FormControl size="small" sx={{ minWidth: 120, ...fieldControlSx }}>
         <InputLabel>{t('nodes.filters.residentialType')}</InputLabel>
         <Select value={residentialType} label={t('nodes.filters.residentialType')} onChange={(e) => setResidentialType(e.target.value)}>
@@ -488,6 +560,8 @@ NodeFilters.propTypes = {
   setIpType: PropTypes.func.isRequired,
   qualityStatus: PropTypes.string.isRequired,
   setQualityStatus: PropTypes.func.isRequired,
+  purityTiers: PropTypes.array.isRequired,
+  setPurityTiers: PropTypes.func.isRequired,
   unlockRules: PropTypes.array.isRequired,
   setUnlockRules: PropTypes.func.isRequired,
   unlockRuleMode: PropTypes.string.isRequired,

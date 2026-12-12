@@ -2341,7 +2341,8 @@
       "copyLink": "Copy link",
       "editProtocol": "Protocol",
       "edit": "Edit",
-      "delete": "Delete"
+      "delete": "Delete",
+      "puritySortTooltip": "Click to sort by multi-source IP purity score (lower is cleaner)"
     },
     "profileSelect": {
       "title": "Select Check Strategy",
@@ -2393,6 +2394,87 @@
         "keyword": "Keyword",
         "inactive": "Unlock filtering is currently disabled. Add a rule below to enable it.",
         "addRule": "Add unlock rule"
+      },
+      "purityTiers": "Purity tier",
+      "purityTiersPlaceholder": "Select S / A / B / C / D / Untested"
+    },
+    "purity": {
+      "tiers": {
+        "S": {
+          "label": "Tier S · Ultra Pure",
+          "short": "Tier S",
+          "desc": "Composite score 0-15, clean native residential profile with zero blacklists; ideal for sensitive AI & payment workloads"
+        },
+        "A": {
+          "label": "Tier A · Pure",
+          "short": "Tier A",
+          "desc": "Composite score 16-30, very low risk; great for primary paid pools and streaming"
+        },
+        "B": {
+          "label": "Tier B · Standard",
+          "short": "Tier B",
+          "desc": "Composite score 31-50, standard datacenter or mild risk; suitable for general browsing"
+        },
+        "C": {
+          "label": "Tier C · Risky",
+          "short": "Tier C",
+          "desc": "Composite score 51-75, elevated proxy/datacenter risk; may trigger extra verification on strict sites"
+        },
+        "D": {
+          "label": "Tier D · Polluted",
+          "short": "Tier D",
+          "desc": "Composite score 76-100, severe blacklist hits or abuse signals; recommended to exclude from primary pools"
+        },
+        "untested": {
+          "label": "Untested",
+          "short": "Untested",
+          "desc": "IP purity not evaluated yet; run Deep Purity Check in node details or wait for scheduled checks"
+        }
+      },
+      "tooltip": {
+        "score": "Composite risk score: {{score}} / 100 (lower is cleaner)",
+        "sources": "Fused sources: {{sources}}",
+        "blacklistHits": "External blacklist hits: {{count}}",
+        "fromCache": "Loaded from 7-day landing IP cache"
+      },
+      "panel": {
+        "title": "Multi-Source IP Purity Diagnostics",
+        "subtitle": "4-source fused 5-tier grading (S/A/B/C/D), lower score is cleaner",
+        "compositeScore": "Composite {{score}}",
+        "rawScore": "Raw {{score}}",
+        "fromCacheBadge": "7d cache hit",
+        "checkedAt": "Checked {{time}}",
+        "scamalyticsSkipped": "Anti-bot protection detected on Scamalytics HTML page; automatically skipped and graded using the 3 JSON sources",
+        "emptyHint": "No multi-source IP purity report yet. Click \"Deep Purity Check\" above to aggregate IPPure, ipquery.io, ProxyCheck.io, and Scamalytics."
+      },
+      "deepCheck": {
+        "button": "Deep Purity Check",
+        "checking": "Checking...",
+        "success": "Deep purity check completed: Tier {{tier}} (score {{score}})",
+        "successWithSiblings": "Deep purity check completed: Tier {{tier}} (score {{score}}); synced {{count}} nodes sharing this landing IP",
+        "failed": "Deep purity check failed. Verify the node proxy is reachable and try again"
+      },
+      "sources": {
+        "fraudScore": "Fraud {{score}}",
+        "riskScore": "Risk {{score}}",
+        "noRiskFlags": "No risk flags",
+        "proxyDetected": "Proxy detected",
+        "proxyClean": "Not a proxy",
+        "provider": "Provider: {{provider}}",
+        "residentialProxyScore": "Res. Proxy {{score}}",
+        "lastProxyProvider": "Last proxy: {{provider}}",
+        "externalBlacklists": "External Blacklists (5)",
+        "proxyRisks": "Proxy Risk Indicators (6)",
+        "listed": "Listed",
+        "flagged": "Flagged",
+        "clean": "Clean",
+        "flags": {
+          "datacenter": "Datacenter",
+          "vpn": "VPN",
+          "proxy": "Proxy",
+          "tor": "Tor",
+          "mobile": "Mobile"
+        }
       }
     }
   },
@@ -2523,7 +2605,11 @@
         "tags": "Tags",
         "tagsDesc": "All tags (pipe separated)",
         "tagGroup": "Tag group",
-        "tagGroupDesc": "Tags in the specified tag group (click to select a tag group)"
+        "tagGroupDesc": "Tags in the specified tag group (click to select a tag group)",
+        "purityTier": "Purity tier",
+        "purityTierDesc": "5-tier multi-source IP purity grade (S/A/B/C/D)",
+        "purityScore": "Purity score",
+        "purityScoreDesc": "Composite IP purity score (0-100, lower is cleaner)"
       }
     },
     "mobileCard": {
@@ -3253,7 +3339,11 @@
         "ipType": "IP Type",
         "nativeIp": "Native IP",
         "broadcastIp": "Broadcast IP",
-        "ipTypeHelper": "Only complete results show native/broadcast attribute; incomplete info won't be misjudged as native or broadcast."
+        "ipTypeHelper": "Only complete results show native/broadcast attribute; incomplete info won't be misjudged as native or broadcast.",
+        "purityTiers": "Allowed Purity Tiers",
+        "purityTiersUnrestricted": "Unrestricted (allow all)",
+        "purityTiersSelected": "{{count}} selected",
+        "purityTiersHelper": "Click to select allowed purity tiers for this subscription pool (leave empty for no limit). Tip: choose S + A + B for paid/sensitive pools, and B + C for free pools."
       },
       "nodeDeduplication": {
         "configured": "Configured"
@@ -3287,7 +3377,9 @@
         "varFraudScoreIcon": "Fraud icon (⚪🟢🟡🟠🔴⚫/⛔️)",
         "varTags": "All tags (pipe separated)",
         "varTagGroup": "Tags in specific tag group (e.g. $TagGroup(Name))",
-        "preview": "Preview:"
+        "preview": "Preview:",
+        "varPurityTier": "Multi-source IP purity tier (S / A / B / C / D)",
+        "varPurityScore": "Multi-source IP purity composite score (0-100, lower is cleaner)"
       },
       "advanced": {
         "configured": "{{count}} configured",
@@ -3748,7 +3840,9 @@
       "linkAddress": "Address",
       "linkPort": "Port",
       "dialerProxyName": "Dialer proxy",
-      "link": "Node link"
+      "link": "Node link",
+      "purityTier": "Purity tier",
+      "purityScore": "Purity score"
     },
     "status": {
       "untested": "Untested",

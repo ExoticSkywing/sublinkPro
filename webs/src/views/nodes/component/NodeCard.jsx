@@ -14,6 +14,7 @@ import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 // project imports
 import MainCard from 'ui-component/cards/MainCard';
 import NodeProtocolChip from './NodeProtocolChip';
+import PurityTierChip from './PurityTierChip';
 
 // utils
 import {
@@ -211,6 +212,7 @@ export default function NodeCard({ node, isSelected, tagColorMap, protocolMeta, 
 
             return (
               <>
+                <PurityTierChip node={node} hideUntested />
                 {ipTypeDisplay.tooltip ? <Tooltip title={ipTypeDisplay.tooltip}>{ipTypeChip}</Tooltip> : ipTypeChip}
                 {residentialDisplay.tooltip ? <Tooltip title={residentialDisplay.tooltip}>{residentialChip}</Tooltip> : residentialChip}
                 {fraudScoreDisplay.tooltip ? <Tooltip title={fraudScoreDisplay.tooltip}>{fraudChip}</Tooltip> : fraudChip}
@@ -301,6 +303,11 @@ NodeCard.propTypes = {
     IsBroadcast: PropTypes.bool,
     IsResidential: PropTypes.bool,
     FraudScore: PropTypes.number,
+    QualityStatus: PropTypes.string,
+    QualityFamily: PropTypes.string,
+    PurityTier: PropTypes.string,
+    PurityScore: PropTypes.number,
+    PurityDetail: PropTypes.string,
     LandingIP: PropTypes.string,
     CreatedAt: PropTypes.string,
     UpdatedAt: PropTypes.string,

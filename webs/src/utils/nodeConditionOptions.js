@@ -2,6 +2,7 @@ import {
   getNodeConditionFieldMetas,
   getUnlockProviderOptions,
   getUnlockStatusOptions,
+  PURITY_TIER_OPTIONS,
   resolveNodeConditionOptionSource
 } from 'views/nodes/utils';
 import { QUALITY_STATUS_OPTIONS } from './fraudScore';
@@ -16,6 +17,8 @@ export const NODE_CONDITION_FIELDS = [
   { value: 'speed', label: 'Speed (MB/s)', labelKey: 'nodeConditions.fields.speed' },
   { value: 'delay_time', label: 'Delay (ms)', labelKey: 'nodeConditions.fields.delayTime' },
   { value: 'fraud_score', label: 'Fraud score', labelKey: 'nodeConditions.fields.fraudScore' },
+  { value: 'purity_tier', label: 'Purity tier', labelKey: 'nodeConditions.fields.purityTier' },
+  { value: 'purity_score', label: 'Purity score', labelKey: 'nodeConditions.fields.purityScore' },
   { value: 'quality_status', label: 'Quality status', labelKey: 'nodeConditions.fields.qualityStatus' },
   { value: 'unlock_condition', label: 'Unlock condition', labelKey: 'nodeConditions.fields.unlockCondition', isVirtual: true },
   { value: 'unlock_provider', label: 'Unlock provider', labelKey: 'nodeConditions.fields.unlockProvider', hidden: true },
@@ -61,12 +64,13 @@ export const NODE_RESIDENTIAL_TYPE_OPTIONS = [
   { value: 'untested', label: 'Untested', labelKey: 'nodeConditions.residential.untested' }
 ];
 
-export const NODE_CONDITION_NUMERIC_FIELDS = ['speed', 'delay_time', 'fraud_score'];
+export const NODE_CONDITION_NUMERIC_FIELDS = ['speed', 'delay_time', 'fraud_score', 'purity_score'];
 
 export const NODE_CONDITION_VALUE_OPTIONS = {
   speed_status: NODE_STATUS_OPTIONS,
   delay_status: NODE_STATUS_OPTIONS,
   quality_status: QUALITY_STATUS_OPTIONS.filter((option) => option.value !== ''),
+  purity_tier: PURITY_TIER_OPTIONS,
   ip_type: NODE_IP_TYPE_OPTIONS,
   residential_type: NODE_RESIDENTIAL_TYPE_OPTIONS
 };

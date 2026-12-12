@@ -37,6 +37,20 @@ func GetNodeConditionFields() []NodeConditionFieldMeta {
 		newNumberConditionField("delay_time", "延迟 (ms)", "按节点延迟结果做数值比较"),
 		newNumberConditionField("fraud_score", "欺诈评分", "按节点欺诈评分做数值比较"),
 		newEnumConditionField(
+			"purity_tier",
+			"纯净度档位",
+			"按多源融合后的节点纯净度档位筛选",
+			[]NodeConditionValueOption{
+				{Value: PurityTierS, Label: "极净家宽 S"},
+				{Value: PurityTierA, Label: "优质原生 A"},
+				{Value: PurityTierB, Label: "干净主力 B"},
+				{Value: PurityTierC, Label: "普通机房 C"},
+				{Value: PurityTierD, Label: "高危脏IP D"},
+				{Value: PurityTierUntested, Label: "未检测"},
+			},
+		),
+		newNumberConditionField("purity_score", "综合纯净度评分", "按节点多源融合纯净度评分(0-100，越低越纯净)做数值比较；未测节点不命中"),
+		newEnumConditionField(
 			"quality_status",
 			"质量状态",
 			"按节点质量状态筛选",

@@ -1,0 +1,583 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"sublink/cache"
+	"sublink/database"
+	"sublink/internal/testutil"
+	"sublink/models"
+	"sublink/services/purity"
+
+	"github.com/gin-gonic/gin"
+	"github.com/metacubex/mihomo/constant"
+)
+
+func setupPurityAPITestDB(t *testing.T) {
+	t.Helper()
+
+	oldDB := database.DB
+	oldDialect := database.Dialect
+	oldInitialized := database.IsInitialized
+
+	db := testutil.OpenMemoryDB(t, "purity_api_test")
+	if err := db.AutoMigrate(
+		&models.Node{},
+		&models.LandingIPPurityCache{},
+		&models.Subcription{},
+		&models.SubcriptionNode{},
+		&models.SubcriptionGroup{},
+		&models.SubcriptionAirport{},
+		&models.SubcriptionScript{},
+		&models.SubscriptionShare{},
+		&models.SubscriptionChainRule{},
+		&models.Script{},
+		&models.Airport{},
+		&models.SystemSetting{},
+	); err != nil {
+		t.Fatalf("auto migrate purity api tables: %v", err)
+	}
+
+	database.DB = db
+	database.Dialect = database.DialectSQLite
+	database.IsInitialized = true
+
+	if err := models.InitNodeCache(); err != nil {
+		t.Fatalf("init node cache: %v", err)
+	}
+	if err := models.InitSubcriptionCache(); err != nil {
+		t.Fatalf("init subcription cache: %v", err)
+	}
+	if err := models.InitSubscriptionShareCache(); err != nil {
+		t.Fatalf("init subscription share cache: %v", err)
+	}
+	if err := models.InitChainRuleCache(); err != nil {
+		t.Fatalf("init chain rule cache: %v", err)
+	}
+	if err := models.InitScriptCache(); err != nil {
+		t.Fatalf("init script cache: %v", err)
+	}
+	if err := models.InitAirportCache(); err != nil {
+		t.Fatalf("init airport cache: %v", err)
+	}
+	if err := models.InitSettingCache(); err != nil {
+		t.Fatalf("init setting cache: %v", err)
+	}
+
+	t.Cleanup(func() {
+		models.WaitForPendingAccessRecords()
+		database.DB = oldDB
+		database.Dialect = oldDialect
+		database.IsInitialized = oldInitialized
+		if oldDB != nil {
+			_ = models.InitNodeCache()
+			_ = models.InitSubcriptionCache()
+			_ = models.InitSubscriptionShareCache()
+			_ = models.InitChainRuleCache()
+			_ = models.InitScriptCache()
+			_ = models.InitAirportCache()
+			_ = models.InitSettingCache()
+		}
+		testutil.CloseDB(t, db)
+	})
+}
+
+func performAPIGET(t *testing.T, target string, handler gin.HandlerFunc) apiJSONResponse {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
+	handler(c)
+	return decodeAPIResponse(t, rec)
+}
+
+func performAPIJSONPost(t *testing.T, target string, body string, handler gin.HandlerFunc) apiJSONResponse {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequestWithContext(context.Background(), http.MethodPost, target, strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	handler(c)
+	return decodeAPIResponse(t, rec)
+}
+
+func performAPIFormPost(t *testing.T, target string, form url.Values, handler gin.HandlerFunc) apiJSONResponse {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequestWithContext(context.Background(), http.MethodPost, target, strings.NewReader(form.Encode()))
+	c.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	handler(c)
+	return decodeAPIResponse(t, rec)
+}
+
+func seedPurityTestNodes(t *testing.T) map[string]models.Node {
+	t.Helper()
+	specs := []models.Node{
+		{
+			Name:          "node-s",
+			LinkName:      "node-s",
+			Link:          "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.1.1:8388#node-s",
+			Source:        "manual",
+			QualityStatus: models.QualityStatusSuccess,
+			FraudScore:    5,
+			IsResidential: true,
+			PurityScore:   5,
+			PurityTier:    models.PurityTierS,
+		},
+		{
+			Name:          "node-a",
+			LinkName:      "node-a",
+			Link:          "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.1.2:8388#node-a",
+			Source:        "manual",
+			QualityStatus: models.QualityStatusSuccess,
+			FraudScore:    18,
+			PurityScore:   18,
+			PurityTier:    models.PurityTierA,
+		},
+		{
+			Name:          "node-b",
+			LinkName:      "node-b",
+			Link:          "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.1.3:8388#node-b",
+			Source:        "manual",
+			QualityStatus: models.QualityStatusSuccess,
+			FraudScore:    38,
+			PurityScore:   38,
+			PurityTier:    models.PurityTierB,
+		},
+		{
+			Name:          "node-d",
+			LinkName:      "node-d",
+			Link:          "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.1.4:8388#node-d",
+			Source:        "manual",
+			QualityStatus: models.QualityStatusSuccess,
+			FraudScore:    88,
+			PurityScore:   88,
+			PurityTier:    models.PurityTierD,
+		},
+		{
+			Name:          "node-untested",
+			LinkName:      "node-untested",
+			Link:          "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.1.5:8388#node-untested",
+			Source:        "manual",
+			QualityStatus: models.QualityStatusUntested,
+			FraudScore:    -1,
+			PurityScore:   -1,
+			PurityTier:    "",
+		},
+	}
+	byName := make(map[string]models.Node, len(specs))
+	for i := range specs {
+		if err := specs[i].Add(); err != nil {
+			t.Fatalf("seed node %s: %v", specs[i].Name, err)
+		}
+		byName[specs[i].Name] = specs[i]
+	}
+	return byName
+}
+
+func TestNodeGetAndIDsPurityFilterAndSort(t *testing.T) {
+	setupPurityAPITestDB(t)
+	seeded := seedPurityTestNodes(t)
+
+	// 1. Multi-select purityTiers[] including "untested" across both NodeGet and NodeGetIDs.
+	getResp := performAPIGET(t, "/api/v1/nodes/get?purityTiers[]=S&purityTiers[]=untested", NodeGet)
+	if getResp.Code != 200 {
+		t.Fatalf("NodeGet purityTiers[] failed: %+v", getResp)
+	}
+	var gotNodes []models.Node
+	if err := json.Unmarshal(getResp.Data, &gotNodes); err != nil {
+		t.Fatalf("unmarshal NodeGet nodes: %v", err)
+	}
+	if len(gotNodes) != 2 {
+		t.Fatalf("expected 2 nodes for purityTiers[]=[S,untested], got %d (%+v)", len(gotNodes), gotNodes)
+	}
+
+	idsResp := performAPIGET(t, "/api/v1/nodes/ids?purityTiers[]=S&purityTiers[]=untested", NodeGetIDs)
+	if idsResp.Code != 200 {
+		t.Fatalf("NodeGetIDs purityTiers[] failed: %+v", idsResp)
+	}
+	var gotIDs []int
+	if err := json.Unmarshal(idsResp.Data, &gotIDs); err != nil {
+		t.Fatalf("unmarshal NodeGetIDs: %v", err)
+	}
+	wantIDs := map[int]bool{
+		seeded["node-s"].ID:        true,
+		seeded["node-untested"].ID: true,
+	}
+	if len(gotIDs) != len(wantIDs) {
+		t.Fatalf("NodeGetIDs len = %d, want %d (got=%v)", len(gotIDs), len(wantIDs), gotIDs)
+	}
+	for _, id := range gotIDs {
+		if !wantIDs[id] {
+			t.Fatalf("unexpected node ID %d in purityTiers[]=[S,untested] result %v", id, gotIDs)
+		}
+	}
+
+	// 2. Comma-separated purityTiers=a,d (case-insensitive) + paginated NodeGet.
+	paginatedResp := performAPIGET(t, "/api/v1/nodes/get?purityTiers=a,d&page=1&pageSize=10&sortBy=purity&sortOrder=desc", NodeGet)
+	if paginatedResp.Code != 200 {
+		t.Fatalf("paginated NodeGet purityTiers=a,d failed: %+v", paginatedResp)
+	}
+	var pagePayload struct {
+		Items []models.Node `json:"items"`
+		Total int64         `json:"total"`
+	}
+	if err := json.Unmarshal(paginatedResp.Data, &pagePayload); err != nil {
+		t.Fatalf("unmarshal paginated NodeGet: %v", err)
+	}
+	if pagePayload.Total != 2 || len(pagePayload.Items) != 2 {
+		t.Fatalf("expected total=2 items=2 for purityTiers=a,d, got total=%d len=%d", pagePayload.Total, len(pagePayload.Items))
+	}
+	if pagePayload.Items[0].ID != seeded["node-d"].ID || pagePayload.Items[1].ID != seeded["node-a"].ID {
+		t.Fatalf("expected desc purity order [node-d, node-a], got [%s, %s]", pagePayload.Items[0].Name, pagePayload.Items[1].Name)
+	}
+
+	idsCommaResp := performAPIGET(t, "/api/v1/nodes/ids?purityTiers=a,d", NodeGetIDs)
+	var commaIDs []int
+	if err := json.Unmarshal(idsCommaResp.Data, &commaIDs); err != nil {
+		t.Fatalf("unmarshal comma NodeGetIDs: %v", err)
+	}
+	if len(commaIDs) != 2 {
+		t.Fatalf("expected 2 IDs for purityTiers=a,d, got %v", commaIDs)
+	}
+
+	// 3. Backwards-compatible singular purityTier=b.
+	singleResp := performAPIGET(t, "/api/v1/nodes/ids?purityTier=b", NodeGetIDs)
+	var singleIDs []int
+	if err := json.Unmarshal(singleResp.Data, &singleIDs); err != nil {
+		t.Fatalf("unmarshal singular purityTier IDs: %v", err)
+	}
+	if len(singleIDs) != 1 || singleIDs[0] != seeded["node-b"].ID {
+		t.Fatalf("purityTier=b IDs = %v, want [%d]", singleIDs, seeded["node-b"].ID)
+	}
+
+	// 4. sortBy=purity asc & desc always keep untested node at the very end.
+	ascResp := performAPIGET(t, "/api/v1/nodes/get?sortBy=purity&sortOrder=asc", NodeGet)
+	var ascNodes []models.Node
+	if err := json.Unmarshal(ascResp.Data, &ascNodes); err != nil {
+		t.Fatalf("unmarshal asc purity nodes: %v", err)
+	}
+	wantAsc := []string{"node-s", "node-a", "node-b", "node-d", "node-untested"}
+	if len(ascNodes) != len(wantAsc) {
+		t.Fatalf("asc nodes count = %d, want %d", len(ascNodes), len(wantAsc))
+	}
+	for i, want := range wantAsc {
+		if ascNodes[i].Name != want {
+			t.Fatalf("asc[%d] = %q, want %q", i, ascNodes[i].Name, want)
+		}
+	}
+
+	descResp := performAPIGET(t, "/api/v1/nodes/get?sortBy=purity&sortOrder=desc", NodeGet)
+	var descNodes []models.Node
+	if err := json.Unmarshal(descResp.Data, &descNodes); err != nil {
+		t.Fatalf("unmarshal desc purity nodes: %v", err)
+	}
+	wantDesc := []string{"node-d", "node-b", "node-a", "node-s", "node-untested"}
+	if len(descNodes) != len(wantDesc) {
+		t.Fatalf("desc nodes count = %d, want %d", len(descNodes), len(wantDesc))
+	}
+	for i, want := range wantDesc {
+		if descNodes[i].Name != want {
+			t.Fatalf("desc[%d] = %q, want %q", i, descNodes[i].Name, want)
+		}
+	}
+}
+
+func TestNodePurityCheckEndpoint(t *testing.T) {
+	setupPurityAPITestDB(t)
+	proxy := testutil.NewTrackingProxy(t, "")
+
+	n1 := &models.Node{
+		Name:          "hk-res-1",
+		LinkName:      "hk-res-1",
+		Link:          "ss://YWVzLTEyOC1nY206cGFzcw==@203.0.113.10:8388#hk-res-1",
+		LandingIP:     "203.0.113.88",
+		QualityStatus: models.QualityStatusSuccess,
+		FraudScore:    5,
+		IsResidential: true,
+	}
+	n2 := &models.Node{
+		Name:          "hk-res-2",
+		LinkName:      "hk-res-2",
+		Link:          "ss://YWVzLTEyOC1nY206cGFzcw==@203.0.113.11:8388#hk-res-2",
+		LandingIP:     "203.0.113.88",
+		QualityStatus: models.QualityStatusSuccess,
+		FraudScore:    5,
+		IsResidential: true,
+	}
+	nOther := &models.Node{
+		Name:          "jp-other",
+		LinkName:      "jp-other",
+		Link:          "ss://YWVzLTEyOC1nY206cGFzcw==@198.51.100.12:8388#jp-other",
+		LandingIP:     "198.51.100.77",
+		QualityStatus: models.QualityStatusSuccess,
+		FraudScore:    45,
+	}
+	for _, n := range []*models.Node{n1, n2, nOther} {
+		if err := n.Add(); err != nil {
+			t.Fatalf("add node %s: %v", n.Name, err)
+		}
+	}
+
+	var calls atomic.Int32
+	var scamCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch {
+		case r.URL.Path == "/v1/info":
+			_, _ = io.WriteString(w, `{"ip":"203.0.113.88","isBroadcast":false,"isResidential":true,"fraudScore":5}`)
+		case strings.HasPrefix(r.URL.Path, "/203.0.113.88"):
+			_, _ = io.WriteString(w, `{"ip":"203.0.113.88","isp":{"asn":"AS4760","org":"HKT","isp":"HKT"},"risk":{"risk_score":4,"is_datacenter":false}}`)
+		case strings.HasPrefix(r.URL.Path, "/v2/203.0.113.88"):
+			_, _ = io.WriteString(w, `{"status":"ok","203.0.113.88":{"proxy":"no","type":"Residential","risk":6,"provider":"HKT"}}`)
+		case r.URL.Path == "/ip/203.0.113.88":
+			scamCalls.Add(1)
+			_, _ = io.WriteString(w, `<html><pre>{"score":"3"}</pre><table><tr><th>Firehol</th><td>No</td></tr><tr><th>Spamhaus</th><td>No</td></tr></table></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Cleanup(purity.SetDefaultClientForTest(purity.NewClient(purity.ClientConfig{
+		IPPurePrimaryURL:   srv.URL + "/v1/info",
+		IPPureFallbackURL:  srv.URL + "/v1/info",
+		IPQueryBaseURL:     srv.URL,
+		ProxyCheckBaseURL:  srv.URL,
+		ScamalyticsBaseURL: srv.URL,
+	})))
+	t.Cleanup(purity.SetAdapterFactoryForTest(func(node models.Node) (constant.Proxy, error) {
+		return proxy, nil
+	}))
+
+	// 1. Invalid requests must fail without touching upstream.
+	for _, bad := range []struct {
+		name string
+		body string
+	}{
+		{"malformed json", `{bad`},
+		{"zero id", `{"id":0}`},
+		{"negative id", `{"id":-5}`},
+		{"nonexistent node", `{"id":999999}`},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			resp := performAPIJSONPost(t, "/api/v1/nodes/purity-check", bad.body, NodePurityCheck)
+			if resp.Code == 200 {
+				t.Fatalf("expected error response for %s, got %+v", bad.name, resp)
+			}
+		})
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("invalid requests should trigger 0 upstream calls, got %d", calls.Load())
+	}
+
+	// 2. Valid request with includeScamalytics omitted (defaults to true) & force=true.
+	reqBody := `{"id":` + strconv.Itoa(n1.ID) + `,"force":true}`
+	resp1 := performAPIJSONPost(t, "/api/v1/nodes/purity-check", reqBody, NodePurityCheck)
+	if resp1.Code != 200 || resp1.Msg != "纯净度检测完成" {
+		t.Fatalf("unexpected purity-check response: %+v", resp1)
+	}
+	var payload1 purity.PurityCheckResponse
+	if err := json.Unmarshal(resp1.Data, &payload1); err != nil {
+		t.Fatalf("unmarshal PurityCheckResponse: %v data=%s", err, string(resp1.Data))
+	}
+	if payload1.Node.ID != n1.ID || payload1.Node.PurityTier != models.PurityTierS || payload1.Node.PurityScore < 0 {
+		t.Fatalf("unexpected updated node: %+v", payload1.Node)
+	}
+	if payload1.Report.Tier != models.PurityTierS || payload1.Report.FromCache || len(payload1.Report.Sources) != 4 {
+		t.Fatalf("unexpected 4-source report: %+v", payload1.Report)
+	}
+	if payload1.SiblingUpdatedCount != 2 {
+		t.Fatalf("SiblingUpdatedCount = %d, want 2", payload1.SiblingUpdatedCount)
+	}
+	if calls.Load() != 4 || scamCalls.Load() != 1 {
+		t.Fatalf("expected 4 total / 1 scamalytics call, got %d / %d", calls.Load(), scamCalls.Load())
+	}
+
+	// Sibling sharing the same landing IP should be updated; unrelated node must stay untouched.
+	sib, ok := models.GetNodeByID(n2.ID)
+	if !ok || sib.PurityTier != models.PurityTierS || sib.PurityScore != payload1.Report.Score {
+		t.Fatalf("sibling n2 not updated: %+v", sib)
+	}
+	other, ok := models.GetNodeByID(nOther.ID)
+	if !ok || other.PurityTier == models.PurityTierS {
+		t.Fatalf("unrelated node should not receive S tier: %+v", other)
+	}
+
+	// 3. Second call on sibling with force=false reuses 7-day cache (0 new HTTP calls).
+	resp2 := performAPIJSONPost(t, "/api/v1/nodes/purity-check", `{"id":`+strconv.Itoa(n2.ID)+`,"force":false}`, NodePurityCheck)
+	if resp2.Code != 200 {
+		t.Fatalf("cached purity-check failed: %+v", resp2)
+	}
+	var payload2 purity.PurityCheckResponse
+	if err := json.Unmarshal(resp2.Data, &payload2); err != nil {
+		t.Fatalf("unmarshal cached PurityCheckResponse: %v", err)
+	}
+	if !payload2.Report.FromCache || payload2.Report.Tier != models.PurityTierS {
+		t.Fatalf("expected cached S report, got %+v", payload2.Report)
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("cache hit should trigger 0 extra calls, got %d", calls.Load())
+	}
+
+	// 4. Explicit includeScamalytics=false & force=true skips Scamalytics (3 calls).
+	resp3 := performAPIJSONPost(t, "/api/v1/nodes/purity-check", `{"id":`+strconv.Itoa(n1.ID)+`,"includeScamalytics":false,"force":true}`, NodePurityCheck)
+	if resp3.Code != 200 {
+		t.Fatalf("3-source purity-check failed: %+v", resp3)
+	}
+	var payload3 purity.PurityCheckResponse
+	if err := json.Unmarshal(resp3.Data, &payload3); err != nil {
+		t.Fatalf("unmarshal 3-source PurityCheckResponse: %v", err)
+	}
+	if len(payload3.Report.Sources) != 3 || scamCalls.Load() != 1 {
+		t.Fatalf("expected 3 sources without scamalytics call, got sources=%v scamCalls=%d", payload3.Report.Sources, scamCalls.Load())
+	}
+}
+
+func TestSubscriptionAndPreviewPurityTiers(t *testing.T) {
+	setupPurityAPITestDB(t)
+	seeded := seedPurityTestNodes(t)
+	allNodeIDs := []int{
+		seeded["node-s"].ID,
+		seeded["node-a"].ID,
+		seeded["node-b"].ID,
+		seeded["node-d"].ID,
+		seeded["node-untested"].ID,
+	}
+	nodeIDStrings := make([]string, 0, len(allNodeIDs))
+	for _, id := range allNodeIDs {
+		nodeIDStrings = append(nodeIDStrings, strconv.Itoa(id))
+	}
+	nodeIDsCSV := strings.Join(nodeIDStrings, ",")
+
+	// 1. SubAdd persists normalized PurityTiers and bumps subscription render version.
+	verBeforeAdd := cache.GetSubscriptionRenderVersion()
+	addResp := performAPIFormPost(t, "/api/v1/subcription/add", url.Values{
+		"name":         {"purity-sub"},
+		"nodeIds":      {nodeIDsCSV},
+		"PurityTiers":  {"a, s, invalid, A"},
+		"NodeNameRule": {"$Name [$PurityTier-$PurityScore]"},
+	}, SubAdd)
+	if addResp.Code != 200 {
+		t.Fatalf("SubAdd failed: %+v", addResp)
+	}
+	if cache.GetSubscriptionRenderVersion() <= verBeforeAdd {
+		t.Fatalf("expected SubAdd to bump subscription render version")
+	}
+
+	var storedSub models.Subcription
+	storedSub.Name = "purity-sub"
+	if err := storedSub.Find(); err != nil {
+		t.Fatalf("find created subscription: %v", err)
+	}
+	if storedSub.PurityTiers != "S,A" {
+		t.Fatalf("stored PurityTiers = %q, want %q", storedSub.PurityTiers, "S,A")
+	}
+
+	// Saved subscription preview respects PurityTiers and renders $PurityTier / $PurityScore.
+	savedPrevResp := performAPIJSONPost(t, "/api/v1/subcription/preview", `{"SubscriptionID":`+strconv.Itoa(storedSub.ID)+`}`, PreviewSubscriptionNodes)
+	if savedPrevResp.Code != 200 {
+		t.Fatalf("saved PreviewSubscriptionNodes failed: %+v", savedPrevResp)
+	}
+	var savedPreview models.PreviewResult
+	if err := json.Unmarshal(savedPrevResp.Data, &savedPreview); err != nil {
+		t.Fatalf("unmarshal saved preview: %v", err)
+	}
+	if len(savedPreview.Nodes) != 2 {
+		t.Fatalf("saved preview node count = %d, want 2 (S,A)", len(savedPreview.Nodes))
+	}
+	if savedPreview.Nodes[0].PreviewName != "node-s [S-5]" || savedPreview.Nodes[1].PreviewName != "node-a [A-18]" {
+		t.Fatalf("unexpected saved preview names: %q, %q", savedPreview.Nodes[0].PreviewName, savedPreview.Nodes[1].PreviewName)
+	}
+
+	// 2. Draft form preview with PurityTiers & $PurityTier/$PurityScore rule.
+	formPreviewReq, err := json.Marshal(PreviewRequest{
+		NodeIDs:      allNodeIDs,
+		PurityTiers:  "s, untested",
+		NodeNameRule: "$Name|$PurityTier|$PurityScore",
+	})
+	if err != nil {
+		t.Fatalf("marshal PreviewRequest: %v", err)
+	}
+	formPrevResp := performAPIJSONPost(t, "/api/v1/subcription/preview", string(formPreviewReq), PreviewSubscriptionNodes)
+	if formPrevResp.Code != 200 {
+		t.Fatalf("form PreviewSubscriptionNodes failed: %+v", formPrevResp)
+	}
+	var formPreview models.PreviewResult
+	if err := json.Unmarshal(formPrevResp.Data, &formPreview); err != nil {
+		t.Fatalf("unmarshal form preview: %v", err)
+	}
+	if formPreview.TotalCount != 5 || formPreview.FilteredCount != 2 || len(formPreview.Nodes) != 2 {
+		t.Fatalf("unexpected form preview counts: total=%d filtered=%d len=%d", formPreview.TotalCount, formPreview.FilteredCount, len(formPreview.Nodes))
+	}
+	if formPreview.Nodes[0].PreviewName != "node-s|S|5" || formPreview.Nodes[1].PreviewName != "node-untested||" {
+		t.Fatalf("unexpected form preview names: %q, %q", formPreview.Nodes[0].PreviewName, formPreview.Nodes[1].PreviewName)
+	}
+
+	// 3. SubUpdate supports lowercase purityTiers fallback and bumps render version.
+	verBeforeUpdate := cache.GetSubscriptionRenderVersion()
+	updResp := performAPIFormPost(t, "/api/v1/subcription/update", url.Values{
+		"oldname":      {"purity-sub"},
+		"name":         {"purity-sub"},
+		"nodeIds":      {nodeIDsCSV},
+		"purityTiers":  {"b, untested"},
+		"NodeNameRule": {"$Name-$PurityTier"},
+	}, SubUpdate)
+	if updResp.Code != 200 {
+		t.Fatalf("SubUpdate failed: %+v", updResp)
+	}
+	if cache.GetSubscriptionRenderVersion() <= verBeforeUpdate {
+		t.Fatalf("expected SubUpdate to bump subscription render version")
+	}
+
+	var updatedSub models.Subcription
+	updatedSub.ID = storedSub.ID
+	if err := updatedSub.Find(); err != nil {
+		t.Fatalf("reload updated subscription: %v", err)
+	}
+	if updatedSub.PurityTiers != "B,untested" {
+		t.Fatalf("updated PurityTiers = %q, want %q", updatedSub.PurityTiers, "B,untested")
+	}
+
+	// Verify saved subscription reflects updated filter B + untested.
+	updatedPrevResp := performAPIJSONPost(t, "/api/v1/subcription/preview", `{"SubscriptionID":`+strconv.Itoa(storedSub.ID)+`}`, PreviewSubscriptionNodes)
+	var updatedPreview models.PreviewResult
+	if err := json.Unmarshal(updatedPrevResp.Data, &updatedPreview); err != nil {
+		t.Fatalf("unmarshal updated preview: %v", err)
+	}
+	if len(updatedPreview.Nodes) != 2 || updatedPreview.Nodes[0].PreviewName != "node-b-B" || updatedPreview.Nodes[1].PreviewName != "node-untested-" {
+		t.Fatalf("unexpected updated preview nodes: %+v", updatedPreview.Nodes)
+	}
+
+	// 4. SubUpdate clearing PurityTiers resets filter to unlimited.
+	clearResp := performAPIFormPost(t, "/api/v1/subcription/update", url.Values{
+		"oldname":     {"purity-sub"},
+		"name":        {"purity-sub"},
+		"nodeIds":     {nodeIDsCSV},
+		"PurityTiers": {""},
+	}, SubUpdate)
+	if clearResp.Code != 200 {
+		t.Fatalf("SubUpdate clear failed: %+v", clearResp)
+	}
+	var clearedSub models.Subcription
+	clearedSub.ID = storedSub.ID
+	if err := clearedSub.Find(); err != nil {
+		t.Fatalf("reload cleared subscription: %v", err)
+	}
+	if clearedSub.PurityTiers != "" {
+		t.Fatalf("cleared PurityTiers = %q, want empty", clearedSub.PurityTiers)
+	}
+}

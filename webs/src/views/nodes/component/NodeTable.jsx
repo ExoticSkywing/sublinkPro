@@ -31,6 +31,7 @@ import TuneIcon from '@mui/icons-material/Tune';
 
 // project imports
 import NodeProtocolChip from './NodeProtocolChip';
+import PurityTierChip from './PurityTierChip';
 
 // utils
 import {
@@ -479,8 +480,17 @@ export default function NodeTable({
                   bgcolor: resizing?.columnKey === 'ipFeatures' ? alpha(theme.palette.primary.main, 0.08) : 'transparent',
                   transition: 'background-color 0.15s ease'
                 }}
+                sortDirection={sortBy === 'purity' ? sortOrder : false}
               >
-                {t('nodes.table.ipFeatures')}
+                <Tooltip title={t('nodes.table.puritySortTooltip')} arrow enterDelay={300}>
+                  <TableSortLabel
+                    active={sortBy === 'purity'}
+                    direction={sortBy === 'purity' ? sortOrder : 'asc'}
+                    onClick={() => onSort('purity')}
+                  >
+                    {t('nodes.table.ipFeatures')}
+                  </TableSortLabel>
+                </Tooltip>
                 <ResizeHandle columnKey="ipFeatures" />
               </TableCell>
               <TableCell align="right" className="actions-cell" sx={{ width: 140, minWidth: 140, pr: 0.5 }}>
@@ -712,6 +722,7 @@ export default function NodeTable({
                             )
                           ) : (
                             <>
+                              <PurityTierChip node={node} hideUntested />
                               {ipTypeDisplay.tooltip ? (
                                 <Tooltip title={ipTypeDisplay.tooltip}>
                                   <Chip

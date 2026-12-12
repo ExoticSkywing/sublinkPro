@@ -40,6 +40,7 @@ type PreviewRequest struct {
 	ResidentialType    string   `json:"ResidentialType"`   // 住宅属性过滤
 	IPType             string   `json:"IPType"`            // IP类型过滤
 	QualityStatus      string   `json:"QualityStatus"`
+	PurityTiers        string   `json:"PurityTiers"` // 允许的纯净度档位（逗号分隔，如 "S,A,B"，空=不限制）
 	UnlockProvider     string   `json:"UnlockProvider"`
 	UnlockStatus       string   `json:"UnlockStatus"`
 	UnlockKeyword      string   `json:"UnlockKeyword"`
@@ -171,6 +172,7 @@ func previewFormSubscription(req PreviewRequest) (*models.PreviewResult, error) 
 		ResidentialType:    req.ResidentialType,
 		IPType:             req.IPType,
 		QualityStatus:      req.QualityStatus,
+		PurityTiers:        normalizePurityTiersCSV(req.PurityTiers),
 		UnlockProvider:     models.NormalizeUnlockProvider(req.UnlockProvider),
 		UnlockStatus:       strings.TrimSpace(req.UnlockStatus),
 		UnlockKeyword:      strings.TrimSpace(req.UnlockKeyword),

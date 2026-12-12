@@ -2339,7 +2339,8 @@
       "copyLink": "复制链接",
       "editProtocol": "协议参数",
       "edit": "编辑",
-      "delete": "删除"
+      "delete": "删除",
+      "puritySortTooltip": "点击按多源 IP 纯净度评分排序（越低越纯净）"
     },
     "profileSelect": {
       "title": "选择检测策略",
@@ -2391,6 +2392,87 @@
         "keyword": "关键词",
         "inactive": "当前未启用解锁筛选。点击下方按钮后再添加具体规则。",
         "addRule": "新增解锁规则"
+      },
+      "purityTiers": "纯净度档位",
+      "purityTiersPlaceholder": "选择 S / A / B / C / D / 未检测"
+    },
+    "purity": {
+      "tiers": {
+        "S": {
+          "label": "S 级 · 极净原生住宅",
+          "short": "S 级",
+          "desc": "综合分 0-15，多源零黑名单且原生住宅特征优秀，适合高敏支付、AI 与核心业务"
+        },
+        "A": {
+          "label": "A 级 · 纯净优质",
+          "short": "A 级",
+          "desc": "综合分 16-30，风险极低，适合付费主力节点池与日常流媒体解锁"
+        },
+        "B": {
+          "label": "B 级 · 常规可用",
+          "short": "B 级",
+          "desc": "综合分 31-50，常规机房或轻度风险，适合日常浏览与通用代理"
+        },
+        "C": {
+          "label": "C 级 · 轻度风控",
+          "short": "C 级",
+          "desc": "综合分 51-75，存在代理/机房风险或触发轻度黑名单，部分站点可能弹出验证"
+        },
+        "D": {
+          "label": "D 级 · 高危污染",
+          "short": "D 级",
+          "desc": "综合分 76-100，严重黑名单命中或高危滥用记录，建议隔离或剔除出主力池"
+        },
+        "untested": {
+          "label": "未检测",
+          "short": "未检测",
+          "desc": "尚未完成 IP 纯净度检测，可在节点详情中发起深度纯净度体检或等待批量巡检"
+        }
+      },
+      "tooltip": {
+        "score": "综合风险分：{{score}} / 100（越低越纯净）",
+        "sources": "聚合源：{{sources}}",
+        "blacklistHits": "外部黑名单命中：{{count}} 项",
+        "fromCache": "来自落地 IP 7 天复用缓存"
+      },
+      "panel": {
+        "title": "多源 IP 纯净度诊断",
+        "subtitle": "四源融合五档评级（S/A/B/C/D），越低分越纯净",
+        "compositeScore": "综合分 {{score}}",
+        "rawScore": "加权原分 {{score}}",
+        "fromCacheBadge": "7 天缓存复用",
+        "checkedAt": "检测于 {{time}}",
+        "scamalyticsSkipped": "目标站点触发反爬保护已自动跳过 HTML 页，已由三源 JSON 完成精准评级",
+        "emptyHint": "当前节点尚未生成多源 IP 纯净度报告，点击右上角「深度纯净度体检」可即时聚合 IPPure / ipquery.io / ProxyCheck.io / Scamalytics 四源详情。"
+      },
+      "deepCheck": {
+        "button": "深度纯净度体检",
+        "checking": "深度体检中...",
+        "success": "深度纯净度体检完成：{{tier}} 级（综合分 {{score}}）",
+        "successWithSiblings": "深度纯净度体检完成：{{tier}} 级（综合分 {{score}}），已同步更新同落地 IP 的 {{count}} 个节点",
+        "failed": "深度纯净度体检失败，请确认节点代理可用后重试"
+      },
+      "sources": {
+        "fraudScore": "欺诈分 {{score}}",
+        "riskScore": "风险分 {{score}}",
+        "noRiskFlags": "无高危风险标记",
+        "proxyDetected": "命中代理/VPN",
+        "proxyClean": "非公开代理",
+        "provider": "服务商：{{provider}}",
+        "residentialProxyScore": "家宽代理分 {{score}}",
+        "lastProxyProvider": "最近代理商：{{provider}}",
+        "externalBlacklists": "外部黑名单校验（5 项）",
+        "proxyRisks": "代理风险特征（6 项）",
+        "listed": "已拉黑",
+        "flagged": "已命中",
+        "clean": "正常",
+        "flags": {
+          "datacenter": "机房 IP",
+          "vpn": "VPN",
+          "proxy": "代理",
+          "tor": "Tor",
+          "mobile": "移动蜂窝"
+        }
       }
     }
   },
@@ -2521,7 +2603,11 @@
         "tags": "标签",
         "tagsDesc": "所有标签(竖线｜分隔)",
         "tagGroup": "标签组",
-        "tagGroupDesc": "指定标签组中的标签(点击选择标签组)"
+        "tagGroupDesc": "指定标签组中的标签(点击选择标签组)",
+        "purityTier": "纯净度档位",
+        "purityTierDesc": "多源 IP 纯净度五档评级（S/A/B/C/D）",
+        "purityScore": "纯净度评分",
+        "purityScoreDesc": "多源 IP 纯净度综合评分（0-100，越低越纯净）"
       }
     },
     "mobileCard": {
@@ -3251,7 +3337,11 @@
         "ipType": "IP类型",
         "nativeIp": "原生IP",
         "broadcastIp": "广播IP",
-        "ipTypeHelper": "仅完整结果才会显示原生/广播属性；信息不全不会被误判为原生或广播"
+        "ipTypeHelper": "仅完整结果才会显示原生/广播属性；信息不全不会被误判为原生或广播",
+        "purityTiers": "允许的纯净度档位",
+        "purityTiersUnrestricted": "不限制（全部放行）",
+        "purityTiersSelected": "已选 {{count}} 档",
+        "purityTiersHelper": "点击多选允许进入该订阅池的纯净度档位，不选表示不限。推荐：高敏 / 付费主力池选 S + A + B，免费盲盒池选 B + C。"
       },
       "nodeDeduplication": {
         "configured": "已配置"
@@ -3285,7 +3375,9 @@
         "varFraudScoreIcon": "欺诈图标(⚪🟢🟡🟠🔴⚫/⛔️)",
         "varTags": "所有标签(竖线分隔)",
         "varTagGroup": "指定标签组中的标签",
-        "preview": "预览："
+        "preview": "预览：",
+        "varPurityTier": "多源 IP 纯净度档位（S / A / B / C / D）",
+        "varPurityScore": "多源 IP 纯净度综合分（0-100，越低越纯净）"
       },
       "advanced": {
         "configured": "已配置 {{count}} 项",
@@ -3746,7 +3838,9 @@
       "linkAddress": "地址",
       "linkPort": "端口",
       "dialerProxyName": "前置代理",
-      "link": "节点链接"
+      "link": "节点链接",
+      "purityTier": "纯净度档位",
+      "purityScore": "纯净度评分"
     },
     "status": {
       "untested": "未测速",

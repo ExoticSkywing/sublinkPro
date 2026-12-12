@@ -11,6 +11,7 @@ import { getProtocolPresentation } from '../../../utils/protocolPresentation';
 import { withAlpha } from '../../../utils/colorUtils';
 import { getCountryDisplay } from '../../../utils/countryDisplay';
 import { getNodeDisplayName } from 'utils/nodeDisplayName';
+import PurityTierChip from 'views/nodes/component/PurityTierChip';
 
 import { useTranslation } from 'react-i18next';
 
@@ -218,6 +219,8 @@ export default function NodePreviewCard({ node, onClick }) {
 
         <Box sx={{ flex: 1 }} />
 
+        <PurityTierChip node={node} compact showScore={false} hideUntested />
+
         <Stack
           direction="row"
           alignItems="center"
@@ -259,7 +262,11 @@ NodePreviewCard.propTypes = {
     SpeedStatus: PropTypes.oneOfType([PropTypes.string, PropTypes.number]),
     Group: PropTypes.string,
     Tags: PropTypes.string,
-    Link: PropTypes.string
+    Link: PropTypes.string,
+    QualityStatus: PropTypes.string,
+    PurityTier: PropTypes.string,
+    PurityScore: PropTypes.number,
+    PurityDetail: PropTypes.string
   }).isRequired,
   onClick: PropTypes.func.isRequired
 };

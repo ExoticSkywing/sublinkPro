@@ -245,3 +245,13 @@ export function getNodeProtocols() {
     method: 'get'
   });
 }
+
+// 按需单节点深度 IP 纯净度检测（四源聚合：IPPure + ipquery + ProxyCheck + Scamalytics）
+export function checkNodePurity(data) {
+  return request({
+    url: '/v1/nodes/purity-check',
+    method: 'post',
+    data,
+    timeout: 30000
+  });
+}

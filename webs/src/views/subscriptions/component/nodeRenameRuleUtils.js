@@ -15,6 +15,8 @@ const sampleValues = {
   $Residential: 'Residential',
   $FraudScoreIcon: '🟢',
   $FraudScore: '15',
+  $PurityTier: 'S',
+  $PurityScore: '6',
   $Unlock: 'Netflix-US',
   $UnlockStatus: 'available',
   $UnlockLabel: '解锁',
@@ -59,7 +61,7 @@ export const parseNodeRenameRule = (rule) => {
     }
   };
   const variablePattern =
-    /\$(Name|LinkName|LinkCountryName|LinkCountry|Flag|SpeedIcon|Speed|DelayIcon|Delay|IpType|Residential|FraudScoreIcon|FraudScore|Unlock\([^)]+\)|UnlockStatus|UnlockLabel|UnlockRegion|Unlock|Group|Source|DuplicateIndex|Index|Protocol|Tags|TagGroup\([^)]+\))/g;
+    /\$(Name|LinkName|LinkCountryName|LinkCountry|Flag|SpeedIcon|Speed|DelayIcon|Delay|IpType|Residential|FraudScoreIcon|FraudScore|PurityTier|PurityScore|Unlock\([^)]+\)|UnlockStatus|UnlockLabel|UnlockRegion|Unlock|Group|Source|DuplicateIndex|Index|Protocol|Tags|TagGroup\([^)]+\))/g;
   for (const part of splitServiceMarks(rule)) {
     if (part.marks) {
       items.push({ id: `var-${id++}`, type: 'serviceMarks', ...part });

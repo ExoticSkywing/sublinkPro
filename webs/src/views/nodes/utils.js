@@ -189,6 +189,8 @@ export const resolveNodeConditionOptionSource = (optionSource, includeAll = fals
       return getUnlockProviderOptions();
     case 'unlockStatuses':
       return getUnlockStatusOptions(includeAll);
+    case 'purityTiers':
+      return PURITY_TIER_OPTIONS;
     default:
       return [];
   }
@@ -968,3 +970,155 @@ export const getResidentialDisplay = (isResidential, qualityStatus = QUALITY_STA
 };
 
 export const getQualityStatusDisplay = (qualityStatus, qualityFamily) => getQualityStatusMeta(qualityStatus, qualityFamily);
+
+// ==============================|| 五档 IP 纯净度评级工具 ||============================== //
+
+export const PURITY_TIER_ORDER = ['S', 'A', 'B', 'C', 'D', 'untested'];
+
+export const PURITY_TIER_COLORS = {
+  S: '#059669',
+  A: '#16a34a',
+  B: '#2563eb',
+  C: '#d97706',
+  D: '#dc2626',
+  untested: '#6b7280'
+};
+
+export const PURITY_TIER_DARK_COLORS = {
+  S: '#34d399',
+  A: '#4ade80',
+  B: '#60a5fa',
+  C: '#fbbf24',
+  D: '#f87171',
+  untested: '#9ca3af'
+};
+
+export const PURITY_TIER_OPTIONS = [
+  {
+    value: 'S',
+    label: 'S (Ultra Pure)',
+    labelKey: 'nodes.purity.tiers.S.label',
+    shortLabelKey: 'nodes.purity.tiers.S.short',
+    descKey: 'nodes.purity.tiers.S.desc',
+    color: PURITY_TIER_COLORS.S,
+    darkColor: PURITY_TIER_DARK_COLORS.S
+  },
+  {
+    value: 'A',
+    label: 'A (Pure)',
+    labelKey: 'nodes.purity.tiers.A.label',
+    shortLabelKey: 'nodes.purity.tiers.A.short',
+    descKey: 'nodes.purity.tiers.A.desc',
+    color: PURITY_TIER_COLORS.A,
+    darkColor: PURITY_TIER_DARK_COLORS.A
+  },
+  {
+    value: 'B',
+    label: 'B (Standard)',
+    labelKey: 'nodes.purity.tiers.B.label',
+    shortLabelKey: 'nodes.purity.tiers.B.short',
+    descKey: 'nodes.purity.tiers.B.desc',
+    color: PURITY_TIER_COLORS.B,
+    darkColor: PURITY_TIER_DARK_COLORS.B
+  },
+  {
+    value: 'C',
+    label: 'C (Risky)',
+    labelKey: 'nodes.purity.tiers.C.label',
+    shortLabelKey: 'nodes.purity.tiers.C.short',
+    descKey: 'nodes.purity.tiers.C.desc',
+    color: PURITY_TIER_COLORS.C,
+    darkColor: PURITY_TIER_DARK_COLORS.C
+  },
+  {
+    value: 'D',
+    label: 'D (Polluted)',
+    labelKey: 'nodes.purity.tiers.D.label',
+    shortLabelKey: 'nodes.purity.tiers.D.short',
+    descKey: 'nodes.purity.tiers.D.desc',
+    color: PURITY_TIER_COLORS.D,
+    darkColor: PURITY_TIER_DARK_COLORS.D
+  },
+  {
+    value: 'untested',
+    label: 'Untested',
+    labelKey: 'nodes.purity.tiers.untested.label',
+    shortLabelKey: 'nodes.purity.tiers.untested.short',
+    descKey: 'nodes.purity.tiers.untested.desc',
+    color: PURITY_TIER_COLORS.untested,
+    darkColor: PURITY_TIER_DARK_COLORS.untested
+  }
+];
+
+export const SCAMALYTICS_BLACKLIST_KEYS = ['Firehol', 'IP2ProxyLite', 'IPsum', 'Spamhaus', 'X4Bnet Spambot'];
+
+export const SCAMALYTICS_PROXY_KEYS = ['Anonymizing VPN', 'Tor Exit Node', 'Server', 'Public Proxy', 'Web Proxy', 'Search Engine Robot'];
+
+export const PURITY_SOURCE_LABELS = {
+  ippure: 'IPPure',
+  ipquery: 'ipquery.io',
+  proxycheck: 'ProxyCheck.io',
+  scamalytics: 'Scamalytics'
+};
+
+export const normalizePurityTier = (tier) => {
+  if (typeof tier !== 'string') return 'untested';
+  const trimmed = tier.trim();
+  if (!trimmed) return 'untested';
+  const upper = trimmed.toUpperCase();
+  if (['S', 'A', 'B', 'C', 'D'].includes(upper)) {
+    return upper;
+  }
+  return 'untested';
+};
+
+export const resolveNodePurityTier = (node) => {
+  if (!node) return 'untested';
+  if (node.QualityStatus && node.QualityStatus !== QUALITY_STATUS.SUCCESS) {
+    return 'untested';
+  }
+  return normalizePurityTier(node.PurityTier);
+};
+
+export const getPurityTierMeta = (tier) => {
+  const normalized = normalizePurityTier(tier);
+  return PURITY_TIER_OPTIONS.find((item) => item.value === normalized) || PURITY_TIER_OPTIONS[PURITY_TIER_OPTIONS.length - 1];
+};
+
+export const parsePurityDetail = (raw) => {
+  if (!raw) return null;
+  if (typeof raw === 'object') return raw;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+export const formatPuritySourceLabel = (source) => {
+  const key = typeof source === 'string' ? source.trim().toLowerCase() : '';
+  return PURITY_SOURCE_LABELS[key] || source || '';
+};
+
+export const parsePurityTiersCsv = (value) => {
+  if (Array.isArray(value)) {
+    const unique = new Set(
+      value
+        .map((item) => {
+          const raw = typeof item === 'string' ? item.trim() : '';
+          if (!raw) return '';
+          return raw.toLowerCase() === 'untested' ? 'untested' : normalizePurityTier(raw);
+        })
+        .filter((item) => PURITY_TIER_ORDER.includes(item))
+    );
+    return PURITY_TIER_ORDER.filter((tier) => unique.has(tier));
+  }
+  if (typeof value !== 'string' || !value.trim()) return [];
+  return parsePurityTiersCsv(value.split(','));
+};
+
+export const formatPurityTiersCsv = (tiers) => parsePurityTiersCsv(tiers).join(',');

@@ -523,6 +523,46 @@ func evaluateCondition(node Node, cond TagCondition) bool {
 		return evaluateUnlockCondition(node, cond)
 	}
 
+	// 综合纯净度评分与欺诈评分：未测节点（< 0）数值比较统一按不命中处理
+	if cond.Field == "purity_score" {
+		score := getNodePurityScoreValue(node)
+		if score < 0 {
+			return false
+		}
+		switch cond.Operator {
+		case "equals":
+			return compareNumeric(score, cond.Value) == 0
+		case "not_equals":
+			return compareNumeric(score, cond.Value) != 0
+		case "greater_than":
+			return compareNumeric(score, cond.Value) > 0
+		case "less_than":
+			return compareNumeric(score, cond.Value) < 0
+		case "greater_or_equal":
+			return compareNumeric(score, cond.Value) >= 0
+		case "less_or_equal":
+			return compareNumeric(score, cond.Value) <= 0
+		default:
+			return false
+		}
+	}
+
+	if cond.Field == "purity_tier" {
+		actual := getNodePurityTierValue(node)
+		target := NormalizePurityTier(fmt.Sprintf("%v", cond.Value))
+		if target == "" {
+			target = strings.TrimSpace(fmt.Sprintf("%v", cond.Value))
+		}
+		switch cond.Operator {
+		case "equals":
+			return actual == target
+		case "not_equals":
+			return actual != target
+		default:
+			return matchTextCondition(actual, cond.Operator, target)
+		}
+	}
+
 	fieldValue := getNodeFieldValue(node, cond.Field)
 	compareValue := cond.Value
 
@@ -664,6 +704,10 @@ func getNodeFieldValue(node Node, field string) any {
 		return node.DialerProxyName
 	case "fraud_score":
 		return node.FraudScore
+	case "purity_tier":
+		return getNodePurityTierValue(node)
+	case "purity_score":
+		return getNodePurityScoreValue(node)
 	case "quality_status":
 		return getNodeQualityStatusValue(node)
 	case "unlock_provider":

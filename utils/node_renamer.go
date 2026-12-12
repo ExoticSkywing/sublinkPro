@@ -102,6 +102,8 @@ type NodeInfo struct {
 	IsBroadcast        bool    // IP来源：true=广播 false=原生
 	IsResidential      bool    // 是否住宅IP
 	FraudScore         int     // 欺诈评分（0-100，-1=未检测）
+	PurityTier         string  // 纯净度档位（S/A/B/C/D，空=未检测）
+	PurityScore        int     // 综合纯净度评分（0-100，-1=未检测）
 	QualityStatus      string
 	QualityFamily      string
 	LookupUnlockResult RenameUnlockLookup
@@ -583,6 +585,18 @@ func NewNodeNameReplacer(info NodeInfo) func(string) string {
 		{"$SpeedIcon", FormatSpeedIcon(info.Speed, info.SpeedStatus)},
 		{"$DelayIcon", FormatDelayIcon(info.DelayTime, info.DelayStatus)},
 		{"$FraudScoreIcon", FormatFraudScoreIcon(info.FraudScore, info.QualityStatus)},
+		{"$PurityScore", func() string {
+			if info.QualityStatus == qualityStatusSuccess && info.PurityScore >= 0 {
+				return fmt.Sprintf("%d", info.PurityScore)
+			}
+			return ""
+		}()},
+		{"$PurityTier", func() string {
+			if info.QualityStatus == qualityStatusSuccess && strings.TrimSpace(info.PurityTier) != "" {
+				return strings.ToUpper(strings.TrimSpace(info.PurityTier))
+			}
+			return ""
+		}()},
 		{"$FraudScore", func() string {
 			if info.QualityStatus != qualityStatusSuccess {
 				return formatQualityText(info)

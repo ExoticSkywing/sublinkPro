@@ -54,6 +54,9 @@ type Node struct {
 	IsBroadcast        bool      `gorm:"default:false"` // IP来源：true=广播IP false=原生IP
 	IsResidential      bool      `gorm:"default:false"` // 是否住宅IP
 	FraudScore         int       `gorm:"default:-1"`    // 欺诈评分（0-100，-1表示未检测）
+	PurityScore        int       `gorm:"default:-1" json:"PurityScore"`
+	PurityTier         string    `gorm:"size:8;default:'';index:idx_nodes_purity_tier" json:"PurityTier"`
+	PurityDetail       string    `gorm:"type:text" json:"PurityDetail"`
 	QualityStatus      string    `gorm:"size:32;default:'untested'"`
 	QualityFamily      string    `gorm:"size:16;default:''"`
 	UnlockSummary      string    `gorm:"type:text"`
@@ -381,6 +384,19 @@ func NormalizeNodeForImport(node *Node) {
 		}
 	}
 
+	if node.QualityStatus == QualityStatusSuccess {
+		if node.FraudScore >= 0 && (strings.TrimSpace(node.PurityTier) == "" || node.PurityScore < 0) {
+			score, tier, detail := ComputeL1Purity(node.FraudScore, node.IsResidential, node.IsBroadcast, time.Now().UTC())
+			node.PurityScore = score
+			node.PurityTier = tier
+			if strings.TrimSpace(node.PurityDetail) == "" {
+				node.PurityDetail = detail
+			}
+		}
+	} else if strings.TrimSpace(node.PurityTier) == "" && node.PurityScore == 0 {
+		node.PurityScore = -1
+	}
+
 	if node.QualityFamily == "" && node.LandingIP != "" {
 		if strings.Contains(node.LandingIP, ":") {
 			node.QualityFamily = QualityFamilyIPv6
@@ -473,6 +489,33 @@ func UpdateNodeFields(id int, updates map[string]any) error {
 		if linkCountry, ok := updates["link_country"].(string); ok {
 			cachedNode.LinkCountry = linkCountry
 		}
+		if landingIP, ok := updates["landing_ip"].(string); ok {
+			cachedNode.LandingIP = landingIP
+		}
+		if isBroadcast, ok := updates["is_broadcast"].(bool); ok {
+			cachedNode.IsBroadcast = isBroadcast
+		}
+		if isResidential, ok := updates["is_residential"].(bool); ok {
+			cachedNode.IsResidential = isResidential
+		}
+		if fraudScore, ok := updates["fraud_score"].(int); ok {
+			cachedNode.FraudScore = fraudScore
+		}
+		if qualityStatus, ok := updates["quality_status"].(string); ok {
+			cachedNode.QualityStatus = qualityStatus
+		}
+		if qualityFamily, ok := updates["quality_family"].(string); ok {
+			cachedNode.QualityFamily = qualityFamily
+		}
+		if purityScore, ok := updates["purity_score"].(int); ok {
+			cachedNode.PurityScore = purityScore
+		}
+		if purityTier, ok := updates["purity_tier"].(string); ok {
+			cachedNode.PurityTier = purityTier
+		}
+		if purityDetail, ok := updates["purity_detail"].(string); ok {
+			cachedNode.PurityDetail = purityDetail
+		}
 		cachedNode.EffectiveNameValue = cachedNode.EffectiveName()
 		nodeCache.Set(id, cachedNode)
 	}
@@ -543,7 +586,7 @@ func (node *Node) Update() error {
 
 // UpdateSpeed 更新节点测速结果
 func (node *Node) UpdateSpeed() error {
-	err := database.DB.Model(node).Select("Speed", "SpeedStatus", "LinkCountry", "LandingIP", "DelayTime", "DelayStatus", "LatencyCheckAt", "SpeedCheckAt", "IsBroadcast", "IsResidential", "FraudScore", "QualityStatus", "QualityFamily", "UnlockSummary", "UnlockCheckAt").Updates(node).Error
+	err := database.DB.Model(node).Select("Speed", "SpeedStatus", "LinkCountry", "LandingIP", "DelayTime", "DelayStatus", "LatencyCheckAt", "SpeedCheckAt", "IsBroadcast", "IsResidential", "FraudScore", "PurityScore", "PurityTier", "PurityDetail", "QualityStatus", "QualityFamily", "UnlockSummary", "UnlockCheckAt").Updates(node).Error
 	if err != nil {
 		return err
 	}
@@ -560,6 +603,9 @@ func (node *Node) UpdateSpeed() error {
 		cachedNode.IsBroadcast = node.IsBroadcast
 		cachedNode.IsResidential = node.IsResidential
 		cachedNode.FraudScore = node.FraudScore
+		cachedNode.PurityScore = node.PurityScore
+		cachedNode.PurityTier = node.PurityTier
+		cachedNode.PurityDetail = node.PurityDetail
 		cachedNode.QualityStatus = node.QualityStatus
 		cachedNode.QualityFamily = node.QualityFamily
 		cachedNode.UnlockSummary = node.UnlockSummary
@@ -585,6 +631,9 @@ type SpeedTestResult struct {
 	IsBroadcast     bool // IP来源：true=广播IP
 	IsResidential   bool // 是否住宅IP
 	FraudScore      int  // 欺诈评分（0-100，-1=未检测）
+	PurityScore     int  // 综合纯净度评分（0-100，-1=未检测）
+	PurityTier      string
+	PurityDetail    string
 	QualityStatus   string
 	QualityFamily   string
 	UnlockSummary   string
@@ -685,6 +734,9 @@ var speedResultFields = []speedResultField{
 		return "FALSE"
 	}},
 	{"fraud_score", func(r SpeedTestResult) string { return fmt.Sprintf("%d", r.FraudScore) }},
+	{"purity_score", func(r SpeedTestResult) string { return fmt.Sprintf("%d", r.PurityScore) }},
+	{"purity_tier", func(r SpeedTestResult) string { return fmt.Sprintf("'%s'", escapeSQL(r.PurityTier)) }},
+	{"purity_detail", func(r SpeedTestResult) string { return fmt.Sprintf("'%s'", escapeSQL(r.PurityDetail)) }},
 	{"quality_status", func(r SpeedTestResult) string { return fmt.Sprintf("'%s'", escapeSQL(r.QualityStatus)) }},
 	{"quality_family", func(r SpeedTestResult) string { return fmt.Sprintf("'%s'", escapeSQL(r.QualityFamily)) }},
 	{"unlock_summary", func(r SpeedTestResult) string { return fmt.Sprintf("'%s'", escapeSQL(r.UnlockSummary)) }},
@@ -764,6 +816,9 @@ func batchUpdateNodeCache(chunk []SpeedTestResult, skipSpeed bool) {
 			cachedNode.IsBroadcast = r.IsBroadcast
 			cachedNode.IsResidential = r.IsResidential
 			cachedNode.FraudScore = r.FraudScore
+			cachedNode.PurityScore = r.PurityScore
+			cachedNode.PurityTier = r.PurityTier
+			cachedNode.PurityDetail = r.PurityDetail
 			cachedNode.QualityStatus = r.QualityStatus
 			cachedNode.QualityFamily = r.QualityFamily
 			cachedNode.UnlockSummary = r.UnlockSummary
@@ -787,6 +842,9 @@ func fallbackToIndividualSpeedUpdate(chunk []SpeedTestResult, skipSpeed bool) in
 			"is_broadcast":     r.IsBroadcast,
 			"is_residential":   r.IsResidential,
 			"fraud_score":      r.FraudScore,
+			"purity_score":     r.PurityScore,
+			"purity_tier":      r.PurityTier,
+			"purity_detail":    r.PurityDetail,
 			"quality_status":   r.QualityStatus,
 			"quality_family":   r.QualityFamily,
 			"unlock_summary":   r.UnlockSummary,
@@ -821,6 +879,9 @@ func fallbackToIndividualSpeedUpdate(chunk []SpeedTestResult, skipSpeed bool) in
 			cachedNode.IsBroadcast = r.IsBroadcast
 			cachedNode.IsResidential = r.IsResidential
 			cachedNode.FraudScore = r.FraudScore
+			cachedNode.PurityScore = r.PurityScore
+			cachedNode.PurityTier = r.PurityTier
+			cachedNode.PurityDetail = r.PurityDetail
 			cachedNode.QualityStatus = r.QualityStatus
 			cachedNode.QualityFamily = r.QualityFamily
 			cachedNode.UnlockSummary = r.UnlockSummary
@@ -1001,9 +1062,11 @@ type NodeFilter struct {
 	DelayStatus     string   // 延迟状态过滤: untested, success, timeout, error
 	Countries       []string // 国家代码过滤
 	Tags            []string // 标签过滤（匹配任一标签的节点）
-	SortBy          string   // 排序字段: "delay" 或 "speed"
+	SortBy          string   // 排序字段: "delay"、"speed" 或 "purity"
 	SortOrder       string   // 排序顺序: "asc" 或 "desc"
 	MaxFraudScore   int      // 最大欺诈评分（0=不限制）
+	PurityTier      string   // 单档位纯净度过滤（向后兼容）
+	PurityTiers     []string // 多档位纯净度过滤（S/A/B/C/D/untested）
 	ResidentialType string   // 住宅属性过滤: residential/datacenter/untested
 	IPType          string   // IP类型过滤: native/broadcast/untested
 	QualityStatus   string
@@ -1047,6 +1110,76 @@ func getNodeIPTypeValue(n Node) string {
 		return "broadcast"
 	}
 	return "native"
+}
+
+func getNodePurityTierValue(n Node) string {
+	if getNodeQualityStatusValue(n) != QualityStatusSuccess {
+		return PurityTierUntested
+	}
+	tier := NormalizePurityTier(n.PurityTier)
+	if tier == "" || tier == PurityTierUntested {
+		return PurityTierUntested
+	}
+	return tier
+}
+
+func getNodePurityScoreValue(n Node) int {
+	if getNodeQualityStatusValue(n) != QualityStatusSuccess || n.PurityScore < 0 {
+		return -1
+	}
+	return n.PurityScore
+}
+
+func matchNodePurityTiers(n Node, allowed map[string]bool) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	return allowed[getNodePurityTierValue(n)]
+}
+
+// PropagateLandingIPPurity 批量更新数据库与节点缓存中所有共享同一 landing_ip 且质量状态为 success 的节点，并刷新订阅渲染版本。
+func PropagateLandingIPPurity(landingIP string, score int, tier string, detailJSON string) (int, error) {
+	ip := strings.TrimSpace(landingIP)
+	if ip == "" || database.DB == nil {
+		return 0, nil
+	}
+	normTier := NormalizePurityTier(tier)
+	if normTier == PurityTierUntested {
+		normTier = ""
+	}
+
+	var matchedIDs []int
+	if err := database.DB.Model(&Node{}).
+		Where("landing_ip = ? AND quality_status = ?", ip, QualityStatusSuccess).
+		Pluck("id", &matchedIDs).Error; err != nil {
+		return 0, err
+	}
+	if len(matchedIDs) == 0 {
+		return 0, nil
+	}
+
+	updates := map[string]any{
+		"purity_score":  score,
+		"purity_tier":   normTier,
+		"purity_detail": detailJSON,
+	}
+	res := database.DB.Model(&Node{}).
+		Where("id IN ?", matchedIDs).
+		Updates(updates)
+	if res.Error != nil {
+		return 0, res.Error
+	}
+
+	for _, id := range matchedIDs {
+		if cachedNode, ok := nodeCache.Get(id); ok {
+			cachedNode.PurityScore = score
+			cachedNode.PurityTier = normTier
+			cachedNode.PurityDetail = detailJSON
+			nodeCache.Set(id, cachedNode)
+		}
+	}
+	cache.BumpSubscriptionRenderVersion()
+	return len(matchedIDs), nil
 }
 
 func matchNodeResidentialType(n Node, residentialType string) bool {
@@ -1119,6 +1252,13 @@ func (node *Node) ListWithFilters(filter NodeFilter) ([]Node, error) {
 	}
 	unlockRuleMode := NormalizeUnlockRuleMode(filter.UnlockRuleMode)
 	needsUnlockSummary := searchLower != "" || len(unlockRules) > 0
+
+	purityFilterItems := make([]string, 0, len(filter.PurityTiers)+1)
+	if strings.TrimSpace(filter.PurityTier) != "" {
+		purityFilterItems = append(purityFilterItems, filter.PurityTier)
+	}
+	purityFilterItems = append(purityFilterItems, filter.PurityTiers...)
+	purityTierSet := BuildPurityTierSet(purityFilterItems)
 
 	// 使用缓存的 Filter 方法
 	nodes := nodeCache.Filter(func(n Node) bool {
@@ -1254,6 +1394,11 @@ func (node *Node) ListWithFilters(filter NodeFilter) ([]Node, error) {
 			return false
 		}
 
+		// 纯净度档位过滤
+		if !matchNodePurityTiers(n, purityTierSet) {
+			return false
+		}
+
 		return true
 	})
 
@@ -1293,6 +1438,27 @@ func (node *Node) ListWithFilters(filter NodeFilter) ([]Node, error) {
 					return nodes[i].Speed > nodes[j].Speed
 				}
 				return nodes[i].Speed < nodes[j].Speed
+			case "purity":
+				aScore := getNodePurityScoreValue(nodes[i])
+				bScore := getNodePurityScoreValue(nodes[j])
+				aValid := aScore >= 0
+				bValid := bScore >= 0
+				if !aValid && !bValid {
+					return nodes[i].ID < nodes[j].ID
+				}
+				if !aValid {
+					return false
+				}
+				if !bValid {
+					return true
+				}
+				if aScore == bScore {
+					return nodes[i].ID < nodes[j].ID
+				}
+				if filter.SortOrder == "desc" {
+					return aScore > bScore
+				}
+				return aScore < bScore
 			case "name":
 				aName := nodes[i].EffectiveName()
 				bName := nodes[j].EffectiveName()
@@ -2774,7 +2940,7 @@ func InitNodeFieldsMeta() {
 		"ID": true, "Link": true, "CreatedAt": true, "UpdatedAt": true,
 		"Tags": true, "SpeedCheckAt": true, "LatencyCheckAt": true,
 		"Speed": true, "DelayTime": true, "SpeedStatus": true, "DelayStatus": true,
-		"EffectiveNameValue": true,
+		"EffectiveNameValue": true, "PurityDetail": true,
 	}
 
 	// 字段中文标签映射
@@ -2791,6 +2957,8 @@ func InitNodeFieldsMeta() {
 		"SourceID":        "来源ID",
 		"Group":           "分组",
 		"FraudScore":      "欺诈评分",
+		"PurityScore":     "纯净度评分",
+		"PurityTier":      "纯净度档位",
 	}
 
 	t := reflect.TypeOf(Node{})

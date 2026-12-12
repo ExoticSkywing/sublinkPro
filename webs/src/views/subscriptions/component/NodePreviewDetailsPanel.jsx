@@ -24,6 +24,7 @@ import { getReadableTextTokens, getSurfaceTokens } from '../../../themes/surface
 import { getProtocolPresentation } from '../../../utils/protocolPresentation';
 import { getCountryDisplay } from '../../../utils/countryDisplay';
 import { getNodeDisplayName } from 'utils/nodeDisplayName';
+import PurityTierChip from 'views/nodes/component/PurityTierChip';
 
 import CloseIcon from '@mui/icons-material/Close';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
@@ -181,7 +182,7 @@ export default function NodePreviewDetailsPanel({ open, node, tagColorMap, onClo
               <Typography sx={{ color: primaryText, fontWeight: 700, fontSize: 16, lineHeight: 1.3, wordBreak: 'break-word' }}>
                 {displayName}
               </Typography>
-              <Stack direction="row" alignItems="center" spacing={0.75} mt={0.5}>
+              <Stack direction="row" alignItems="center" spacing={0.75} mt={0.5} flexWrap="wrap" useFlexGap>
                 <Chip
                   label={node.Protocol || t('common.unknown')}
                   size="small"
@@ -195,6 +196,7 @@ export default function NodePreviewDetailsPanel({ open, node, tagColorMap, onClo
                     borderColor: accentSoftBorder
                   }}
                 />
+                <PurityTierChip node={node} compact hideUntested />
                 {node.Group && <Typography sx={{ color: secondaryText, fontSize: 11 }}>{node.Group}</Typography>}
               </Stack>
             </Box>

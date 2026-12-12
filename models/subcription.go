@@ -61,6 +61,7 @@ type Subcription struct {
 	ResidentialType       string            `json:"ResidentialType"`                           // 住宅属性过滤: residential/datacenter/untested
 	IPType                string            `json:"IPType"`                                    // IP类型过滤: native/broadcast/untested
 	QualityStatus         string            `json:"QualityStatus"`
+	PurityTiers           string            `json:"PurityTiers"` // 允许的纯净度档位（逗号分隔，如 "S,A,B"，空=不限制）
 	UnlockProvider        string            `json:"UnlockProvider"`
 	UnlockStatus          string            `json:"UnlockStatus"`
 	UnlockKeyword         string            `json:"UnlockKeyword"`
@@ -297,6 +298,7 @@ func (sub *Subcription) Update() error {
 		"residential_type":         sub.ResidentialType,
 		"ip_type":                  sub.IPType,
 		"quality_status":           sub.QualityStatus,
+		"purity_tiers":             sub.PurityTiers,
 		"unlock_provider":          sub.UnlockProvider,
 		"unlock_status":            sub.UnlockStatus,
 		"unlock_keyword":           sub.UnlockKeyword,
@@ -641,7 +643,8 @@ func (sub *Subcription) ApplyFilters(nodes []Node) []Node {
 	}
 
 	// 6. 节点质量过滤
-	if sub.MaxFraudScore > 0 || residentialType != "" || ipType != "" || sub.QualityStatus != "" {
+	purityTierSet := ParsePurityTierSet(sub.PurityTiers)
+	if sub.MaxFraudScore > 0 || residentialType != "" || ipType != "" || sub.QualityStatus != "" || len(purityTierSet) > 0 {
 		var filteredNodes []Node
 		for _, node := range result {
 			// 最大欺诈评分过滤
@@ -657,6 +660,9 @@ func (sub *Subcription) ApplyFilters(nodes []Node) []Node {
 				continue
 			}
 			if !matchNodeIPType(node, ipType) {
+				continue
+			}
+			if !matchNodePurityTiers(node, purityTierSet) {
 				continue
 			}
 			filteredNodes = append(filteredNodes, node)
@@ -1206,6 +1212,18 @@ func (sub *Subcription) Copy() (*Subcription, error) {
 		DeduplicationRule:     sub.DeduplicationRule,
 		RefreshUsageOnRequest: sub.RefreshUsageOnRequest,
 		UpdateInterval:        sub.UpdateInterval,
+		MaxFraudScore:         sub.MaxFraudScore,
+		OnlyResidential:       sub.OnlyResidential,
+		OnlyNative:            sub.OnlyNative,
+		ResidentialType:       sub.ResidentialType,
+		IPType:                sub.IPType,
+		QualityStatus:         sub.QualityStatus,
+		PurityTiers:           sub.PurityTiers,
+		UnlockProvider:        sub.UnlockProvider,
+		UnlockStatus:          sub.UnlockStatus,
+		UnlockKeyword:         sub.UnlockKeyword,
+		UnlockRules:           sub.UnlockRules,
+		UnlockRuleMode:        sub.UnlockRuleMode,
 	}
 
 	// 使用事务确保数据一致性

@@ -85,6 +85,18 @@ const AVAILABLE_VARIABLES = [
     color: '#ff5722',
     descKey: 'subscriptions.rename.vars.fraudScoreDesc'
   },
+  {
+    key: '$PurityTier',
+    labelKey: 'subscriptions.rename.vars.purityTier',
+    color: '#059669',
+    descKey: 'subscriptions.rename.vars.purityTierDesc'
+  },
+  {
+    key: '$PurityScore',
+    labelKey: 'subscriptions.rename.vars.purityScore',
+    color: '#0d9488',
+    descKey: 'subscriptions.rename.vars.purityScoreDesc'
+  },
   { key: '$Group', labelKey: 'subscriptions.rename.vars.group', color: '#795548', descKey: 'subscriptions.rename.vars.groupDesc' },
   { key: '$Source', labelKey: 'subscriptions.rename.vars.source', color: '#607d8b', descKey: 'subscriptions.rename.vars.sourceDesc' },
   { key: '$Index', labelKey: 'subscriptions.rename.vars.index', color: '#9e9e9e', descKey: 'subscriptions.rename.vars.indexDesc' },

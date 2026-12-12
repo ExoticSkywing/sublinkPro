@@ -680,41 +680,89 @@ type QualityCheckResult struct {
 	Reason        string `json:"reason,omitempty"`
 }
 
-func fetchQuality(proxyAdapter constant.Proxy, qualityURL string, timeout time.Duration) *QualityCheckResult {
+const (
+	// DefaultQualityCheckURL L1 IPPure 默认主域名。
+	DefaultQualityCheckURL = "https://my.ippure.com/v1/info"
+	// FallbackQualityCheckURL L1 IPPure 默认备用域名（主域名网络错误或 5xx 时自动回退）。
+	FallbackQualityCheckURL = "https://my.123169.xyz/v1/info"
+)
+
+var (
+	qualityDefaultURLMu       sync.RWMutex
+	defaultQualityPrimaryURL  = DefaultQualityCheckURL
+	defaultQualityFallbackURL = FallbackQualityCheckURL
+)
+
+// SetDefaultQualityURLsForTest 覆盖 L1 IPPure 主备默认地址（仅用于离线测试），返回恢复函数。
+func SetDefaultQualityURLsForTest(primary, fallback string) func() {
+	qualityDefaultURLMu.Lock()
+	oldPrimary, oldFallback := defaultQualityPrimaryURL, defaultQualityFallbackURL
+	if primary != "" {
+		defaultQualityPrimaryURL = primary
+	}
+	if fallback != "" {
+		defaultQualityFallbackURL = fallback
+	}
+	qualityDefaultURLMu.Unlock()
+	return func() {
+		qualityDefaultURLMu.Lock()
+		defaultQualityPrimaryURL = oldPrimary
+		defaultQualityFallbackURL = oldFallback
+		qualityDefaultURLMu.Unlock()
+	}
+}
+
+func resolveQualityURLCandidates(qualityURL string) []string {
+	trimmed := strings.TrimSpace(qualityURL)
+	if trimmed == "" ||
+		strings.EqualFold(trimmed, DefaultQualityCheckURL) ||
+		strings.EqualFold(trimmed, FallbackQualityCheckURL) {
+		qualityDefaultURLMu.RLock()
+		primary, fallback := defaultQualityPrimaryURL, defaultQualityFallbackURL
+		qualityDefaultURLMu.RUnlock()
+		if fallback != "" && fallback != primary {
+			return []string{primary, fallback}
+		}
+		return []string{primary}
+	}
+	return []string{trimmed}
+}
+
+func fetchQualityAttempt(ctx context.Context, proxyAdapter constant.Proxy, qualityURL string, timeout time.Duration) (*QualityCheckResult, bool) {
 	if timeout <= 0 {
 		timeout = 6 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	client := utils.NewHTTPClientWithAdapter(proxyAdapter, timeout, &tls.Config{InsecureSkipVerify: true}) // #nosec G402 -- 代理环境下需要兼容自签或中间证书链
 	defer utils.CloseHTTPClient(client)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, qualityURL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, qualityURL, nil)
 	if err != nil {
 		utils.Debug("节点质量检测: 创建请求失败: %v", err)
-		return &QualityCheckResult{Status: models.QualityStatusFailed, Reason: err.Error()}
+		return &QualityCheckResult{Status: models.QualityStatusFailed, Reason: err.Error()}, false
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		utils.Debug("节点质量检测: 请求失败: %v", err)
-		return &QualityCheckResult{Status: models.QualityStatusFailed, Reason: err.Error()}
+		utils.Debug("节点质量检测: 请求失败(%s): %v", qualityURL, err)
+		return &QualityCheckResult{Status: models.QualityStatusFailed, Reason: err.Error()}, true
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		utils.Debug("节点质量检测: 响应状态异常: %d", resp.StatusCode)
-		return &QualityCheckResult{Status: models.QualityStatusFailed, Reason: fmt.Sprintf("status_%d", resp.StatusCode)}
+		utils.Debug("节点质量检测: 响应状态异常(%s): %d", qualityURL, resp.StatusCode)
+		return &QualityCheckResult{Status: models.QualityStatusFailed, Reason: fmt.Sprintf("status_%d", resp.StatusCode)}, resp.StatusCode >= http.StatusInternalServerError
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if err != nil {
-		utils.Debug("节点质量检测: 读取响应失败: %v", err)
-		return &QualityCheckResult{Status: models.QualityStatusFailed, Reason: err.Error()}
+		utils.Debug("节点质量检测: 读取响应失败(%s): %v", qualityURL, err)
+		return &QualityCheckResult{Status: models.QualityStatusFailed, Reason: err.Error()}, true
 	}
 
-	utils.Debug("节点质量检测: 响应: %s", string(body))
+	utils.Debug("节点质量检测: 响应(%s): %s", qualityURL, string(body))
 
 	var apiResp struct {
 		IP            string `json:"ip"`
@@ -723,11 +771,11 @@ func fetchQuality(proxyAdapter constant.Proxy, qualityURL string, timeout time.D
 		FraudScore    *int   `json:"fraudScore"`
 	}
 	if err := json.Unmarshal(body, &apiResp); err != nil {
-		utils.Debug("节点质量检测: 解析响应失败: %v", err)
-		return &QualityCheckResult{Status: models.QualityStatusFailed, Reason: "invalid_json"}
+		utils.Debug("节点质量检测: 解析响应失败(%s): %v", qualityURL, err)
+		return &QualityCheckResult{Status: models.QualityStatusFailed, Reason: "invalid_json"}, false
 	}
 
-	resultIP := apiResp.IP
+	resultIP := strings.TrimSpace(apiResp.IP)
 	qualityFamily := ""
 	if parsedIP := net.ParseIP(resultIP); parsedIP != nil {
 		if parsedIP.To4() != nil {
@@ -748,7 +796,7 @@ func fetchQuality(proxyAdapter constant.Proxy, qualityURL string, timeout time.D
 			Family: qualityFamily,
 			IP:     resultIP,
 			Reason: reason,
-		}
+		}, false
 	}
 
 	return &QualityCheckResult{
@@ -758,7 +806,33 @@ func fetchQuality(proxyAdapter constant.Proxy, qualityURL string, timeout time.D
 		Status:        models.QualityStatusSuccess,
 		Family:        qualityFamily,
 		IP:            resultIP,
+	}, false
+}
+
+// FetchQualityWithContext 支持上下文取消与双域名主备自动回退的代理质量检测。
+func FetchQualityWithContext(ctx context.Context, proxyAdapter constant.Proxy, qualityURL string, timeout time.Duration) *QualityCheckResult {
+	defer func() {
+		if r := recover(); r != nil {
+			_ = r
+		}
+	}()
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	candidates := resolveQualityURLCandidates(qualityURL)
+	var lastResult *QualityCheckResult
+	for idx, candidate := range candidates {
+		res, shouldFallback := fetchQualityAttempt(ctx, proxyAdapter, candidate, timeout)
+		lastResult = res
+		if !shouldFallback || idx == len(candidates)-1 || ctx.Err() != nil {
+			return res
+		}
+		utils.Debug("节点质量检测: 主域名 %s 异常(%s)，回退至备用域名 %s", candidate, res.Reason, candidates[idx+1])
+	}
+	if lastResult == nil {
+		return &QualityCheckResult{Status: models.QualityStatusFailed, Reason: "no_quality_url"}
+	}
+	return lastResult
 }
 
 // FetchQualityWithAdapter 通过代理通道检测节点质量（默认6秒超时）
@@ -768,15 +842,5 @@ func FetchQualityWithAdapter(proxyAdapter constant.Proxy, qualityURL string) *Qu
 
 // FetchQualityWithTimeout 通过代理通道检测节点质量，支持自定义超时
 func FetchQualityWithTimeout(proxyAdapter constant.Proxy, qualityURL string, timeout time.Duration) *QualityCheckResult {
-	defer func() {
-		if r := recover(); r != nil {
-			_ = r
-		}
-	}()
-
-	if qualityURL == "" {
-		qualityURL = "https://my.123169.xyz/v1/info"
-	}
-
-	return fetchQuality(proxyAdapter, qualityURL, timeout)
+	return FetchQualityWithContext(context.Background(), proxyAdapter, qualityURL, timeout)
 }

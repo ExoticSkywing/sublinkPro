@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,5 +120,45 @@ func TestDialerProxyClosesBothAdaptersOnceEvenOnError(t *testing.T) {
 	}
 	if main.closes != 1 || dialer.closes != 1 {
 		t.Fatalf("close counts: main=%d dialer=%d", main.closes, dialer.closes)
+	}
+}
+
+func TestFetchQualityDualDomainFallbackAndCustomURL(t *testing.T) {
+	proxy := testutil.NewTrackingProxy(t, "")
+
+	var primaryHits, fallbackHits, customHits atomic.Int32
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+	}))
+	defer primarySrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		_, _ = io.WriteString(w, `{"ip":"203.0.113.19","isBroadcast":false,"isResidential":true,"fraudScore":4}`)
+	}))
+	defer fallbackSrv.Close()
+
+	customSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		customHits.Add(1)
+		http.Error(w, "custom 500", http.StatusInternalServerError)
+	}))
+	defer customSrv.Close()
+
+	t.Cleanup(SetDefaultQualityURLsForTest(primarySrv.URL+"/v1/info", fallbackSrv.URL+"/v1/info"))
+
+	// Default URL (empty or legacy 123169 or ippure) tries primary then falls back on 5xx
+	res := FetchQualityWithTimeout(proxy, FallbackQualityCheckURL, 3*time.Second)
+	if res == nil || res.Status != "success" || res.IP != "203.0.113.19" || res.FraudScore != 4 {
+		t.Fatalf("expected fallback success, got %+v", res)
+	}
+	if primaryHits.Load() != 1 || fallbackHits.Load() != 1 {
+		t.Fatalf("hits primary=%d fallback=%d, want 1/1", primaryHits.Load(), fallbackHits.Load())
+	}
+
+	// Custom URL does NOT fall back to default domains
+	resCustom := FetchQualityWithTimeout(proxy, customSrv.URL+"/custom", 3*time.Second)
+	if resCustom == nil || resCustom.Status != "failed" || customHits.Load() != 1 || fallbackHits.Load() != 1 {
+		t.Fatalf("custom URL should not trigger default fallback: res=%+v customHits=%d fallbackHits=%d", resCustom, customHits.Load(), fallbackHits.Load())
 	}
 }

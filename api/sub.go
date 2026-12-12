@@ -46,6 +46,16 @@ func normalizeSubscriptionUnlockStatus(value string) string {
 	return unlock.NormalizeUnlockStatus(value)
 }
 
+func readSubscriptionPurityTiersFromForm(c *gin.Context) string {
+	if raw, ok := c.GetPostForm("PurityTiers"); ok && strings.TrimSpace(raw) != "" {
+		return normalizePurityTiersCSV(raw)
+	}
+	if raw, ok := c.GetPostForm("purityTiers"); ok && strings.TrimSpace(raw) != "" {
+		return normalizePurityTiersCSV(raw)
+	}
+	return ""
+}
+
 func parseUnlockRulesFromForm(raw string, provider string, status string, keyword string) string {
 	rules := models.ParseUnlockFilterRules(raw)
 	if len(rules) == 0 && (provider != "" || status != "" || keyword != "") {
@@ -197,6 +207,7 @@ func SubAdd(c *gin.Context) {
 	residentialType := normalizeSubscriptionResidentialType(c.PostForm("ResidentialType"))
 	ipType := normalizeSubscriptionIPType(c.PostForm("IPType"))
 	qualityStatus := normalizeSubscriptionQualityStatus(c.PostForm("QualityStatus"))
+	purityTiers := readSubscriptionPurityTiersFromForm(c)
 	unlockProvider := models.NormalizeUnlockProvider(c.PostForm("UnlockProvider"))
 	unlockStatus := normalizeSubscriptionUnlockStatus(c.PostForm("UnlockStatus"))
 	unlockKeyword := strings.TrimSpace(c.PostForm("UnlockKeyword"))
@@ -287,6 +298,7 @@ func SubAdd(c *gin.Context) {
 	sub.ResidentialType = residentialType
 	sub.IPType = ipType
 	sub.QualityStatus = qualityStatus
+	sub.PurityTiers = purityTiers
 	sub.UnlockProvider = unlockProvider
 	sub.UnlockStatus = unlockStatus
 	sub.UnlockKeyword = unlockKeyword
@@ -401,6 +413,7 @@ func SubUpdate(c *gin.Context) {
 	residentialType := normalizeSubscriptionResidentialType(c.PostForm("ResidentialType"))
 	ipType := normalizeSubscriptionIPType(c.PostForm("IPType"))
 	qualityStatus := normalizeSubscriptionQualityStatus(c.PostForm("QualityStatus"))
+	purityTiers := readSubscriptionPurityTiersFromForm(c)
 	unlockProvider := models.NormalizeUnlockProvider(c.PostForm("UnlockProvider"))
 	unlockStatus := normalizeSubscriptionUnlockStatus(c.PostForm("UnlockStatus"))
 	unlockKeyword := strings.TrimSpace(c.PostForm("UnlockKeyword"))
@@ -501,6 +514,7 @@ func SubUpdate(c *gin.Context) {
 	sub.ResidentialType = residentialType
 	sub.IPType = ipType
 	sub.QualityStatus = qualityStatus
+	sub.PurityTiers = purityTiers
 	sub.UnlockProvider = unlockProvider
 	sub.UnlockStatus = unlockStatus
 	sub.UnlockKeyword = unlockKeyword

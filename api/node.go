@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"strconv"
@@ -9,8 +10,10 @@ import (
 	"sublink/models"
 	"sublink/node"
 	"sublink/node/protocol"
+	"sublink/services/purity"
 	"sublink/services/unlock"
 	"sublink/utils"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -46,6 +49,44 @@ func normalizeIPType(value string) string {
 
 func normalizeUnlockStatus(value string) string {
 	return unlock.NormalizeUnlockStatus(value)
+}
+
+var canonicalPurityTierOrder = []string{
+	models.PurityTierS,
+	models.PurityTierA,
+	models.PurityTierB,
+	models.PurityTierC,
+	models.PurityTierD,
+	models.PurityTierUntested,
+}
+
+func normalizePurityTiersSlice(rawItems []string) []string {
+	tierSet := models.BuildPurityTierSet(rawItems)
+	if len(tierSet) == 0 {
+		return nil
+	}
+	tiers := make([]string, 0, len(tierSet))
+	for _, tier := range canonicalPurityTierOrder {
+		if tierSet[tier] {
+			tiers = append(tiers, tier)
+		}
+	}
+	return tiers
+}
+
+func normalizePurityTiersCSV(raw string) string {
+	tiers := normalizePurityTiersSlice([]string{raw})
+	if len(tiers) == 0 {
+		return ""
+	}
+	return strings.Join(tiers, ",")
+}
+
+func parsePurityTiersFromQuery(c *gin.Context) []string {
+	rawItems := make([]string, 0)
+	rawItems = append(rawItems, c.QueryArray("purityTiers[]")...)
+	rawItems = append(rawItems, c.QueryArray("purityTiers")...)
+	return normalizePurityTiersSlice(rawItems)
 }
 
 func failNodeNameConflict(c *gin.Context, err error) bool {
@@ -164,6 +205,8 @@ func buildNodeFilterFromQuery(c *gin.Context) models.NodeFilter {
 
 	filter.Countries = c.QueryArray("countries[]")
 	filter.Tags = c.QueryArray("tags[]")
+	filter.PurityTier = normalizePurityTiersCSV(c.Query("purityTier"))
+	filter.PurityTiers = parsePurityTiersFromQuery(c)
 	filter.ResidentialType = normalizeResidentialType(c.Query("residentialType"))
 	filter.IPType = normalizeIPType(c.Query("ipType"))
 	filter.QualityStatus = normalizeQualityStatus(c.Query("qualityStatus"))
@@ -191,6 +234,7 @@ func buildNodeFilterFromQuery(c *gin.Context) models.NodeFilter {
 		"group":    true,
 		"source":   true,
 		"country":  true,
+		"purity":   true,
 	}
 	if filter.SortBy != "" && !validSortFields[filter.SortBy] {
 		filter.SortBy = ""
@@ -1151,4 +1195,42 @@ func ClearIPCache(c *gin.Context) {
 func GetNodeProtocols(c *gin.Context) {
 	protocols := models.GetAllProtocols()
 	utils.OkDetailed(c, "获取协议列表成功", protocols)
+}
+
+// NodePurityCheck 单节点按需深度多源纯净度体检
+// POST /api/v1/nodes/purity-check
+func NodePurityCheck(c *gin.Context) {
+	var req struct {
+		ID                 int   `json:"id"`
+		IncludeScamalytics *bool `json:"includeScamalytics"`
+		Force              bool  `json:"force"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.FailWithMsg(c, "请求参数解析失败: "+err.Error())
+		return
+	}
+	if req.ID <= 0 {
+		utils.FailWithMsg(c, "无效的节点 ID")
+		return
+	}
+
+	includeScamalytics := true
+	if req.IncludeScamalytics != nil {
+		includeScamalytics = *req.IncludeScamalytics
+	}
+
+	baseCtx := context.Background()
+	if c.Request != nil {
+		baseCtx = c.Request.Context()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 25*time.Second)
+	defer cancel()
+
+	resp, err := purity.InspectNodePurity(ctx, req.ID, includeScamalytics, req.Force)
+	if err != nil {
+		utils.FailWithMsg(c, "纯净度检测失败: "+err.Error())
+		return
+	}
+
+	utils.OkDetailed(c, "纯净度检测完成", resp)
 }

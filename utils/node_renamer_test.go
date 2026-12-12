@@ -160,3 +160,26 @@ func TestNodeRenamerCacheBoundedAndConcurrent(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRenameNodePurityVariables(t *testing.T) {
+	tested := NodeInfo{
+		Name:          "HK-01",
+		QualityStatus: "success",
+		PurityTier:    "s",
+		PurityScore:   6,
+		FraudScore:    4,
+	}
+	if got := RenameNode("[$PurityTier-$PurityScore] $Name", tested); got != "[S-6] HK-01" {
+		t.Fatalf("tested purity rename = %q, want %q", got, "[S-6] HK-01")
+	}
+
+	untested := NodeInfo{
+		Name:          "HK-02",
+		QualityStatus: "untested",
+		PurityTier:    "",
+		PurityScore:   -1,
+	}
+	if got := RenameNode("$PurityTier $PurityScore $Name", untested); got != "HK-02" {
+		t.Fatalf("untested purity rename = %q, want %q", got, "HK-02")
+	}
+}

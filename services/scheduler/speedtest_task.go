@@ -1,13 +1,16 @@
 package scheduler
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"sublink/constants"
 	"sublink/models"
 	"sublink/node"
 	"sublink/services/geoip"
 	"sublink/services/mihomo"
 	"sublink/services/notifications"
+	"sublink/services/purity"
 	"sublink/services/unlock"
 	"sublink/utils"
 	"sync"
@@ -19,6 +22,9 @@ func resetNodeQualityInfo(node *models.Node) {
 	node.IsBroadcast = false
 	node.IsResidential = false
 	node.FraudScore = -1
+	node.PurityScore = -1
+	node.PurityTier = ""
+	node.PurityDetail = ""
 	node.QualityStatus = models.QualityStatusUntested
 	node.QualityFamily = ""
 }
@@ -31,14 +37,42 @@ func applyNodeQualityInfo(node *models.Node, quality *mihomo.QualityCheckResult)
 	node.QualityStatus = quality.Status
 	node.QualityFamily = quality.Family
 	if quality.Status == models.QualityStatusSuccess {
+		if strings.TrimSpace(node.LandingIP) == "" && strings.TrimSpace(quality.IP) != "" {
+			node.LandingIP = strings.TrimSpace(quality.IP)
+		}
 		node.IsBroadcast = quality.IsBroadcast
 		node.IsResidential = quality.IsResidential
 		node.FraudScore = quality.FraudScore
+		score, tier, detail := purity.ComputeL1Purity(quality.FraudScore, quality.IsResidential, quality.IsBroadcast)
+		node.PurityScore = score
+		node.PurityTier = tier
+		node.PurityDetail = detail
 		return
 	}
 	node.IsBroadcast = false
 	node.IsResidential = false
 	node.FraudScore = -1
+	node.PurityScore = -1
+	node.PurityTier = ""
+	node.PurityDetail = ""
+}
+
+// enrichSpeedTestResultsPurity 按唯一 LandingIP 去重执行 7 天缓存复用与 L2 多源纯净度并发富化。
+func enrichSpeedTestResultsPurity(
+	ctx context.Context,
+	nodes []models.Node,
+	speedTestResults []models.SpeedTestResult,
+	allowNetwork bool,
+) map[string]purity.EnrichedIPSummary {
+	return purity.EnrichSpeedTestBatchPurity(ctx, nodes, speedTestResults, allowNetwork)
+}
+
+func propagateEnrichedLandingIPs(enriched map[string]purity.EnrichedIPSummary) {
+	for ip, summary := range enriched {
+		if _, err := models.PropagateLandingIPPurity(ip, summary.Score, summary.Tier, summary.DetailJSON); err != nil {
+			utils.Warn("测速后同落地 IP(%s) 兄弟节点纯净度联动更新失败: %v", ip, err)
+		}
+	}
 }
 
 // RunSpeedTestWithConfig 使用指定配置执行节点测速（并发安全）
@@ -99,7 +133,7 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 	detectQuality := config.DetectQuality
 	qualityCheckURL := config.QualityCheckURL
 	if qualityCheckURL == "" {
-		qualityCheckURL = "https://my.123169.xyz/v1/info"
+		qualityCheckURL = mihomo.DefaultQualityCheckURL
 	}
 	detectUnlock := config.DetectUnlock
 	unlockProviders := models.NormalizeUnlockProviders(config.UnlockProviders)
@@ -435,6 +469,9 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 						IsBroadcast:     n.IsBroadcast,
 						IsResidential:   n.IsResidential,
 						FraudScore:      n.FraudScore,
+						PurityScore:     n.PurityScore,
+						PurityTier:      n.PurityTier,
+						PurityDetail:    n.PurityDetail,
 						QualityStatus:   n.QualityStatus,
 						QualityFamily:   n.QualityFamily,
 						UnlockSummary:   n.UnlockSummary,
@@ -542,6 +579,9 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 						IsBroadcast:    nr.node.IsBroadcast,
 						IsResidential:  nr.node.IsResidential,
 						FraudScore:     nr.node.FraudScore,
+						PurityScore:    nr.node.PurityScore,
+						PurityTier:     nr.node.PurityTier,
+						PurityDetail:   nr.node.PurityDetail,
 						QualityStatus:  nr.node.QualityStatus,
 						QualityFamily:  nr.node.QualityFamily,
 						UnlockSummary:  nr.node.UnlockSummary,
@@ -751,6 +791,9 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 						IsBroadcast:    result.node.IsBroadcast,
 						IsResidential:  result.node.IsResidential,
 						FraudScore:     result.node.FraudScore,
+						PurityScore:    result.node.PurityScore,
+						PurityTier:     result.node.PurityTier,
+						PurityDetail:   result.node.PurityDetail,
 						QualityStatus:  result.node.QualityStatus,
 						QualityFamily:  result.node.QualityFamily,
 						UnlockSummary:  result.node.UnlockSummary,
@@ -787,8 +830,11 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 	if cancelled || ctx.Err() != nil {
 		utils.Info("任务被取消")
 		if len(speedTestResults) > 0 {
+			enriched := enrichSpeedTestResultsPurity(context.Background(), nodes, speedTestResults, false)
 			if err := models.BatchUpdateSpeedResults(speedTestResults); err != nil {
 				utils.Error("取消前写入已完成测速结果失败: %v", err)
+			} else {
+				propagateEnrichedLandingIPs(enriched)
 			}
 		}
 		goto applyTags
@@ -796,9 +842,11 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 
 	// 批量写入所有测速结果到数据库（一次性操作，减少数据库I/O）
 	if len(speedTestResults) > 0 {
+		enriched := enrichSpeedTestResultsPurity(ctx, nodes, speedTestResults, true)
 		if err := models.BatchUpdateSpeedResults(speedTestResults); err != nil {
 			utils.Error("批量更新测速结果失败: %v", err)
 		} else {
+			propagateEnrichedLandingIPs(enriched)
 			utils.Debug("批量更新测速结果成功，共 %d 条记录", len(speedTestResults))
 		}
 	}

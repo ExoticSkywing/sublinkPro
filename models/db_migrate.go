@@ -204,6 +204,7 @@ func RunMigrations() error {
 		{name: "NodeCheckProfile", model: &NodeCheckProfile{}},
 		{name: "CountryRule", model: &CountryRule{}},
 		{name: "DecoyRule", model: &DecoyRule{}},
+		{name: "LandingIPPurityCache", model: &LandingIPPurityCache{}},
 	}
 
 	for _, table := range baseTables {
@@ -468,6 +469,13 @@ func RunMigrations() error {
 		return migrateScriptRemoteSyncFields(db)
 	}); err != nil {
 		utils.Error("执行迁移 0044_add_script_remote_sync_fields 失败: %v", err)
+	}
+
+	// 0045_add_node_purity_tiers_and_ip_cache - 新增落地IP纯净度7天缓存表、节点五档纯净度列、订阅档位过滤列及存量已测节点L1回填
+	if err := database.RunCustomMigration("0045_add_node_purity_tiers_and_ip_cache", func() error {
+		return migrateNodePurityTiersAndIPCache(db)
+	}); err != nil {
+		utils.Error("执行迁移 0045_add_node_purity_tiers_and_ip_cache 失败: %v", err)
 	}
 
 	if err := database.RunCustomMigration("0024_migrate_legacy_webhook_settings", func() error {
@@ -1372,6 +1380,90 @@ func migrateScriptRemoteSyncFields(db *gorm.DB) error {
 	if err := db.Model(&Script{}).Where("last_sync_error IS NULL").Update("last_sync_error", "").Error; err != nil {
 		return err
 	}
+	return nil
+}
+
+func migrateNodePurityTiersAndIPCache(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	if err := db.AutoMigrate(&LandingIPPurityCache{}); err != nil {
+		return fmt.Errorf("迁移 landing_ip_purity_caches 表失败: %w", err)
+	}
+	if db.Migrator().HasTable(&Node{}) {
+		nodeColumns := []string{"purity_score", "purity_tier", "purity_detail"}
+		for _, col := range nodeColumns {
+			if !db.Migrator().HasColumn(&Node{}, col) {
+				if err := db.Migrator().AddColumn(&Node{}, col); err != nil {
+					return fmt.Errorf("添加 nodes.%s 列失败: %w", col, err)
+				}
+			}
+		}
+		if !db.Migrator().HasIndex(&Node{}, "idx_nodes_purity_tier") {
+			if err := db.Migrator().CreateIndex(&Node{}, "idx_nodes_purity_tier"); err != nil {
+				return fmt.Errorf("创建索引 idx_nodes_purity_tier 失败: %w", err)
+			}
+		}
+		if err := db.Model(&Node{}).Where("purity_score IS NULL").UpdateColumn("purity_score", -1).Error; err != nil {
+			return err
+		}
+		if err := db.Model(&Node{}).Where("purity_tier IS NULL").UpdateColumn("purity_tier", "").Error; err != nil {
+			return err
+		}
+		if err := db.Model(&Node{}).Where("purity_detail IS NULL").UpdateColumn("purity_detail", "").Error; err != nil {
+			return err
+		}
+	}
+	if db.Migrator().HasTable(&Subcription{}) {
+		if !db.Migrator().HasColumn(&Subcription{}, "purity_tiers") {
+			if err := db.Migrator().AddColumn(&Subcription{}, "purity_tiers"); err != nil {
+				return fmt.Errorf("添加 subcriptions.purity_tiers 列失败: %w", err)
+			}
+		}
+		if err := db.Table("subcriptions").Where("purity_tiers IS NULL").UpdateColumn("purity_tiers", "").Error; err != nil {
+			return err
+		}
+	}
+
+	if !db.Migrator().HasTable(&Node{}) {
+		return nil
+	}
+
+	type backfillRow struct {
+		ID            int
+		FraudScore    int
+		IsResidential bool
+		IsBroadcast   bool
+	}
+	var rows []backfillRow
+	if err := db.Model(&Node{}).
+		Select("id", "fraud_score", "is_residential", "is_broadcast").
+		Where("quality_status = ? AND fraud_score >= 0 AND (purity_tier = '' OR purity_tier IS NULL OR purity_score < 0)", QualityStatusSuccess).
+		Find(&rows).Error; err != nil {
+		return fmt.Errorf("查询存量已测质量节点失败: %w", err)
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+
+	now := time.Now().UTC()
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		for _, row := range rows {
+			score, tier, detail := ComputeL1Purity(row.FraudScore, row.IsResidential, row.IsBroadcast, now)
+			if err := tx.Model(&Node{}).Where("id = ?", row.ID).UpdateColumns(map[string]any{
+				"purity_score":  score,
+				"purity_tier":   tier,
+				"purity_detail": detail,
+			}).Error; err != nil {
+				return fmt.Errorf("回填节点纯净度失败(id=%d): %w", row.ID, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	utils.Info("迁移 0045 存量节点 L1 纯净度回填完成，共更新 %d 条已测节点", len(rows))
 	return nil
 }
 
