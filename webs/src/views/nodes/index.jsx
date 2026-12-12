@@ -70,6 +70,7 @@ import {
   NodeMobileList,
   NodeTable
 } from './component';
+import { buildImportPayloads } from './component/nodeImportUtils';
 
 // utils
 import { buildUnlockRulesPayload, setUnlockMeta, SPEED_TEST_TCP_OPTIONS, SPEED_TEST_MIHOMO_OPTIONS } from './utils';
@@ -172,6 +173,8 @@ export default function NodeList() {
     mergeMode: '2', // 分开模式
     tags: [] // 标签列表
   });
+  const [uploadedFiles, setUploadedFiles] = useState([]);
+  const [submittingNode, setSubmittingNode] = useState(false);
 
   // 添加结果汇总弹窗
   const [addResultDialogOpen, setAddResultDialogOpen] = useState(false);
@@ -680,16 +683,24 @@ export default function NodeList() {
   }, [registerOnComplete, unregisterOnComplete, handleRefresh]);
 
   // === 节点操作 ===
+  const handleCloseNodeDialog = () => {
+    if (submittingNode) return;
+    setNodeDialogOpen(false);
+    setUploadedFiles([]);
+  };
+
   const handleAddNode = () => {
     setIsEditNode(false);
     setCurrentNode(null);
     setNodeForm({ name: '', nameMode: 'link', link: '', dialerProxyName: '', group: '', mergeMode: '2', tags: [] });
+    setUploadedFiles([]);
     setNodeDialogOpen(true);
   };
 
   const handleEditNode = (node) => {
     setIsEditNode(true);
     setCurrentNode(node);
+    setUploadedFiles([]);
     // 解析节点的标签，将字符串转换为标签对象数组
     let nodeTags = [];
     if (node.Tags) {
@@ -966,33 +977,29 @@ export default function NodeList() {
   };
 
   const handleSubmitNode = async () => {
-    // 检测是否是 WireGuard 配置文件格式（包含 [Interface] 和 [Peer]）
-    const isWireGuardConfig = nodeForm.link.includes('[Interface]') && nodeForm.link.includes('[Peer]');
-    // 检测是否是 Clash YAML 配置格式（包含 proxies: 关键字）
-    const isClashYamlConfig = nodeForm.link.includes('proxies:');
-
-    let nodeLinks;
-    if (isWireGuardConfig || isClashYamlConfig) {
-      // WireGuard 或 Clash YAML 配置文件格式，保持原样不分割
-      nodeLinks = [nodeForm.link.trim()];
-    } else {
-      // 常规链接格式，按换行符和逗号分割
-      nodeLinks = nodeForm.link
-        .split(/[\r\n,]/)
-        .map((item) => item.trim())
-        .filter((item) => item !== '');
-    }
-
-    if (nodeLinks.length === 0) {
-      showMessage(t('nodes.page.messages.nodeLinkRequired'), 'warning');
-      return;
-    }
+    if (submittingNode) return;
 
     // 提取标签名称
     const tagNames = (nodeForm.tags || []).map((t) => t.name || t).join(',');
 
-    try {
-      if (isEditNode) {
+    if (isEditNode) {
+      const isWireGuardConfig = nodeForm.link.includes('[Interface]') && nodeForm.link.includes('[Peer]');
+      const isClashYamlConfig = nodeForm.link.includes('proxies:');
+      const nodeLinks =
+        isWireGuardConfig || isClashYamlConfig
+          ? [nodeForm.link.trim()].filter(Boolean)
+          : nodeForm.link
+              .split(/[\r\n,]/)
+              .map((item) => item.trim())
+              .filter((item) => item !== '');
+
+      if (nodeLinks.length === 0) {
+        showMessage(t('nodes.page.messages.nodeLinkRequired'), 'warning');
+        return;
+      }
+
+      setSubmittingNode(true);
+      try {
         const processedLink = nodeLinks.join(',');
         await updateNode({
           oldname: currentNode.Name,
@@ -1006,43 +1013,71 @@ export default function NodeList() {
         });
         showMessage(t('nodes.page.messages.updateSuccess'));
         setNodeDialogOpen(false);
+        setUploadedFiles([]);
         handleRefresh();
-      } else {
-        // 收集所有链接的添加结果
-        const result = { added: 0, skipped: [], failed: [] };
-        for (const link of nodeLinks) {
-          try {
-            const res = await addNodes({
-              link,
-              name: '',
-              dialerProxyName: nodeForm.dialerProxyName.trim(),
-              group: nodeForm.group.trim(),
-              tags: tagNames
-            });
-            // 检查后端返回的跳过标记
-            if (res.data?.skipped) {
-              result.skipped.push(res.data.duplicateInfo);
-            } else {
-              result.added++;
-            }
-          } catch (error) {
-            result.failed.push({ link, error: error.message || t('nodes.page.messages.addFailed') });
-          }
-        }
-        setNodeDialogOpen(false);
-        // 单条且全部成功时，仅显示简单提示
-        if (nodeLinks.length === 1 && result.added === 1) {
-          showMessage(t('nodes.page.messages.addSuccess'));
-        } else {
-          // 多条链接或有跳过/失败时，弹出结果汇总面板
-          setAddResult(result);
-          setAddResultDialogOpen(true);
-        }
-        handleRefresh();
+      } catch (error) {
+        console.error(error);
+        showMessage(error.message || t('nodes.page.messages.updateFailed'), 'error');
+      } finally {
+        setSubmittingNode(false);
       }
+      return;
+    }
+
+    const payloads = buildImportPayloads(uploadedFiles, nodeForm.link);
+    if (payloads.length === 0) {
+      showMessage(t('nodes.page.messages.nodeLinkOrFileRequired'), 'warning');
+      return;
+    }
+
+    setSubmittingNode(true);
+    try {
+      // 收集所有文件与手动输入链接的添加结果
+      const result = { added: 0, skipped: [], failed: [], skippedCount: 0, failedCount: 0 };
+      for (const item of payloads) {
+        try {
+          const res = await addNodes({
+            link: item.payload,
+            name: '',
+            dialerProxyName: nodeForm.dialerProxyName.trim(),
+            group: nodeForm.group.trim(),
+            tags: tagNames
+          });
+          const data = res?.data || {};
+          if (typeof data.addedCount === 'number' || typeof data.skippedCount === 'number' || typeof data.failedCount === 'number') {
+            result.added += Number(data.addedCount || 0);
+            result.skippedCount += Number(data.skippedCount || 0);
+            result.failedCount += Number(data.failedCount || 0);
+          } else if (data.skipped) {
+            result.skipped.push(data.duplicateInfo);
+            result.skippedCount += 1;
+          } else {
+            result.added += 1;
+          }
+        } catch (error) {
+          result.failed.push({
+            link: item.label,
+            error: error?.response?.data?.msg || error.message || t('nodes.page.messages.addFailed')
+          });
+          result.failedCount += 1;
+        }
+      }
+      setNodeDialogOpen(false);
+      setUploadedFiles([]);
+      // 单条普通链接且全部成功时，仅显示简单提示
+      if (payloads.length === 1 && !payloads[0].isBulk && result.added === 1 && result.skippedCount === 0 && result.failedCount === 0) {
+        showMessage(t('nodes.page.messages.addSuccess'));
+      } else {
+        // 多条链接、配置文件导入或有跳过/失败时，弹出结果汇总面板
+        setAddResult(result);
+        setAddResultDialogOpen(true);
+      }
+      handleRefresh();
     } catch (error) {
       console.error(error);
-      showMessage(error.message || (isEditNode ? t('nodes.page.messages.updateFailed') : t('nodes.page.messages.addFailed')), 'error');
+      showMessage(error.message || t('nodes.page.messages.addFailed'), 'error');
+    } finally {
+      setSubmittingNode(false);
     }
   };
 
@@ -1439,11 +1474,14 @@ export default function NodeList() {
         isEdit={isEditNode}
         nodeForm={nodeForm}
         setNodeForm={setNodeForm}
+        uploadedFiles={uploadedFiles}
+        setUploadedFiles={setUploadedFiles}
+        submitting={submittingNode}
         groupOptions={groupOptions}
         proxyNodeOptions={proxyNodeOptions}
         loadingProxyNodes={loadingProxyNodes}
         tagOptions={tagOptions}
-        onClose={() => setNodeDialogOpen(false)}
+        onClose={handleCloseNodeDialog}
         onSubmit={handleSubmitNode}
         onFetchProxyNodes={fetchProxyNodes}
       />

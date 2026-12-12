@@ -1735,6 +1735,7 @@
         "batchRemoveTagSuccess": "Removed tags from {{count}} nodes",
         "batchRemoveTagFailed": "Failed to remove tags",
         "nodeLinkRequired": "Enter node links",
+        "nodeLinkOrFileRequired": "Enter node links or upload a config file",
         "updateSuccess": "Updated successfully",
         "updateFailed": "Update failed",
         "addSuccess": "Added successfully",
@@ -1771,7 +1772,45 @@
         "groupPlaceholder": "Select or enter a group name",
         "tags": "Tags",
         "tagsPlaceholder": "Select tags to set"
+      },
+      "upload": {
+        "dropPrompt": "Drag & drop config files here, or click to select",
+        "dropActive": "Release to add the selected files",
+        "dropHint": "Supports Clash YAML, WireGuard (.conf), Base64, and node link lists. Multi-select enabled, max 10MB per file.",
+        "selectedCount": "{{count}} config files selected (will be imported together with links below)",
+        "clearAll": "Clear all",
+        "submitting": "Importing...",
+        "formats": {
+          "clashYaml": "Clash YAML",
+          "wireguard": "WireGuard",
+          "base64": "Base64",
+          "links": "Node Links"
+        },
+        "errors": {
+          "tooLarge": "\"{{name}}\" exceeds the 10MB limit and was skipped",
+          "binary": "\"{{name}}\" appears to be a binary file and was skipped",
+          "empty": "\"{{name}}\" is empty and was skipped",
+          "readFailed": "Failed to read \"{{name}}\""
+        }
       }
+    },
+    "addResult": {
+      "title": "Node Import Result",
+      "stats": {
+        "added": "Added {{count}}",
+        "skipped": "Skipped {{count}}",
+        "failed": "Failed {{count}}",
+        "total": "Total {{count}}"
+      },
+      "successAll": "Import succeeded: added {{count}} nodes.",
+      "bulkSkippedSummary": "Skipped {{count}} duplicate nodes from bulk config import.",
+      "bulkFailedSummary": "Failed to parse or save {{count}} nodes from bulk config import.",
+      "skippedTitle": "Skipped Duplicate Nodes",
+      "failedTitle": "Failed Items",
+      "unknownNode": "Unnamed node",
+      "duplicatePrefix": "Duplicates existing node:",
+      "sourceLabel": "Source: {{source}}",
+      "groupLabel": "Group: {{group}}"
     },
     "speedTest": {
       "title": "Speed test settings",

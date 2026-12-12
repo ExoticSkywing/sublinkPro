@@ -1733,6 +1733,7 @@
         "batchRemoveTagSuccess": "成功从 {{count}} 个节点移除标签",
         "batchRemoveTagFailed": "批量移除标签失败",
         "nodeLinkRequired": "请输入节点链接",
+        "nodeLinkOrFileRequired": "请输入节点链接或上传配置文件",
         "updateSuccess": "更新成功",
         "updateFailed": "更新失败",
         "addSuccess": "添加成功",
@@ -1769,7 +1770,45 @@
         "groupPlaceholder": "请选择或输入分组名称",
         "tags": "标签",
         "tagsPlaceholder": "选择要设置的标签"
+      },
+      "upload": {
+        "dropPrompt": "拖拽配置文件到此处，或点击选择文件",
+        "dropActive": "松开鼠标即可添加所选文件",
+        "dropHint": "支持 Clash YAML、WireGuard (.conf)、Base64、节点链接文本，支持多选，单文件 ≤ 10MB",
+        "selectedCount": "已选 {{count}} 个配置文件（提交时将与下方输入框内容一并导入）",
+        "clearAll": "清空",
+        "submitting": "导入中...",
+        "formats": {
+          "clashYaml": "Clash YAML",
+          "wireguard": "WireGuard",
+          "base64": "Base64",
+          "links": "节点链接"
+        },
+        "errors": {
+          "tooLarge": "「{{name}}」超过 10MB 大小限制，已跳过",
+          "binary": "「{{name}}」包含二进制内容，不是文本配置文件，已跳过",
+          "empty": "「{{name}}」为空文件，已跳过",
+          "readFailed": "读取「{{name}}」失败"
+        }
       }
+    },
+    "addResult": {
+      "title": "节点导入结果",
+      "stats": {
+        "added": "成功添加 {{count}}",
+        "skipped": "重复跳过 {{count}}",
+        "failed": "失败 {{count}}",
+        "total": "共 {{count}} 项"
+      },
+      "successAll": "全部导入成功，共添加 {{count}} 个节点。",
+      "bulkSkippedSummary": "批量配置文件中已跳过 {{count}} 个重复节点。",
+      "bulkFailedSummary": "批量配置文件中有 {{count}} 个节点解析或入库失败。",
+      "skippedTitle": "重复跳过的节点",
+      "failedTitle": "导入失败的项目",
+      "unknownNode": "未命名节点",
+      "duplicatePrefix": "与已有节点重复：",
+      "sourceLabel": "来源: {{source}}",
+      "groupLabel": "分组: {{group}}"
     },
     "speedTest": {
       "title": "测速设置",

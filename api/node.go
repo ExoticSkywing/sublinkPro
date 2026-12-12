@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/base64"
 	"errors"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"sublink/node/protocol"
 	"sublink/services/unlock"
 	"sublink/utils"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"gopkg.in/yaml.v3"
@@ -464,6 +466,167 @@ func NodeGetIDs(c *gin.Context) {
 	utils.OkDetailed(c, "node ids get", ids)
 }
 
+func parseValidNodeTags(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var validTagNames []string
+	for _, t := range strings.Split(raw, ",") {
+		t = strings.TrimSpace(t)
+		if t != "" {
+			validTagNames = append(validTagNames, t)
+		}
+	}
+	return validTagNames
+}
+
+func applyNodeTags(n *models.Node, tagNames []string) {
+	if n == nil || len(tagNames) == 0 {
+		return
+	}
+	_ = n.SetTagNames(tagNames)
+}
+
+func isDuplicateManualNode(contentHash string, enableCrossDedup bool) bool {
+	if contentHash == "" {
+		return false
+	}
+	if enableCrossDedup {
+		_, exists := models.GetNodeByContentHash(contentHash)
+		return exists
+	}
+	_, exists := models.GetNodeByContentHashAndSourceID(contentHash, 0)
+	return exists
+}
+
+func importClashYAMLNodes(rawYAML, group, dialerProxyName string, tagNames []string, enableCrossDedup bool) (addedCount, skippedCount, failedCount int, matched bool) {
+	if !strings.Contains(rawYAML, "proxies:") {
+		return 0, 0, 0, false
+	}
+	var clashConfig node.ClashConfig
+	if err := yaml.Unmarshal([]byte(rawYAML), &clashConfig); err != nil || len(clashConfig.Proxies) == 0 {
+		return 0, 0, 0, false
+	}
+
+	for _, proxy := range clashConfig.Proxies {
+		proxyLink := node.GenerateProxyLink(proxy)
+		if proxyLink == "" {
+			failedCount++
+			continue
+		}
+		clashExtra, extraErr := protocol.EncodeClashExtra(proxy)
+		if extraErr != nil {
+			utils.Warn("节点【%s】未知 Clash 属性序列化失败，跳过: %v", proxy.Name, extraErr)
+			failedCount++
+			continue
+		}
+		contentHash := protocol.GenerateProxyContentHash(proxy)
+		if isDuplicateManualNode(contentHash, enableCrossDedup) {
+			skippedCount++
+			continue
+		}
+
+		// 创建节点并添加；Clash YAML 中的备注由系统生成，重复时自动追加编号。
+		var n models.Node
+		n.Name = models.GenerateUniqueNodeName(proxy.Name, 0, nil)
+		n.NameMode = models.NodeNameModeLink
+		n.Link = proxyLink
+		n.ClashExtra = clashExtra
+		n.LinkName = proxy.Name
+		n.LinkHost = proxy.Server
+		n.LinkPort = strconv.Itoa(proxy.Port.Int())
+		n.LinkAddress = proxy.Server + ":" + n.LinkPort
+		n.DialerProxyName = dialerProxyName
+		n.Group = group
+		n.Protocol = protocol.GetProtocolFromLink(proxyLink)
+		n.ContentHash = contentHash
+
+		if err := n.Add(); err != nil {
+			failedCount++
+			continue
+		}
+		applyNodeTags(&n, tagNames)
+		addedCount++
+	}
+	return addedCount, skippedCount, failedCount, true
+}
+
+func tryDecodeBase64Payload(raw string) (string, bool) {
+	cleaned := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, raw)
+	if len(cleaned) < 8 {
+		return "", false
+	}
+	encodings := []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	}
+	for _, enc := range encodings {
+		decoded, err := enc.DecodeString(cleaned)
+		if err != nil || len(decoded) == 0 || !utf8.Valid(decoded) {
+			continue
+		}
+		text := strings.TrimSpace(string(decoded))
+		if strings.Contains(text, "://") || strings.Contains(text, "proxies:") {
+			return text, true
+		}
+	}
+	return "", false
+}
+
+func importBase64LinkLines(decoded, group, dialerProxyName string, tagNames []string, enableCrossDedup bool) (addedCount, skippedCount, failedCount int) {
+	for _, rawLine := range strings.Split(decoded, "\n") {
+		itemLink := strings.TrimSpace(rawLine)
+		if itemLink == "" || strings.HasPrefix(itemLink, "#") {
+			continue
+		}
+		if !strings.Contains(itemLink, "://") {
+			failedCount++
+			continue
+		}
+		identity, err := protocol.ExtractLinkIdentity(itemLink)
+		if err != nil {
+			failedCount++
+			continue
+		}
+		var contentHash string
+		if proxy, proxyErr := protocol.LinkToProxy(protocol.Urls{Url: itemLink}, protocol.OutputConfig{}); proxyErr == nil {
+			contentHash = protocol.GenerateProxyContentHash(proxy)
+			if isDuplicateManualNode(contentHash, enableCrossDedup) {
+				skippedCount++
+				continue
+			}
+		}
+
+		var n models.Node
+		n.Name = models.GenerateUniqueNodeName(identity.Name, 0, nil)
+		n.NameMode = models.NodeNameModeLink
+		n.LinkName = identity.Name
+		n.LinkAddress = identity.Address
+		n.LinkHost = identity.Host
+		n.LinkPort = identity.Port
+		n.Link = itemLink
+		n.DialerProxyName = dialerProxyName
+		n.Group = group
+		n.Protocol = protocol.GetProtocolFromLink(itemLink)
+		n.ContentHash = contentHash
+
+		if err := n.Add(); err != nil {
+			failedCount++
+			continue
+		}
+		applyNodeTags(&n, tagNames)
+		addedCount++
+	}
+	return addedCount, skippedCount, failedCount
+}
+
 // 添加节点
 func NodeAdd(c *gin.Context) {
 	var Node models.Node
@@ -476,6 +639,7 @@ func NodeAdd(c *gin.Context) {
 	nameMode := models.NormalizeNodeNameMode(nameModeInput)
 	dialerProxyName := c.PostForm("dialerProxyName")
 	group := c.PostForm("group")
+	tagNames := parseValidNodeTags(c.PostForm("tags"))
 	if link == "" {
 		utils.FailWithMsg(c, "link  不能为空")
 		return
@@ -497,71 +661,74 @@ func NodeAdd(c *gin.Context) {
 	}
 
 	// 检测是否为 Clash YAML 配置格式
-	if strings.Contains(link, "proxies:") {
-		var clashConfig node.ClashConfig
-		if err := yaml.Unmarshal([]byte(link), &clashConfig); err == nil && len(clashConfig.Proxies) > 0 {
-			// 成功解析为 Clash YAML 格式，处理每个代理节点
-			var addedCount, failedCount int
-			for _, proxy := range clashConfig.Proxies {
-				proxyLink := node.GenerateProxyLink(proxy)
-				if proxyLink == "" {
-					failedCount++
-					continue
-				}
-				clashExtra, extraErr := protocol.EncodeClashExtra(proxy)
-				if extraErr != nil {
-					utils.Warn("节点【%s】未知 Clash 属性序列化失败，跳过: %v", proxy.Name, extraErr)
-					failedCount++
-					continue
-				}
-				// 创建节点并添加；Clash YAML 中的备注由系统生成，重复时自动追加编号。
-				var n models.Node
-				n.Name = models.GenerateUniqueNodeName(proxy.Name, 0, nil)
-				n.NameMode = models.NodeNameModeLink
-				n.Link = proxyLink
-				n.ClashExtra = clashExtra
-				n.LinkName = proxy.Name
-				n.LinkHost = proxy.Server
-				n.LinkPort = strconv.Itoa(proxy.Port.Int())
-				n.LinkAddress = proxy.Server + ":" + n.LinkPort
-				n.DialerProxyName = dialerProxyName
-				n.Group = group
-				n.Protocol = protocol.GetProtocolFromLink(proxyLink)
-
-				// 生成 ContentHash
-				contentHash := protocol.GenerateProxyContentHash(proxy)
-				if contentHash != "" {
-					n.ContentHash = contentHash
-					// 检查是否已存在相同内容的节点（跨机场去重关闭时仅校验同来源）
-					if enableCrossDedup {
-						if _, exists := models.GetNodeByContentHash(contentHash); exists {
-							failedCount++
-							continue
-						}
-					} else if _, exists := models.GetNodeByContentHashAndSourceID(contentHash, 0); exists {
-						failedCount++
-						continue
-					}
-				}
-
-				if err := n.Add(); err != nil {
-					failedCount++
-					continue
-				}
-				addedCount++
-			}
-
-			if addedCount == 0 {
-				utils.FailWithMsg(c, "Clash YAML 解析成功但无法添加任何节点（可能全部重复或格式不支持）")
-				return
-			}
-			utils.OkWithMsg(c, "Clash YAML 导入完成，成功添加 "+strconv.Itoa(addedCount)+" 个节点")
+	if addedCount, skippedCount, failedCount, matched := importClashYAMLNodes(link, group, dialerProxyName, tagNames, enableCrossDedup); matched {
+		if addedCount == 0 && skippedCount == 0 {
+			utils.FailWithMsg(c, "Clash YAML 解析成功但无法添加任何节点（可能全部重复或格式不支持）")
 			return
 		}
+		if addedCount == 0 && skippedCount > 0 {
+			utils.OkDetailed(c, "Clash YAML 导入完成，所有节点均重复已跳过", gin.H{
+				"addedCount":   addedCount,
+				"skippedCount": skippedCount,
+				"failedCount":  failedCount,
+				"skipped":      true,
+			})
+			return
+		}
+		utils.OkDetailed(c, "Clash YAML 导入完成，成功添加 "+strconv.Itoa(addedCount)+" 个节点", gin.H{
+			"addedCount":   addedCount,
+			"skippedCount": skippedCount,
+			"failedCount":  failedCount,
+		})
+		return
 	}
 
+	// 检测是否为 Base64 编码的订阅内容（多行节点链接或 Base64 包裹的 Clash YAML）
 	if !strings.Contains(link, "://") {
-		utils.FailWithMsg(c, "link 必须包含 :// 或者是有效的 WireGuard/Clash YAML 配置文件")
+		if decoded, ok := tryDecodeBase64Payload(link); ok {
+			if addedCount, skippedCount, failedCount, matched := importClashYAMLNodes(decoded, group, dialerProxyName, tagNames, enableCrossDedup); matched {
+				if addedCount == 0 && skippedCount == 0 {
+					utils.FailWithMsg(c, "Clash YAML 解析成功但无法添加任何节点（可能全部重复或格式不支持）")
+					return
+				}
+				if addedCount == 0 && skippedCount > 0 {
+					utils.OkDetailed(c, "Clash YAML 导入完成，所有节点均重复已跳过", gin.H{
+						"addedCount":   addedCount,
+						"skippedCount": skippedCount,
+						"failedCount":  failedCount,
+						"skipped":      true,
+					})
+					return
+				}
+				utils.OkDetailed(c, "Clash YAML 导入完成，成功添加 "+strconv.Itoa(addedCount)+" 个节点", gin.H{
+					"addedCount":   addedCount,
+					"skippedCount": skippedCount,
+					"failedCount":  failedCount,
+				})
+				return
+			}
+			addedCount, skippedCount, failedCount := importBase64LinkLines(decoded, group, dialerProxyName, tagNames, enableCrossDedup)
+			if addedCount == 0 && skippedCount == 0 {
+				utils.FailWithMsg(c, "Base64 订阅内容解析失败或无有效节点")
+				return
+			}
+			if addedCount == 0 && skippedCount > 0 {
+				utils.OkDetailed(c, "Base64 导入完成，所有节点均重复已跳过", gin.H{
+					"addedCount":   addedCount,
+					"skippedCount": skippedCount,
+					"failedCount":  failedCount,
+					"skipped":      true,
+				})
+				return
+			}
+			utils.OkDetailed(c, "Base64 导入完成，成功添加 "+strconv.Itoa(addedCount)+" 个节点", gin.H{
+				"addedCount":   addedCount,
+				"skippedCount": skippedCount,
+				"failedCount":  failedCount,
+			})
+			return
+		}
+		utils.FailWithMsg(c, "link 必须包含 :// 或者是有效的 WireGuard/Clash YAML/Base64 配置")
 		return
 	}
 	Node.Name = name
@@ -642,19 +809,7 @@ func NodeAdd(c *gin.Context) {
 	}
 
 	// 处理标签
-	tags := c.PostForm("tags")
-	if tags != "" {
-		tagNames := strings.Split(tags, ",")
-		// 过滤空字符串
-		var validTagNames []string
-		for _, t := range tagNames {
-			t = strings.TrimSpace(t)
-			if t != "" {
-				validTagNames = append(validTagNames, t)
-			}
-		}
-		_ = Node.SetTagNames(validTagNames)
-	}
+	applyNodeTags(&Node, tagNames)
 
 	utils.OkWithMsg(c, "添加成功")
 }

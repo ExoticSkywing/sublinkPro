@@ -40,9 +40,13 @@ export default function NodeAddResultDialog({ open, result, onClose }) {
 
   if (!result) return null;
 
-  const { added = 0, skipped = [], failed = [] } = result;
-  const total = added + skipped.length + failed.length;
-  const allSuccess = skipped.length === 0 && failed.length === 0;
+  const { added = 0, skipped = [], failed = [], skippedCount = 0, failedCount = 0 } = result;
+  const totalSkipped = Math.max(skipped.length, skippedCount);
+  const totalFailed = Math.max(failed.length, failedCount);
+  const bulkSkippedExtra = Math.max(0, totalSkipped - skipped.length);
+  const bulkFailedExtra = Math.max(0, totalFailed - failed.length);
+  const total = added + totalSkipped + totalFailed;
+  const allSuccess = totalSkipped === 0 && totalFailed === 0;
 
   return (
     <Dialog
@@ -68,7 +72,7 @@ export default function NodeAddResultDialog({ open, result, onClose }) {
         {allSuccess ? (
           <CheckCircleOutlineIcon sx={{ color: 'success.main' }} />
         ) : (
-          <ErrorOutlineIcon sx={{ color: skipped.length > 0 ? 'warning.main' : 'error.main' }} />
+          <ErrorOutlineIcon sx={{ color: totalSkipped > 0 && totalFailed === 0 ? 'warning.main' : 'error.main' }} />
         )}
         {t('nodes.addResult.title')}
       </DialogTitle>
@@ -96,19 +100,19 @@ export default function NodeAddResultDialog({ open, result, onClose }) {
             variant={added > 0 ? 'filled' : 'outlined'}
             size={isMobile ? 'small' : 'medium'}
           />
-          {skipped.length > 0 && (
+          {totalSkipped > 0 && (
             <Chip
               icon={<SwapHorizIcon />}
-              label={t('nodes.addResult.stats.skipped', { count: skipped.length })}
+              label={t('nodes.addResult.stats.skipped', { count: totalSkipped })}
               color="warning"
               variant="filled"
               size={isMobile ? 'small' : 'medium'}
             />
           )}
-          {failed.length > 0 && (
+          {totalFailed > 0 && (
             <Chip
               icon={<ErrorOutlineIcon />}
-              label={t('nodes.addResult.stats.failed', { count: failed.length })}
+              label={t('nodes.addResult.stats.failed', { count: totalFailed })}
               color="error"
               variant="filled"
               size={isMobile ? 'small' : 'medium'}
@@ -123,6 +127,13 @@ export default function NodeAddResultDialog({ open, result, onClose }) {
         {allSuccess && added > 0 && (
           <Alert severity="success" sx={{ borderRadius: 2 }}>
             {t('nodes.addResult.successAll', { count: added })}
+          </Alert>
+        )}
+
+        {/* 批量导入重复跳过摘要 */}
+        {bulkSkippedExtra > 0 && (
+          <Alert severity="warning" sx={{ mb: 2, borderRadius: 2 }}>
+            {t('nodes.addResult.bulkSkippedSummary', { count: bulkSkippedExtra })}
           </Alert>
         )}
 
@@ -191,10 +202,17 @@ export default function NodeAddResultDialog({ open, result, onClose }) {
           </Box>
         )}
 
+        {/* 批量导入解析失败摘要 */}
+        {bulkFailedExtra > 0 && (
+          <Alert severity="error" sx={{ mb: 2, borderRadius: 2 }}>
+            {t('nodes.addResult.bulkFailedSummary', { count: bulkFailedExtra })}
+          </Alert>
+        )}
+
         {/* 失败详情 */}
         {failed.length > 0 && (
           <Box>
-            {skipped.length > 0 && <Divider sx={{ mb: 2 }} />}
+            {totalSkipped > 0 && <Divider sx={{ mb: 2 }} />}
             <Typography variant="subtitle2" color="error.main" sx={{ mb: 1, fontWeight: 600 }}>
               {t('nodes.addResult.failedTitle')}
             </Typography>
@@ -241,6 +259,8 @@ NodeAddResultDialog.propTypes = {
   open: PropTypes.bool.isRequired,
   result: PropTypes.shape({
     added: PropTypes.number,
+    skippedCount: PropTypes.number,
+    failedCount: PropTypes.number,
     skipped: PropTypes.arrayOf(
       PropTypes.shape({
         name: PropTypes.string,
