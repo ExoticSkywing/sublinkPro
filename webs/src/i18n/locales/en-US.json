@@ -2112,7 +2112,8 @@
       "detect": {
         "country": "Country",
         "quality": "Quality",
-        "unlock": "Unlock{{suffix}}"
+        "unlock": "Unlock{{suffix}}",
+        "qualitySkipCache": "Quality skip {{days}}d"
       },
       "schedule": {
         "enabled": "Schedule enabled",
@@ -2158,7 +2159,8 @@
         "timeout": "Timeout",
         "units": {
           "seconds": "s",
-          "milliseconds": "ms"
+          "milliseconds": "ms",
+          "days": "days"
         },
         "speedRecordMode": "Speed record mode",
         "speedRecordOptions": {
@@ -2233,7 +2235,11 @@
         "probeTestSuccess": "Probe reachable · Region: {{region}} · RTT: {{rtt}}ms · Core: {{mihomo}}",
         "probeTestFailed": "Probe connection failed; verify tunnel proxy, endpoint, and token",
         "probeUrlRequired": "Remote probe endpoint URL is required",
-        "probeTokenRequired": "Remote probe auth token is required"
+        "probeTokenRequired": "Remote probe auth token is required",
+        "skipTestedQuality": "Skip recently verified nodes (incremental quality check)",
+        "skipTestedQualityDesc": "When enabled, nodes with valid quality results within the cache window only check latency and landing IP without repeating quality requests; new, failed, expired, or IP-changed nodes are automatically re-checked.",
+        "qualityCacheDays": "Quality skip TTL",
+        "qualityCacheDaysHelper": "Range 1–90 days, default 7 days"
       },
       "executor": {
         "remoteBadge": "Remote Probe"
@@ -2359,7 +2365,9 @@
       "messages": {
         "started": "Check task started in the background",
         "executeFailed": "Failed to execute check"
-      }
+      },
+      "forceQualityRecheck": "Force re-check node quality this run (ignore skip cache)",
+      "forceQualityRecheckHint": "This strategy skips verified nodes for {{days}} days; check to force-refresh quality for all selected nodes this run"
     },
     "filters": {
       "group": "Group",

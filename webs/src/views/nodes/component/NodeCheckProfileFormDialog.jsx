@@ -51,6 +51,7 @@ import { createNodeCheckProfile, getNodeCheckMeta, testNodeCheckProbe, updateNod
 
 // constants
 import {
+  DEFAULT_QUALITY_CHECK_URL,
   SPEED_TEST_TCP_OPTIONS,
   SPEED_TEST_MIHOMO_OPTIONS,
   LATENCY_TEST_URL_OPTIONS,
@@ -60,6 +61,7 @@ import {
   createNodeCheckProfileFormState,
   formatUnlockProviderLabel,
   getUnlockProviderOptions,
+  normalizeQualityCacheDays,
   setUnlockMeta
 } from '../utils';
 
@@ -668,7 +670,7 @@ export default function NodeCheckProfileFormDialog({ open, onClose, profile, gro
                     const checked = e.target.checked;
                     updateForm('detectQuality', checked);
                     if (checked && !form.qualityCheckUrl) {
-                      updateForm('qualityCheckUrl', 'https://my.123169.xyz/v1/info');
+                      updateForm('qualityCheckUrl', DEFAULT_QUALITY_CHECK_URL);
                     }
                   }}
                   size="small"
@@ -684,35 +686,91 @@ export default function NodeCheckProfileFormDialog({ open, onClose, profile, gro
               }
             />
             {form.detectQuality && (
-              <Autocomplete
-                freeSolo
-                size="small"
-                options={QUALITY_CHECK_URL_OPTIONS}
-                getOptionLabel={(option) => (typeof option === 'string' ? option : option.value)}
-                value={form.qualityCheckUrl || ''}
-                onChange={(_, newValue) => {
-                  const url = typeof newValue === 'string' ? newValue : newValue?.value || '';
-                  updateForm('qualityCheckUrl', url);
-                }}
-                onInputChange={(_, newValue) => updateForm('qualityCheckUrl', newValue || '')}
-                renderOption={(props, option) => (
-                  <Box component="li" {...props} key={option.value}>
+              <Stack spacing={1.5}>
+                <Autocomplete
+                  freeSolo
+                  size="small"
+                  options={QUALITY_CHECK_URL_OPTIONS}
+                  getOptionLabel={(option) => (typeof option === 'string' ? option : option.value)}
+                  value={form.qualityCheckUrl || ''}
+                  onChange={(_, newValue) => {
+                    const url = typeof newValue === 'string' ? newValue : newValue?.value || '';
+                    updateForm('qualityCheckUrl', url);
+                  }}
+                  onInputChange={(_, newValue) => updateForm('qualityCheckUrl', newValue || '')}
+                  renderOption={(props, option) => (
+                    <Box component="li" {...props} key={option.value}>
+                      <Box>
+                        <Typography variant="body2">{option.label}</Typography>
+                        <Typography variant="caption" color="text.secondary" sx={{ wordBreak: 'break-all' }}>
+                          {option.value}
+                        </Typography>
+                      </Box>
+                    </Box>
+                  )}
+                  renderInput={(params) => (
+                    <TextField
+                      {...params}
+                      label={t('nodes.nodeCheckProfiles.form.qualityCheckUrl')}
+                      placeholder={t('nodes.nodeCheckProfiles.form.qualityCheckUrlPlaceholder')}
+                    />
+                  )}
+                />
+                <Box
+                  sx={{
+                    p: 1.5,
+                    borderRadius: 2,
+                    border: `1px solid ${panelBorder}`,
+                    backgroundColor: isDark ? withAlpha(palette.common.white, 0.025) : withAlpha(palette.primary.main, 0.03)
+                  }}
+                >
+                  <Stack spacing={1.25}>
                     <Box>
-                      <Typography variant="body2">{option.label}</Typography>
-                      <Typography variant="caption" color="text.secondary" sx={{ wordBreak: 'break-all' }}>
-                        {option.value}
+                      <FormControlLabel
+                        sx={{ m: 0 }}
+                        control={
+                          <Switch
+                            checked={form.skipTestedQuality !== false}
+                            onChange={(e) => updateForm('skipTestedQuality', e.target.checked)}
+                            size="small"
+                          />
+                        }
+                        label={
+                          <Typography variant="body2" fontWeight={500}>
+                            {t('nodes.nodeCheckProfiles.form.skipTestedQuality')}
+                          </Typography>
+                        }
+                      />
+                      <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5, lineHeight: 1.5 }}>
+                        {t('nodes.nodeCheckProfiles.form.skipTestedQualityDesc')}
                       </Typography>
                     </Box>
-                  </Box>
-                )}
-                renderInput={(params) => (
-                  <TextField
-                    {...params}
-                    label={t('nodes.nodeCheckProfiles.form.qualityCheckUrl')}
-                    placeholder={t('nodes.nodeCheckProfiles.form.qualityCheckUrlPlaceholder')}
-                  />
-                )}
-              />
+                    {form.skipTestedQuality !== false && (
+                      <TextField
+                        size="small"
+                        label={t('nodes.nodeCheckProfiles.form.qualityCacheDays')}
+                        type="text"
+                        inputProps={{ inputMode: 'numeric', pattern: '[0-9]*' }}
+                        value={form.qualityCacheDays ?? 7}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === '' || /^\d+$/.test(val)) {
+                            updateForm('qualityCacheDays', val === '' ? '' : Number(val));
+                          }
+                        }}
+                        onBlur={(e) => {
+                          updateForm('qualityCacheDays', normalizeQualityCacheDays(e.target.value));
+                        }}
+                        InputProps={{
+                          endAdornment: <InputAdornment position="end">{t('nodes.nodeCheckProfiles.form.units.days')}</InputAdornment>
+                        }}
+                        helperText={t('nodes.nodeCheckProfiles.form.qualityCacheDaysHelper')}
+                        sx={{ maxWidth: 220 }}
+                      />
+                    )}
+                  </Stack>
+                </Box>
+              </Stack>
             )}
 
             <FormControlLabel

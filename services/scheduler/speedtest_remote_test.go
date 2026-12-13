@@ -27,19 +27,25 @@ import (
 )
 
 type fakeTaskManager struct {
-	mu          sync.Mutex
-	failedCount int
-	lastFailMsg string
-	completed   int
+	mu              sync.Mutex
+	failedCount     int
+	lastFailMsg     string
+	completed       int
+	lastCompleteMsg string
+	lastResultData  map[string]any
 }
 
 func (f *fakeTaskManager) UpdateTotal(_ string, _ int) error { return nil }
 func (f *fakeTaskManager) UpdateProgress(_ string, _ int, _ string, _ any) error {
 	return nil
 }
-func (f *fakeTaskManager) CompleteTask(_ string, _ string, _ any) error {
+func (f *fakeTaskManager) CompleteTask(_ string, msg string, result any) error {
 	f.mu.Lock()
 	f.completed++
+	f.lastCompleteMsg = msg
+	if m, ok := result.(map[string]any); ok {
+		f.lastResultData = m
+	}
 	f.mu.Unlock()
 	return nil
 }
@@ -550,6 +556,400 @@ func TestRemoteProbePreservesHistoricalQualityWhenL1AndL2BothFail(t *testing.T) 
 	}
 	if updated.QualityStatus != models.QualityStatusSuccess || updated.FraudScore != 5 || !updated.IsResidential || updated.PurityScore != 6 || updated.PurityTier != models.PurityTierS || updated.PurityDetail != nodeA.PurityDetail {
 		t.Fatalf("historical quality should be preserved when L1+L2 transiently fail on same LandingIP, got: %+v", updated)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(tagCount) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if atomic.LoadInt32(tagCount) != 1 {
+		t.Fatalf("expected auto-tag rules triggered once, got %d", atomic.LoadInt32(tagCount))
+	}
+}
+
+func TestRemoteProbeIncrementalSkipAndDynamicIPChangeRecheck(t *testing.T) {
+	fakeTM, tagCount := setupRemoteSpeedTestEnv(t)
+
+	oldCheckedAt := models.FormatQualityCheckTime(time.Now().Add(-24 * time.Hour))
+
+	// 1. 老节点（有效期内 + IP 未变）：应免测质量（DetectQuality=false, 0 次 L1/L2 请求）
+	nodeOldSameIP := models.Node{
+		Name:           "老节点-同IP免测",
+		Link:           "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8381",
+		LinkHash:       "hash-inc-old-same",
+		LandingIP:      "203.0.113.11",
+		IsResidential:  true,
+		FraudScore:     4,
+		QualityStatus:  models.QualityStatusSuccess,
+		QualityFamily:  models.QualityFamilyIPv4,
+		QualityCheckAt: oldCheckedAt,
+		PurityScore:    4,
+		PurityTier:     models.PurityTierS,
+		PurityDetail:   `{"tier":"S","score":4}`,
+	}
+	// 2. 老节点（有效期内但动态换 IP：203.0.113.12 -> 198.51.100.22）：应自动触发新 IP 多源补测并刷新档位与 QualityCheckAt
+	nodeOldChangedIP := models.Node{
+		Name:           "老节点-动态换IP",
+		Link:           "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8382",
+		LinkHash:       "hash-inc-old-changed",
+		LandingIP:      "203.0.113.12",
+		IsResidential:  true,
+		FraudScore:     5,
+		QualityStatus:  models.QualityStatusSuccess,
+		QualityFamily:  models.QualityFamilyIPv4,
+		QualityCheckAt: oldCheckedAt,
+		PurityScore:    5,
+		PurityTier:     models.PurityTierS,
+		PurityDetail:   `{"tier":"S","score":5}`,
+	}
+	// 3. 老节点（本轮偶发延迟超时）：DelayStatus=timeout，但原 S 档质量与 QualityCheckAt 不得被抹零
+	nodeOldTimeout := models.Node{
+		Name:           "老节点-偶发超时保活",
+		Link:           "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8383",
+		LinkHash:       "hash-inc-old-timeout",
+		LandingIP:      "203.0.113.13",
+		IsResidential:  true,
+		FraudScore:     6,
+		QualityStatus:  models.QualityStatusSuccess,
+		QualityFamily:  models.QualityFamilyIPv4,
+		QualityCheckAt: oldCheckedAt,
+		PurityScore:    6,
+		PurityTier:     models.PurityTierS,
+		PurityDetail:   `{"tier":"S","score":6}`,
+	}
+	// 4. 新节点（未测质量）：应正常下发 DetectQuality=true 并完成评级与写入 QualityCheckAt
+	nodeNew := models.Node{
+		Name:          "新节点-需测质量",
+		Link:          "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8384",
+		LinkHash:      "hash-inc-new",
+		QualityStatus: models.QualityStatusUntested,
+		FraudScore:    -1,
+		PurityScore:   -1,
+	}
+
+	for _, n := range []*models.Node{&nodeOldSameIP, &nodeOldChangedIP, &nodeOldTimeout, &nodeNew} {
+		if err := n.Add(); err != nil {
+			t.Fatalf("add node %s: %v", n.Name, err)
+		}
+	}
+
+	var l2QueriedMu sync.Mutex
+	l2QueriedIPs := map[string]int{}
+	l2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v2/"):
+			ip := strings.TrimPrefix(r.URL.Path, "/v2/")
+			l2QueriedMu.Lock()
+			l2QueriedIPs[ip]++
+			l2QueriedMu.Unlock()
+			if ip == "198.51.100.22" {
+				_, _ = fmt.Fprintf(w, `{"status":"ok","%s":{"proxy":"no","type":"Hosting","risk":58,"provider":"CheapDC"}}`, ip)
+			} else {
+				_, _ = fmt.Fprintf(w, `{"status":"ok","%s":{"proxy":"no","type":"Hosting","risk":12,"provider":"DMIT"}}`, ip)
+			}
+		default:
+			ip := strings.TrimPrefix(r.URL.Path, "/")
+			l2QueriedMu.Lock()
+			l2QueriedIPs[ip]++
+			l2QueriedMu.Unlock()
+			if ip == "198.51.100.22" {
+				_, _ = fmt.Fprintf(w, `{"ip":"%s","isp":{"asn":"AS999","org":"CheapDC","isp":"CheapDC"},"risk":{"risk_score":60,"is_datacenter":true}}`, ip)
+			} else {
+				_, _ = fmt.Fprintf(w, `{"ip":"%s","isp":{"asn":"AS36947","org":"DMIT","isp":"DMIT"},"risk":{"risk_score":14,"is_datacenter":true}}`, ip)
+			}
+		}
+	}))
+	t.Cleanup(l2Srv.Close)
+
+	t.Cleanup(purity.SetDefaultClientForTest(purity.NewClient(purity.ClientConfig{
+		IPQueryBaseURL:    l2Srv.URL,
+		ProxyCheckBaseURL: l2Srv.URL,
+	})))
+	t.Cleanup(purity.SetAdapterFactoryForTest(func(n models.Node) (constant.Proxy, error) {
+		return nil, errors.New("domestic entry unreachable from host")
+	}))
+
+	buf := make([]byte, 12)
+	_, _ = rand.Read(buf)
+	token := hex.EncodeToString(buf)
+
+	var probeMu sync.Mutex
+	probeFlags := map[int]struct {
+		detectQuality bool
+		detectCountry bool
+	}{}
+
+	runner, err := probe.NewRunner(probe.ServerConfig{
+		Token:  token,
+		Region: "CN-Wuhan-Pad",
+		ProbeFunc: func(_ context.Context, req probe.BatchProbeRequest, item probe.ProbeNodeInput) probe.ProbeNodeResult {
+			probeMu.Lock()
+			probeFlags[item.NodeID] = struct {
+				detectQuality bool
+				detectCountry bool
+			}{detectQuality: req.DetectQuality, detectCountry: req.DetectCountry}
+			probeMu.Unlock()
+
+			switch item.NodeID {
+			case nodeOldSameIP.ID:
+				return probe.ProbeNodeResult{
+					NodeID:      item.NodeID,
+					DelayStatus: constants.StatusSuccess,
+					DelayMs:     41,
+					LandingIP:   "203.0.113.11",
+				}
+			case nodeOldChangedIP.ID:
+				return probe.ProbeNodeResult{
+					NodeID:      item.NodeID,
+					DelayStatus: constants.StatusSuccess,
+					DelayMs:     48,
+					LandingIP:   "198.51.100.22", // 落地 IP 发生变更！
+				}
+			case nodeOldTimeout.ID:
+				return probe.ProbeNodeResult{
+					NodeID:      item.NodeID,
+					DelayStatus: constants.StatusTimeout,
+					DelayMs:     -1,
+				}
+			default:
+				return probe.ProbeNodeResult{
+					NodeID:      item.NodeID,
+					DelayStatus: constants.StatusSuccess,
+					DelayMs:     55,
+					LandingIP:   "198.51.100.33",
+					Quality: &mihomo.QualityCheckResult{
+						Status:        models.QualityStatusSuccess,
+						Family:        models.QualityFamilyIPv4,
+						IP:            "198.51.100.33",
+						IsResidential: false,
+						IsBroadcast:   false,
+						FraudScore:    10,
+					},
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(runner.Handler())
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	RunSpeedTestWithConfig(
+		[]models.Node{nodeOldSameIP, nodeOldChangedIP, nodeOldTimeout, nodeNew},
+		models.TaskTriggerManual,
+		"增量质量免测混合批次",
+		&SpeedTestConfig{
+			ExecutorType:      models.NodeCheckExecutorRemote,
+			ProbeURL:          srv.URL,
+			ProbeToken:        token,
+			Mode:              "tcp",
+			Timeout:           5 * time.Second,
+			DetectCountry:     false, // 即使未勾选 DetectCountry，免测批次也必须强制开启 DetectCountry=true 核对 IP
+			DetectQuality:     true,
+			SkipTestedQuality: true,
+			QualityCacheDays:  7,
+		},
+	)
+
+	if fakeTM.completed != 1 {
+		t.Fatalf("expected CompleteTask=1, got %d (failed=%d: %s)", fakeTM.completed, fakeTM.failedCount, fakeTM.lastFailMsg)
+	}
+	if skippedVal, ok := fakeTM.lastResultData["qualitySkipped"].(int32); !ok || skippedVal != 1 {
+		t.Fatalf("expected resultData[qualitySkipped]=1, got %#v", fakeTM.lastResultData["qualitySkipped"])
+	}
+	if !strings.Contains(fakeTM.lastCompleteMsg, "质量免测跳过: 1") {
+		t.Fatalf("expected complete message to report 质量免测跳过: 1, got %q", fakeTM.lastCompleteMsg)
+	}
+
+	// 验证下发给远端探针的标记：3 个有效期内老节点均 DetectQuality=false 且 DetectCountry=true；新节点 DetectQuality=true
+	for _, id := range []int{nodeOldSameIP.ID, nodeOldChangedIP.ID, nodeOldTimeout.ID} {
+		f := probeFlags[id]
+		if f.detectQuality || !f.detectCountry {
+			t.Fatalf("old node %d dispatched flags = %+v, want detectQuality=false detectCountry=true", id, f)
+		}
+	}
+	if !probeFlags[nodeNew.ID].detectQuality {
+		t.Fatalf("new node %d should dispatch detectQuality=true", nodeNew.ID)
+	}
+
+	// 验证 L2 查询集合：同 IP 老节点与超时老节点 0 次 L2；换 IP 老节点的新 IP 与新节点正常查 L2
+	l2QueriedMu.Lock()
+	sameIPHits := l2QueriedIPs["203.0.113.11"]
+	timeoutIPHits := l2QueriedIPs["203.0.113.13"]
+	changedNewIPHits := l2QueriedIPs["198.51.100.22"]
+	newNodeIPHits := l2QueriedIPs["198.51.100.33"]
+	l2QueriedMu.Unlock()
+	if sameIPHits != 0 || timeoutIPHits != 0 {
+		t.Fatalf("skipped/timeout old nodes must trigger 0 L2 requests, got sameIP=%d timeoutIP=%d", sameIPHits, timeoutIPHits)
+	}
+	if changedNewIPHits == 0 || newNodeIPHits == 0 {
+		t.Fatalf("expected L2 requests for changed new IP (%d) and new node IP (%d)", changedNewIPHits, newNodeIPHits)
+	}
+
+	// 核验 4 个节点的最终数据库状态
+	var gotSame, gotChanged, gotTimeout, gotNew models.Node
+	gotSame.ID = nodeOldSameIP.ID
+	gotChanged.ID = nodeOldChangedIP.ID
+	gotTimeout.ID = nodeOldTimeout.ID
+	gotNew.ID = nodeNew.ID
+	for _, p := range []*models.Node{&gotSame, &gotChanged, &gotTimeout, &gotNew} {
+		if err := p.GetByID(); err != nil {
+			t.Fatalf("GetByID(%d): %v", p.ID, err)
+		}
+	}
+
+	if gotSame.PurityTier != models.PurityTierS || gotSame.FraudScore != 4 || gotSame.QualityCheckAt != oldCheckedAt {
+		t.Fatalf("old same-IP node mutated unexpectedly: %+v", gotSame)
+	}
+	if gotChanged.LandingIP != "198.51.100.22" || gotChanged.QualityStatus != models.QualityStatusSuccess || gotChanged.PurityTier != models.PurityTierC || gotChanged.QualityCheckAt == "" || gotChanged.QualityCheckAt == oldCheckedAt {
+		t.Fatalf("old changed-IP node should re-evaluate new IP to C tier with fresh QualityCheckAt: %+v", gotChanged)
+	}
+	if gotTimeout.DelayStatus != constants.StatusTimeout || gotTimeout.QualityStatus != models.QualityStatusSuccess || gotTimeout.PurityTier != models.PurityTierS || gotTimeout.FraudScore != 6 || gotTimeout.QualityCheckAt != oldCheckedAt {
+		t.Fatalf("timeout old node must keep DelayStatus=timeout AND preserve S quality: %+v", gotTimeout)
+	}
+	if gotNew.QualityStatus != models.QualityStatusSuccess || gotNew.PurityTier != models.PurityTierA || gotNew.QualityCheckAt == "" {
+		t.Fatalf("new node should be rated A tier with QualityCheckAt: %+v", gotNew)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(tagCount) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if atomic.LoadInt32(tagCount) != 1 {
+		t.Fatalf("expected auto-tag rules triggered once, got %d", atomic.LoadInt32(tagCount))
+	}
+}
+
+func TestRemoteProbeForceQualityRecheckBypassesTTLSkip(t *testing.T) {
+	fakeTM, tagCount := setupRemoteSpeedTestEnv(t)
+
+	recentCheckedAt := models.FormatQualityCheckTime(time.Now().Add(-1 * time.Hour))
+	nodeA := models.Node{
+		Name:           "强制重测节点",
+		Link:           "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8389",
+		LinkHash:       "hash-force-recheck",
+		LandingIP:      "203.0.113.50",
+		IsResidential:  true,
+		FraudScore:     3,
+		QualityStatus:  models.QualityStatusSuccess,
+		QualityFamily:  models.QualityFamilyIPv4,
+		QualityCheckAt: recentCheckedAt,
+		PurityScore:    3,
+		PurityTier:     models.PurityTierS,
+		PurityDetail:   `{"tier":"S","score":3}`,
+	}
+	if err := nodeA.Add(); err != nil {
+		t.Fatalf("add nodeA: %v", err)
+	}
+
+	// 写入一份旧的 7 天缓存，验证 ForceQualityRecheck=true 同时穿透节点 TTL 与 7 天 IP 缓存
+	if err := models.UpsertLandingIPPurityCache(&models.LandingIPPurityCache{
+		LandingIP:   "203.0.113.50",
+		HasL2:       true,
+		PurityScore: 3,
+		PurityTier:  models.PurityTierS,
+		ReportJSON:  `{"tier":"S","score":3,"ipquery":{"riskScore":3,"isDatacenter":false}}`,
+		CheckedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed cache: %v", err)
+	}
+
+	var l2Hits atomic.Int32
+	l2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		l2Hits.Add(1)
+		if strings.HasPrefix(r.URL.Path, "/v2/") {
+			_, _ = io.WriteString(w, `{"status":"ok","203.0.113.50":{"proxy":"no","type":"Hosting","risk":62,"provider":"NewDC"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ip":"203.0.113.50","isp":{"asn":"AS999","org":"NewDC","isp":"NewDC"},"risk":{"risk_score":65,"is_datacenter":true}}`)
+	}))
+	t.Cleanup(l2Srv.Close)
+
+	t.Cleanup(purity.SetDefaultClientForTest(purity.NewClient(purity.ClientConfig{
+		IPQueryBaseURL:    l2Srv.URL,
+		ProxyCheckBaseURL: l2Srv.URL,
+	})))
+	t.Cleanup(purity.SetAdapterFactoryForTest(func(n models.Node) (constant.Proxy, error) {
+		return nil, errors.New("proxy unavailable")
+	}))
+
+	buf := make([]byte, 12)
+	_, _ = rand.Read(buf)
+	token := hex.EncodeToString(buf)
+
+	var dispatchedDetectQuality atomic.Bool
+	runner, err := probe.NewRunner(probe.ServerConfig{
+		Token:  token,
+		Region: "CN-Wuhan-Pad",
+		ProbeFunc: func(_ context.Context, req probe.BatchProbeRequest, item probe.ProbeNodeInput) probe.ProbeNodeResult {
+			dispatchedDetectQuality.Store(req.DetectQuality)
+			return probe.ProbeNodeResult{
+				NodeID:      item.NodeID,
+				DelayStatus: constants.StatusSuccess,
+				DelayMs:     30,
+				LandingIP:   "203.0.113.50",
+				Quality: &mihomo.QualityCheckResult{
+					Status:        models.QualityStatusSuccess,
+					Family:        models.QualityFamilyIPv4,
+					IP:            "203.0.113.50",
+					IsResidential: false,
+					IsBroadcast:   false,
+					FraudScore:    60,
+				},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(runner.Handler())
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	RunSpeedTestWithConfig([]models.Node{nodeA}, models.TaskTriggerManual, "强制重测", &SpeedTestConfig{
+		ExecutorType:        models.NodeCheckExecutorRemote,
+		ProbeURL:            srv.URL,
+		ProbeToken:          token,
+		Mode:                "tcp",
+		Timeout:             5 * time.Second,
+		DetectCountry:       true,
+		DetectQuality:       true,
+		SkipTestedQuality:   true,
+		QualityCacheDays:    7,
+		ForceQualityRecheck: true,
+	})
+
+	if fakeTM.completed != 1 {
+		t.Fatalf("expected CompleteTask=1, got %d", fakeTM.completed)
+	}
+	if !dispatchedDetectQuality.Load() {
+		t.Fatalf("ForceQualityRecheck=true must dispatch DetectQuality=true")
+	}
+	if l2Hits.Load() < 2 {
+		t.Fatalf("ForceQualityRecheck=true should bypass 7-day cache and hit L2, got %d hits", l2Hits.Load())
+	}
+
+	var updated models.Node
+	updated.ID = nodeA.ID
+	if err := updated.GetByID(); err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if updated.PurityTier != models.PurityTierC || updated.FraudScore != 60 || updated.QualityCheckAt == recentCheckedAt {
+		t.Fatalf("ForceQualityRecheck should update tier to C and refresh QualityCheckAt, got %+v", updated)
 	}
 
 	deadline := time.Now().Add(2 * time.Second)

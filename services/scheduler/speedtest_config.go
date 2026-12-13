@@ -41,8 +41,11 @@ type SpeedTestConfig struct {
 	TrafficByNode   bool // 按节点统计流量
 
 	// 节点质量检测
-	DetectQuality   bool   // 是否检测节点质量
-	QualityCheckURL string // 质量检测API URL
+	DetectQuality       bool   // 是否检测节点质量
+	QualityCheckURL     string // 质量检测API URL
+	SkipTestedQuality   bool   // 是否智能跳过有效期内已测质量节点（仅核对延迟与落地 IP）
+	QualityCacheDays    int    // 节点质量免测有效期天数（默认 7 天）
+	ForceQualityRecheck bool   // 本次强制重测所有节点质量（忽略有效期内免测缓存）
 
 	DetectUnlock    bool
 	UnlockProviders []string
@@ -102,6 +105,9 @@ func SpeedTestConfigFromProfile(profile *models.NodeCheckProfile) *SpeedTestConf
 		TrafficByNode:       profile.TrafficByNode,
 		DetectQuality:       profile.DetectQuality,
 		QualityCheckURL:     profile.QualityCheckURL,
+		SkipTestedQuality:   profile.SkipTestedQuality,
+		QualityCacheDays:    models.NormalizeQualityCacheDays(profile.QualityCacheDays),
+		ForceQualityRecheck: false,
 		DetectUnlock:        profile.DetectUnlock,
 		UnlockProviders:     models.NormalizeUnlockProviders(profile.GetUnlockProviders()),
 	}

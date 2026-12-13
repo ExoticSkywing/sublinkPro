@@ -28,6 +28,9 @@ const (
 	// DefaultLandingIPPurityCacheTTL 同落地 IP 纯净度持久化缓存有效期（7 天）。
 	DefaultLandingIPPurityCacheTTL = 7 * 24 * time.Hour
 
+	// QualityCheckTimeLayout 节点质量检测时间戳统一格式（与 LatencyCheckAt 一致）。
+	QualityCheckTimeLayout = "2006-01-02 15:04:05"
+
 	purityReportVersion = 1
 )
 
@@ -466,6 +469,73 @@ func ComputeL1Purity(fraudScore int, isResidential, isBroadcast bool, checkedAt 
 		CheckedAt: checkedAt,
 	})
 	return report.Score, report.Tier, MarshalPurityReport(report)
+}
+
+// FormatQualityCheckTime 将时间格式化为节点质量检测时间字符串（与 LatencyCheckAt 一致的本地时间格式）。
+func FormatQualityCheckTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.In(time.Local).Format(QualityCheckTimeLayout)
+}
+
+func parseQualityTimestampString(raw string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	if parsed, err := time.ParseInLocation(QualityCheckTimeLayout, trimmed, time.Local); err == nil {
+		return parsed, true
+	}
+	if parsed, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return parsed, true
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return parsed, true
+	}
+	return time.Time{}, false
+}
+
+// ParseQualityCheckTime 优先解析节点 QualityCheckAt，缺失时回退解析 purityDetail JSON 中的 checkedAt。
+func ParseQualityCheckTime(qualityCheckAt string, purityDetail string) (time.Time, bool) {
+	if parsed, ok := parseQualityTimestampString(qualityCheckAt); ok {
+		return parsed, true
+	}
+	trimmedDetail := strings.TrimSpace(purityDetail)
+	if trimmedDetail == "" {
+		return time.Time{}, false
+	}
+	var detail struct {
+		CheckedAt string `json:"checkedAt"`
+	}
+	if err := json.Unmarshal([]byte(trimmedDetail), &detail); err != nil {
+		return time.Time{}, false
+	}
+	return parseQualityTimestampString(detail.CheckedAt)
+}
+
+// ShouldSkipNodeQualityCheck 判断节点是否在质量免测有效期内，可跳过重复质量检测（仅核对延迟与落地 IP）。
+func ShouldSkipNodeQualityCheck(node Node, ttl time.Duration, now time.Time) bool {
+	if ttl <= 0 {
+		return false
+	}
+	if node.QualityStatus != QualityStatusSuccess {
+		return false
+	}
+	if node.FraudScore < 0 || node.PurityScore < 0 || strings.TrimSpace(node.PurityTier) == "" {
+		return false
+	}
+	if strings.TrimSpace(node.LandingIP) == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	checkedAt, ok := ParseQualityCheckTime(node.QualityCheckAt, node.PurityDetail)
+	if !ok {
+		return false
+	}
+	return now.Sub(checkedAt) < ttl
 }
 
 // GetValidLandingIPPurityCache 查询在 maxAge 内有效的落地 IP 纯净度持久化缓存；未命中或过期返回 (nil, nil)。

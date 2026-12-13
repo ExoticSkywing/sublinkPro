@@ -47,7 +47,7 @@ import { withAlpha } from 'utils/colorUtils';
 import { formatDateTime } from 'i18n/locales';
 import { getNodeCheckStrategyChipSx, getNodeCheckStrategyThemeTokens } from '../nodeCheckTheme';
 
-import { buildNodeCheckProfilePayload, formatUnlockProvidersSummary, setUnlockMeta } from '../utils';
+import { buildNodeCheckProfilePayload, formatUnlockProvidersSummary, normalizeQualityCacheDays, setUnlockMeta } from '../utils';
 
 /**
  * 节点检测策略管理抽屉
@@ -317,6 +317,15 @@ export default function NodeCheckProfilesDrawer({ open, onClose, groupOptions, t
                               label={t('nodes.nodeCheckProfiles.detect.quality')}
                               size="small"
                               sx={getNodeCheckStrategyChipSx(themeTokens, 'warning')}
+                            />
+                          )}
+                          {profile.detectQuality && profile.skipTestedQuality !== false && (
+                            <Chip
+                              label={t('nodes.nodeCheckProfiles.detect.qualitySkipCache', {
+                                days: normalizeQualityCacheDays(profile.qualityCacheDays)
+                              })}
+                              size="small"
+                              sx={getNodeCheckStrategyChipSx(themeTokens, 'success')}
                             />
                           )}
                           {profile.detectUnlock && (

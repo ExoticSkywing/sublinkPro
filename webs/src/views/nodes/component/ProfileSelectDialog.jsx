@@ -6,12 +6,14 @@ import { useTranslation } from 'react-i18next';
 import { useTheme } from '@mui/material/styles';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
+import Checkbox from '@mui/material/Checkbox';
 import Chip from '@mui/material/Chip';
 import CircularProgress from '@mui/material/CircularProgress';
 import Dialog from '@mui/material/Dialog';
 import DialogActions from '@mui/material/DialogActions';
 import DialogContent from '@mui/material/DialogContent';
 import DialogTitle from '@mui/material/DialogTitle';
+import FormControlLabel from '@mui/material/FormControlLabel';
 import IconButton from '@mui/material/IconButton';
 import List from '@mui/material/List';
 import ListItemButton from '@mui/material/ListItemButton';
@@ -34,6 +36,7 @@ import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 import { withAlpha } from 'utils/colorUtils';
 import { formatDateTime } from 'i18n/locales';
 import { getNodeCheckStrategyChipSx, getNodeCheckStrategyThemeTokens } from '../nodeCheckTheme';
+import { normalizeQualityCacheDays } from '../utils';
 
 /**
  * 节点检测策略选择对话框
@@ -65,6 +68,7 @@ export default function ProfileSelectDialog({ open, onClose, nodeIds, onSuccess,
   const [loading, setLoading] = useState(false);
   const [selectedProfileId, setSelectedProfileId] = useState(null);
   const [executing, setExecuting] = useState(false);
+  const [forceQualityRecheck, setForceQualityRecheck] = useState(false);
 
   // 加载策略列表
   const loadProfiles = useCallback(async () => {
@@ -86,9 +90,13 @@ export default function ProfileSelectDialog({ open, onClose, nodeIds, onSuccess,
 
   useEffect(() => {
     if (open) {
+      setForceQualityRecheck(false);
       loadProfiles();
     }
   }, [open, loadProfiles]);
+
+  const selectedProfile = profiles.find((profile) => profile.id === selectedProfileId) || null;
+  const showForceQualityRecheck = Boolean(selectedProfile?.detectQuality && selectedProfile?.skipTestedQuality !== false);
 
   const handleSelect = (profileId) => {
     setSelectedProfileId(profileId);
@@ -97,7 +105,7 @@ export default function ProfileSelectDialog({ open, onClose, nodeIds, onSuccess,
   const handleExecute = async () => {
     setExecuting(true);
     try {
-      await runNodeCheck(selectedProfileId, nodeIds);
+      await runNodeCheck(selectedProfileId, nodeIds, showForceQualityRecheck && forceQualityRecheck ? { forceQualityRecheck: true } : {});
       onSuccess?.(t('nodes.profileSelect.messages.started'));
       onClose();
     } catch (error) {
@@ -266,6 +274,41 @@ export default function ProfileSelectDialog({ open, onClose, nodeIds, onSuccess,
           </List>
         )}
       </DialogContent>
+
+      {showForceQualityRecheck && (
+        <Box
+          sx={{
+            px: 2,
+            py: 1.25,
+            borderTop: `1px solid ${panelBorder}`,
+            backgroundColor: headerSurface
+          }}
+        >
+          <FormControlLabel
+            sx={{ m: 0, alignItems: 'flex-start' }}
+            control={
+              <Checkbox
+                size="small"
+                checked={forceQualityRecheck}
+                onChange={(e) => setForceQualityRecheck(e.target.checked)}
+                sx={{ py: 0.25, pl: 0, pr: 1 }}
+              />
+            }
+            label={
+              <Box>
+                <Typography variant="body2" sx={{ fontSize: '0.8125rem', fontWeight: 500, lineHeight: 1.4 }}>
+                  {t('nodes.profileSelect.forceQualityRecheck')}
+                </Typography>
+                <Typography variant="caption" color="text.secondary" sx={{ display: 'block', lineHeight: 1.4 }}>
+                  {t('nodes.profileSelect.forceQualityRecheckHint', {
+                    days: normalizeQualityCacheDays(selectedProfile?.qualityCacheDays)
+                  })}
+                </Typography>
+              </Box>
+            }
+          />
+        </Box>
+      )}
 
       <DialogActions
         sx={{

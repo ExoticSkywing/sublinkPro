@@ -14,7 +14,22 @@ const (
 	NodeCheckExecutorLocal = "local"
 	// NodeCheckExecutorRemote 委托远端探针执行检测
 	NodeCheckExecutorRemote = "remote"
+	// DefaultQualityCacheDays 节点质量增量免测默认有效期天数
+	DefaultQualityCacheDays = 7
+	// MaxQualityCacheDays 节点质量增量免测最大有效期天数
+	MaxQualityCacheDays = 90
 )
+
+// NormalizeQualityCacheDays 规范化节点质量免测有效期天数（<=0 默认 7，>90 封顶 90）。
+func NormalizeQualityCacheDays(days int) int {
+	if days <= 0 {
+		return DefaultQualityCacheDays
+	}
+	if days > MaxQualityCacheDays {
+		return MaxQualityCacheDays
+	}
+	return days
+}
 
 // NormalizeNodeCheckExecutorType 归一化检测执行器类型
 func NormalizeNodeCheckExecutorType(raw string) string {
@@ -67,8 +82,10 @@ type NodeCheckProfile struct {
 	TrafficByNode   bool `gorm:"default:false" json:"trafficByNode"`
 
 	// 节点质量检测
-	DetectQuality   bool   `gorm:"default:false" json:"detectQuality"` // 是否检测节点质量
-	QualityCheckURL string `json:"qualityCheckUrl"`                    // 质量检测API URL
+	DetectQuality     bool   `gorm:"default:false" json:"detectQuality"`    // 是否检测节点质量
+	QualityCheckURL   string `json:"qualityCheckUrl"`                       // 质量检测API URL
+	SkipTestedQuality bool   `gorm:"default:true" json:"skipTestedQuality"` // 是否智能跳过有效期内已测质量节点
+	QualityCacheDays  int    `gorm:"default:7" json:"qualityCacheDays"`     // 节点质量免测有效期天数（1-90）
 
 	DetectUnlock    bool   `gorm:"default:false" json:"detectUnlock"`
 	UnlockProviders string `gorm:"type:text" json:"unlockProviders"`
@@ -145,9 +162,17 @@ func InitNodeCheckProfileCache() error {
 // Add 添加策略 (Write-Through)
 func (p *NodeCheckProfile) Add() error {
 	p.ExecutorType = NormalizeNodeCheckExecutorType(p.ExecutorType)
+	p.QualityCacheDays = NormalizeQualityCacheDays(p.QualityCacheDays)
+	wantSkipTestedQuality := p.SkipTestedQuality
 	err := database.DB.Create(p).Error
 	if err != nil {
 		return err
+	}
+	if !wantSkipTestedQuality {
+		if err := database.DB.Model(p).UpdateColumn("skip_tested_quality", false).Error; err != nil {
+			return err
+		}
+		p.SkipTestedQuality = false
 	}
 	nodeCheckProfileCache.Set(p.ID, *p)
 	return nil
@@ -156,6 +181,7 @@ func (p *NodeCheckProfile) Add() error {
 // Update 更新策略 (Write-Through)
 func (p *NodeCheckProfile) Update() error {
 	p.ExecutorType = NormalizeNodeCheckExecutorType(p.ExecutorType)
+	p.QualityCacheDays = NormalizeQualityCacheDays(p.QualityCacheDays)
 	err := database.DB.Model(p).Select(
 		"Name", "Enabled", "CronExpr",
 		"ExecutorType", "ProbeURL", "ProbeToken", "ProbeProxyURL",
@@ -165,7 +191,7 @@ func (p *NodeCheckProfile) Update() error {
 		"DetectCountry", "LandingIPURL", "IncludeHandshake",
 		"SpeedRecordMode", "PeakSampleInterval", "PreserveSpeedResult",
 		"TrafficByGroup", "TrafficBySource", "TrafficByNode",
-		"DetectQuality", "QualityCheckURL",
+		"DetectQuality", "QualityCheckURL", "SkipTestedQuality", "QualityCacheDays",
 		"DetectUnlock", "UnlockProviders",
 	).Updates(p).Error
 	if err != nil {

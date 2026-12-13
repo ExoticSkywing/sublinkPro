@@ -51,11 +51,19 @@ export const LANDING_IP_URL_OPTIONS = [
   { label: 'ipinfo.io', value: 'https://ipinfo.io/ip' }
 ];
 
-// IP质量检测接口选项
+// IP质量检测默认主域名与备选接口
+export const DEFAULT_QUALITY_CHECK_URL = 'https://my.ippure.com/v1/info';
+
 export const QUALITY_CHECK_URL_OPTIONS = [
-  { label: 'IPPure (推荐)', value: 'https://my.123169.xyz/v1/info' },
-  { label: 'IPPure', value: 'https://my.ippure.com/v1/info' }
+  { label: 'IPPure (推荐)', value: 'https://my.ippure.com/v1/info' },
+  { label: 'IPPure 备用', value: 'https://my.123169.xyz/v1/info' }
 ];
+
+export const normalizeQualityCacheDays = (days) => {
+  const parsed = Number(days);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 7;
+  return Math.min(90, Math.max(1, Math.round(parsed)));
+};
 
 const UNLOCK_PROVIDER_LABEL_MAP = {
   netflix: 'Netflix',
@@ -374,6 +382,8 @@ export const createNodeCheckProfileFormState = (profile = null) => {
       preserveSpeedResult: profile.preserveSpeedResult || false,
       detectQuality: profile.detectQuality || false,
       qualityCheckUrl: profile.qualityCheckUrl || '',
+      skipTestedQuality: profile.skipTestedQuality !== false,
+      qualityCacheDays: normalizeQualityCacheDays(profile.qualityCacheDays),
       detectUnlock: profile.detectUnlock || false,
       unlockProviders: normalizeUnlockProviders(profile.unlockProviders)
     };
@@ -408,6 +418,8 @@ export const createNodeCheckProfileFormState = (profile = null) => {
     preserveSpeedResult: false,
     detectQuality: false,
     qualityCheckUrl: '',
+    skipTestedQuality: true,
+    qualityCacheDays: 7,
     detectUnlock: false,
     unlockProviders: []
   };
@@ -441,6 +453,8 @@ export const buildNodeCheckProfilePayload = (profile, overrides = {}) => ({
   preserveSpeedResult: Boolean(profile.preserveSpeedResult),
   detectQuality: Boolean(profile.detectQuality),
   qualityCheckUrl: profile.qualityCheckUrl || '',
+  skipTestedQuality: profile.skipTestedQuality !== false,
+  qualityCacheDays: normalizeQualityCacheDays(profile.qualityCacheDays),
   detectUnlock: Boolean(profile.detectUnlock),
   unlockProviders: normalizeUnlockProviders(profile.unlockProviders),
   ...overrides

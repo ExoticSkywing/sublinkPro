@@ -59,6 +59,7 @@ type Node struct {
 	PurityDetail       string    `gorm:"type:text" json:"PurityDetail"`
 	QualityStatus      string    `gorm:"size:32;default:'untested'"`
 	QualityFamily      string    `gorm:"size:16;default:''"`
+	QualityCheckAt     string    `gorm:"size:32;default:''" json:"QualityCheckAt"`
 	UnlockSummary      string    `gorm:"type:text"`
 	UnlockCheckAt      string
 }
@@ -393,6 +394,11 @@ func NormalizeNodeForImport(node *Node) {
 				node.PurityDetail = detail
 			}
 		}
+		if strings.TrimSpace(node.QualityCheckAt) == "" {
+			if parsed, ok := ParseQualityCheckTime("", node.PurityDetail); ok {
+				node.QualityCheckAt = FormatQualityCheckTime(parsed)
+			}
+		}
 	} else if strings.TrimSpace(node.PurityTier) == "" && node.PurityScore == 0 {
 		node.PurityScore = -1
 	}
@@ -507,6 +513,9 @@ func UpdateNodeFields(id int, updates map[string]any) error {
 		if qualityFamily, ok := updates["quality_family"].(string); ok {
 			cachedNode.QualityFamily = qualityFamily
 		}
+		if qualityCheckAt, ok := updates["quality_check_at"].(string); ok {
+			cachedNode.QualityCheckAt = qualityCheckAt
+		}
 		if purityScore, ok := updates["purity_score"].(int); ok {
 			cachedNode.PurityScore = purityScore
 		}
@@ -586,7 +595,7 @@ func (node *Node) Update() error {
 
 // UpdateSpeed 更新节点测速结果
 func (node *Node) UpdateSpeed() error {
-	err := database.DB.Model(node).Select("Speed", "SpeedStatus", "LinkCountry", "LandingIP", "DelayTime", "DelayStatus", "LatencyCheckAt", "SpeedCheckAt", "IsBroadcast", "IsResidential", "FraudScore", "PurityScore", "PurityTier", "PurityDetail", "QualityStatus", "QualityFamily", "UnlockSummary", "UnlockCheckAt").Updates(node).Error
+	err := database.DB.Model(node).Select("Speed", "SpeedStatus", "LinkCountry", "LandingIP", "DelayTime", "DelayStatus", "LatencyCheckAt", "SpeedCheckAt", "IsBroadcast", "IsResidential", "FraudScore", "PurityScore", "PurityTier", "PurityDetail", "QualityStatus", "QualityFamily", "QualityCheckAt", "UnlockSummary", "UnlockCheckAt").Updates(node).Error
 	if err != nil {
 		return err
 	}
@@ -608,6 +617,7 @@ func (node *Node) UpdateSpeed() error {
 		cachedNode.PurityDetail = node.PurityDetail
 		cachedNode.QualityStatus = node.QualityStatus
 		cachedNode.QualityFamily = node.QualityFamily
+		cachedNode.QualityCheckAt = node.QualityCheckAt
 		cachedNode.UnlockSummary = node.UnlockSummary
 		cachedNode.UnlockCheckAt = node.UnlockCheckAt
 		nodeCache.Set(node.ID, cachedNode)
@@ -636,6 +646,8 @@ type SpeedTestResult struct {
 	PurityDetail    string
 	QualityStatus   string
 	QualityFamily   string
+	QualityCheckAt  string
+	QualitySkipped  bool // 运行时标记：命中有效期内质量免测缓存，不落库、仅用于跳过后续 L2 富化
 	UnlockSummary   string
 	UnlockCheckAt   string
 }
@@ -739,6 +751,7 @@ var speedResultFields = []speedResultField{
 	{"purity_detail", func(r SpeedTestResult) string { return fmt.Sprintf("'%s'", escapeSQL(r.PurityDetail)) }},
 	{"quality_status", func(r SpeedTestResult) string { return fmt.Sprintf("'%s'", escapeSQL(r.QualityStatus)) }},
 	{"quality_family", func(r SpeedTestResult) string { return fmt.Sprintf("'%s'", escapeSQL(r.QualityFamily)) }},
+	{"quality_check_at", func(r SpeedTestResult) string { return fmt.Sprintf("'%s'", escapeSQL(r.QualityCheckAt)) }},
 	{"unlock_summary", func(r SpeedTestResult) string { return fmt.Sprintf("'%s'", escapeSQL(r.UnlockSummary)) }},
 	{"unlock_check_at", func(r SpeedTestResult) string { return fmt.Sprintf("'%s'", escapeSQL(r.UnlockCheckAt)) }},
 }
@@ -821,6 +834,7 @@ func batchUpdateNodeCache(chunk []SpeedTestResult, skipSpeed bool) {
 			cachedNode.PurityDetail = r.PurityDetail
 			cachedNode.QualityStatus = r.QualityStatus
 			cachedNode.QualityFamily = r.QualityFamily
+			cachedNode.QualityCheckAt = r.QualityCheckAt
 			cachedNode.UnlockSummary = r.UnlockSummary
 			cachedNode.UnlockCheckAt = r.UnlockCheckAt
 			nodeCache.Set(r.NodeID, cachedNode)
@@ -847,6 +861,7 @@ func fallbackToIndividualSpeedUpdate(chunk []SpeedTestResult, skipSpeed bool) in
 			"purity_detail":    r.PurityDetail,
 			"quality_status":   r.QualityStatus,
 			"quality_family":   r.QualityFamily,
+			"quality_check_at": r.QualityCheckAt,
 			"unlock_summary":   r.UnlockSummary,
 			"unlock_check_at":  r.UnlockCheckAt,
 		}
@@ -884,6 +899,7 @@ func fallbackToIndividualSpeedUpdate(chunk []SpeedTestResult, skipSpeed bool) in
 			cachedNode.PurityDetail = r.PurityDetail
 			cachedNode.QualityStatus = r.QualityStatus
 			cachedNode.QualityFamily = r.QualityFamily
+			cachedNode.QualityCheckAt = r.QualityCheckAt
 			cachedNode.UnlockSummary = r.UnlockSummary
 			cachedNode.UnlockCheckAt = r.UnlockCheckAt
 			nodeCache.Set(r.NodeID, cachedNode)
@@ -1158,10 +1174,12 @@ func PropagateLandingIPPurity(landingIP string, score int, tier string, detailJS
 		return 0, nil
 	}
 
+	checkedAtStr := FormatQualityCheckTime(time.Now())
 	updates := map[string]any{
-		"purity_score":  score,
-		"purity_tier":   normTier,
-		"purity_detail": detailJSON,
+		"purity_score":     score,
+		"purity_tier":      normTier,
+		"purity_detail":    detailJSON,
+		"quality_check_at": checkedAtStr,
 	}
 	res := database.DB.Model(&Node{}).
 		Where("id IN ?", matchedIDs).
@@ -1175,6 +1193,7 @@ func PropagateLandingIPPurity(landingIP string, score int, tier string, detailJS
 			cachedNode.PurityScore = score
 			cachedNode.PurityTier = normTier
 			cachedNode.PurityDetail = detailJSON
+			cachedNode.QualityCheckAt = checkedAtStr
 			nodeCache.Set(id, cachedNode)
 		}
 	}
@@ -2938,7 +2957,7 @@ func InitNodeFieldsMeta() {
 	// 跳过不适合去重的字段
 	skipFields := map[string]bool{
 		"ID": true, "Link": true, "CreatedAt": true, "UpdatedAt": true,
-		"Tags": true, "SpeedCheckAt": true, "LatencyCheckAt": true,
+		"Tags": true, "SpeedCheckAt": true, "LatencyCheckAt": true, "QualityCheckAt": true,
 		"Speed": true, "DelayTime": true, "SpeedStatus": true, "DelayStatus": true,
 		"EffectiveNameValue": true, "PurityDetail": true,
 	}

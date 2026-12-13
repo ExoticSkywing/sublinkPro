@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"errors"
+	"io"
 	"strconv"
 	"strings"
 	"sublink/models"
@@ -13,6 +15,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+var executeNodeCheckWithProfileOptions = scheduler.ExecuteNodeCheckWithProfileOptions
 
 func GetNodeCheckMeta(c *gin.Context) {
 	providerValues := unlock.ListRegisteredUnlockProviders()
@@ -93,6 +97,8 @@ func CreateNodeCheckProfile(c *gin.Context) {
 		PreserveSpeedResult bool     `json:"preserveSpeedResult"`
 		DetectQuality       bool     `json:"detectQuality"`
 		QualityCheckURL     string   `json:"qualityCheckUrl"`
+		SkipTestedQuality   *bool    `json:"skipTestedQuality"`
+		QualityCacheDays    int      `json:"qualityCacheDays"`
 		DetectUnlock        bool     `json:"detectUnlock"`
 		UnlockProviders     []string `json:"unlockProviders"`
 	}
@@ -158,6 +164,11 @@ func CreateNodeCheckProfile(c *gin.Context) {
 	if req.TrafficByNode != nil {
 		trafficByNode = *req.TrafficByNode
 	}
+	skipTestedQuality := true
+	if req.SkipTestedQuality != nil {
+		skipTestedQuality = *req.SkipTestedQuality
+	}
+	qualityCacheDays := models.NormalizeQualityCacheDays(req.QualityCacheDays)
 
 	profile := models.NodeCheckProfile{
 		Name:                req.Name,
@@ -184,6 +195,8 @@ func CreateNodeCheckProfile(c *gin.Context) {
 		PreserveSpeedResult: req.PreserveSpeedResult,
 		DetectQuality:       req.DetectQuality,
 		QualityCheckURL:     req.QualityCheckURL,
+		SkipTestedQuality:   skipTestedQuality,
+		QualityCacheDays:    qualityCacheDays,
 		DetectUnlock:        req.DetectUnlock,
 	}
 	profile.SetGroups(req.Groups)
@@ -243,6 +256,8 @@ func UpdateNodeCheckProfile(c *gin.Context) {
 		PreserveSpeedResult *bool    `json:"preserveSpeedResult"`
 		DetectQuality       bool     `json:"detectQuality"`
 		QualityCheckURL     string   `json:"qualityCheckUrl"`
+		SkipTestedQuality   *bool    `json:"skipTestedQuality"`
+		QualityCacheDays    *int     `json:"qualityCacheDays"`
 		DetectUnlock        bool     `json:"detectUnlock"`
 		UnlockProviders     []string `json:"unlockProviders"`
 	}
@@ -336,6 +351,14 @@ func UpdateNodeCheckProfile(c *gin.Context) {
 	}
 	profile.DetectQuality = req.DetectQuality
 	profile.QualityCheckURL = req.QualityCheckURL
+	if req.SkipTestedQuality != nil {
+		profile.SkipTestedQuality = *req.SkipTestedQuality
+	}
+	if req.QualityCacheDays != nil {
+		profile.QualityCacheDays = models.NormalizeQualityCacheDays(*req.QualityCacheDays)
+	} else if profile.QualityCacheDays <= 0 {
+		profile.QualityCacheDays = models.NormalizeQualityCacheDays(profile.QualityCacheDays)
+	}
 	profile.DetectUnlock = req.DetectUnlock
 	profile.SetUnlockProviders(models.NormalizeUnlockProviders(req.UnlockProviders))
 
@@ -447,8 +470,9 @@ func DeleteNodeCheckProfile(c *gin.Context) {
 // POST /api/v1/node-check/run
 func RunNodeCheck(c *gin.Context) {
 	var req struct {
-		ProfileID int   `json:"profileId" binding:"required"`
-		NodeIDs   []int `json:"nodeIds"`
+		ProfileID           int   `json:"profileId" binding:"required"`
+		NodeIDs             []int `json:"nodeIds"`
+		ForceQualityRecheck bool  `json:"forceQualityRecheck"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -466,7 +490,7 @@ func RunNodeCheck(c *gin.Context) {
 		return
 	}
 
-	go scheduler.ExecuteNodeCheckWithProfile(req.ProfileID, req.NodeIDs, models.TaskTriggerManual)
+	go executeNodeCheckWithProfileOptions(req.ProfileID, req.NodeIDs, models.TaskTriggerManual, req.ForceQualityRecheck)
 	utils.OkWithMsg(c, "节点检测任务已启动")
 }
 
@@ -480,11 +504,21 @@ func RunNodeCheckWithProfile(c *gin.Context) {
 		return
 	}
 
+	var req struct {
+		ForceQualityRecheck bool `json:"forceQualityRecheck"`
+	}
+	if c.Request != nil && c.Request.Body != nil && c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			utils.FailWithMsg(c, "参数错误: "+err.Error())
+			return
+		}
+	}
+
 	if _, err := models.GetNodeCheckProfileByID(id); err != nil {
 		utils.FailWithMsg(c, "策略不存在")
 		return
 	}
 
-	go scheduler.ExecuteNodeCheckWithProfile(id, nil, models.TaskTriggerManual)
+	go executeNodeCheckWithProfileOptions(id, nil, models.TaskTriggerManual, req.ForceQualityRecheck)
 	utils.OkWithMsg(c, "节点检测任务已启动")
 }

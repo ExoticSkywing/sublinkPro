@@ -261,3 +261,315 @@ func TestNodePurityFilterSortSubscriptionAndConditions(t *testing.T) {
 		t.Fatalf("expected expired cache (>7d) to miss, got (%+v, %v)", expired, err)
 	}
 }
+
+func TestShouldSkipNodeQualityCheckAndTimeParsing(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.Local)
+	ttl := 7 * 24 * time.Hour
+
+	validNode := Node{
+		LandingIP:      "203.0.113.10",
+		QualityStatus:  QualityStatusSuccess,
+		FraudScore:     5,
+		PurityScore:    6,
+		PurityTier:     PurityTierS,
+		QualityCheckAt: FormatQualityCheckTime(now.Add(-2 * 24 * time.Hour)),
+	}
+
+	if !ShouldSkipNodeQualityCheck(validNode, ttl, now) {
+		t.Fatalf("expected valid S-tier node within 7d TTL to skip quality check")
+	}
+
+	// 新节点 untested / failed / partial 均不跳过
+	for _, status := range []string{QualityStatusUntested, QualityStatusFailed, QualityStatusPartial, ""} {
+		n := validNode
+		n.QualityStatus = status
+		if ShouldSkipNodeQualityCheck(n, ttl, now) {
+			t.Fatalf("status=%q should NOT skip quality check", status)
+		}
+	}
+
+	// 缺少 LandingIP 或分数/档位缺失均不跳过
+	noIP := validNode
+	noIP.LandingIP = ""
+	if ShouldSkipNodeQualityCheck(noIP, ttl, now) {
+		t.Fatalf("node without LandingIP should NOT skip")
+	}
+	noTier := validNode
+	noTier.PurityTier = ""
+	if ShouldSkipNodeQualityCheck(noTier, ttl, now) {
+		t.Fatalf("node without PurityTier should NOT skip")
+	}
+	negFraud := validNode
+	negFraud.FraudScore = -1
+	if ShouldSkipNodeQualityCheck(negFraud, ttl, now) {
+		t.Fatalf("node with FraudScore=-1 should NOT skip")
+	}
+
+	// 超过 7 天或正好到期均自动重测
+	expiredNode := validNode
+	expiredNode.QualityCheckAt = FormatQualityCheckTime(now.Add(-7*24*time.Hour - time.Second))
+	if ShouldSkipNodeQualityCheck(expiredNode, ttl, now) {
+		t.Fatalf("expired node (>7d) should NOT skip")
+	}
+	exactBoundary := validNode
+	exactBoundary.QualityCheckAt = FormatQualityCheckTime(now.Add(-7 * 24 * time.Hour))
+	if ShouldSkipNodeQualityCheck(exactBoundary, ttl, now) {
+		t.Fatalf("node exactly at TTL boundary should NOT skip")
+	}
+
+	// 略微在未来的时间戳也视为有效未过期
+	futureNode := validNode
+	futureNode.QualityCheckAt = FormatQualityCheckTime(now.Add(5 * time.Minute))
+	if !ShouldSkipNodeQualityCheck(futureNode, ttl, now) {
+		t.Fatalf("slightly future QualityCheckAt should be treated as valid/not expired")
+	}
+
+	// QualityCheckAt 为空时回退解析 purityDetail JSON 中的 checkedAt
+	fallbackDetail := validNode
+	fallbackDetail.QualityCheckAt = ""
+	fallbackDetail.PurityDetail = `{"tier":"S","checkedAt":"` + now.Add(-3*24*time.Hour).UTC().Format(time.RFC3339) + `"}`
+	if !ShouldSkipNodeQualityCheck(fallbackDetail, ttl, now) {
+		t.Fatalf("expected fallback to purityDetail.checkedAt within TTL to skip")
+	}
+
+	// ttl <= 0 时永不跳过
+	if ShouldSkipNodeQualityCheck(validNode, 0, now) {
+		t.Fatalf("ttl=0 should NOT skip")
+	}
+}
+
+func TestNodeCheckProfileIncrementalQualityPersistence(t *testing.T) {
+	if got := NormalizeQualityCacheDays(0); got != DefaultQualityCacheDays {
+		t.Fatalf("NormalizeQualityCacheDays(0)=%d, want %d", got, DefaultQualityCacheDays)
+	}
+	if got := NormalizeQualityCacheDays(-3); got != DefaultQualityCacheDays {
+		t.Fatalf("NormalizeQualityCacheDays(-3)=%d, want %d", got, DefaultQualityCacheDays)
+	}
+	if got := NormalizeQualityCacheDays(14); got != 14 {
+		t.Fatalf("NormalizeQualityCacheDays(14)=%d, want 14", got)
+	}
+	if got := NormalizeQualityCacheDays(120); got != MaxQualityCacheDays {
+		t.Fatalf("NormalizeQualityCacheDays(120)=%d, want %d", got, MaxQualityCacheDays)
+	}
+
+	oldDB := database.DB
+	oldDialect := database.Dialect
+	oldInitialized := database.IsInitialized
+
+	db, err := gorm.Open(sqlite.Open(testutil.UniqueMemoryDSN(t, "profile_incremental_test")), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	if err := db.AutoMigrate(&NodeCheckProfile{}, &Node{}); err != nil {
+		t.Fatalf("auto migrate: %v", err)
+	}
+	database.DB = db
+	database.Dialect = database.DialectSQLite
+	database.IsInitialized = false
+	if err := InitNodeCheckProfileCache(); err != nil {
+		t.Fatalf("InitNodeCheckProfileCache: %v", err)
+	}
+	if err := InitNodeCache(); err != nil {
+		t.Fatalf("InitNodeCache: %v", err)
+	}
+	t.Cleanup(func() {
+		database.DB = oldDB
+		database.Dialect = oldDialect
+		database.IsInitialized = oldInitialized
+		testutil.CloseDB(t, db)
+	})
+
+	p := &NodeCheckProfile{
+		Name:              "增量免测策略",
+		DetectQuality:     true,
+		SkipTestedQuality: true,
+		QualityCacheDays:  14,
+	}
+	if err := p.Add(); err != nil {
+		t.Fatalf("profile.Add: %v", err)
+	}
+
+	// Update 将 SkipTestedQuality 显式关闭为 false（验证 Select 列表支持零值落库）
+	p.SkipTestedQuality = false
+	p.QualityCacheDays = 30
+	if err := p.Update(); err != nil {
+		t.Fatalf("profile.Update(false): %v", err)
+	}
+	var dbRow NodeCheckProfile
+	if err := db.First(&dbRow, p.ID).Error; err != nil {
+		t.Fatalf("query db profile: %v", err)
+	}
+	if dbRow.SkipTestedQuality || dbRow.QualityCacheDays != 30 {
+		t.Fatalf("expected DB SkipTestedQuality=false QualityCacheDays=30, got %+v", dbRow)
+	}
+	cached, err := GetNodeCheckProfileByID(p.ID)
+	if err != nil || cached.SkipTestedQuality || cached.QualityCacheDays != 30 {
+		t.Fatalf("expected cached SkipTestedQuality=false QualityCacheDays=30, got %+v err=%v", cached, err)
+	}
+
+	// 新建显式关闭 skipTestedQuality=false 的策略也必须持久化 false（不能被 default:true 悄悄改回 true）
+	pFalse := &NodeCheckProfile{
+		Name:              "关闭免测策略",
+		DetectQuality:     true,
+		SkipTestedQuality: false,
+		QualityCacheDays:  0, // 自动规范化为 7
+	}
+	if err := pFalse.Add(); err != nil {
+		t.Fatalf("pFalse.Add: %v", err)
+	}
+	var dbFalse NodeCheckProfile
+	if err := db.First(&dbFalse, pFalse.ID).Error; err != nil {
+		t.Fatalf("query db pFalse: %v", err)
+	}
+	if dbFalse.SkipTestedQuality || dbFalse.QualityCacheDays != DefaultQualityCacheDays {
+		t.Fatalf("expected pFalse DB SkipTestedQuality=false QualityCacheDays=7, got %+v", dbFalse)
+	}
+
+	// 验证 Node.QualityCheckAt 在 BatchUpdateSpeedResults / UpdateNodeFields / PropagateLandingIPPurity 同步落库与缓存
+	n := &Node{
+		Name:          "qc-node",
+		LinkName:      "qc-node",
+		Link:          "ss://YWVzLTEyOC1nY206cGFzcw==@1.2.3.4:8388#qc-node",
+		LandingIP:     "198.51.100.11",
+		QualityStatus: QualityStatusSuccess,
+		FraudScore:    5,
+	}
+	if err := n.Add(); err != nil {
+		t.Fatalf("n.Add: %v", err)
+	}
+	wantTS := "2026-12-13 08:30:00"
+	if err := BatchUpdateSpeedResults([]SpeedTestResult{{
+		NodeID:         n.ID,
+		LandingIP:      "198.51.100.11",
+		QualityStatus:  QualityStatusSuccess,
+		QualityFamily:  QualityFamilyIPv4,
+		QualityCheckAt: wantTS,
+		FraudScore:     5,
+		PurityScore:    6,
+		PurityTier:     PurityTierS,
+	}}); err != nil {
+		t.Fatalf("BatchUpdateSpeedResults: %v", err)
+	}
+	gotCached, ok := GetNodeByID(n.ID)
+	if !ok || gotCached.QualityCheckAt != wantTS {
+		t.Fatalf("expected cached QualityCheckAt=%q, got %+v", wantTS, gotCached)
+	}
+	var gotDB Node
+	if err := db.First(&gotDB, n.ID).Error; err != nil || gotDB.QualityCheckAt != wantTS {
+		t.Fatalf("expected DB QualityCheckAt=%q, got %+v err=%v", wantTS, gotDB, err)
+	}
+}
+
+func TestMigration0048IncrementalQualityCheckFieldsIdempotent(t *testing.T) {
+	if err := migrateIncrementalQualityCheckFields(nil); err != nil {
+		t.Fatalf("migrateIncrementalQualityCheckFields(nil) should be no-op, got %v", err)
+	}
+
+	db, err := gorm.Open(sqlite.Open(testutil.UniqueMemoryDSN(t, "migration_0048_test")), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	t.Cleanup(func() { testutil.CloseDB(t, db) })
+
+	// 模拟老版本 nodes 与 node_check_profiles 表（均不含 0048 新增列）
+	if err := db.Exec(`
+		CREATE TABLE nodes (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT,
+			quality_status VARCHAR(32) DEFAULT 'untested',
+			purity_detail TEXT DEFAULT ''
+		)
+	`).Error; err != nil {
+		t.Fatalf("create legacy nodes: %v", err)
+	}
+	if err := db.Exec(`
+		CREATE TABLE node_check_profiles (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name VARCHAR(191) UNIQUE,
+			detect_quality NUMERIC DEFAULT false,
+			quality_check_url TEXT DEFAULT ''
+		)
+	`).Error; err != nil {
+		t.Fatalf("create legacy profiles: %v", err)
+	}
+
+	detailTS := "2026-12-10T06:00:00Z"
+	if err := db.Exec(`
+		INSERT INTO nodes (name, quality_status, purity_detail) VALUES
+			('tested-with-detail', 'success', '{"tier":"S","checkedAt":"` + detailTS + `"}'),
+			('tested-no-detail', 'success', ''),
+			('untested-node', 'untested', ''),
+			('failed-node', 'failed', '')
+	`).Error; err != nil {
+		t.Fatalf("insert legacy nodes: %v", err)
+	}
+	if err := db.Exec(`
+		INSERT INTO node_check_profiles (name, detect_quality, quality_check_url) VALUES
+			('默认策略', 1, 'https://my.ippure.com/v1/info')
+	`).Error; err != nil {
+		t.Fatalf("insert legacy profile: %v", err)
+	}
+
+	// 首次迁移 0048
+	if err := migrateIncrementalQualityCheckFields(db); err != nil {
+		t.Fatalf("first 0048 migration failed: %v", err)
+	}
+	if !db.Migrator().HasColumn(&Node{}, "quality_check_at") {
+		t.Fatalf("nodes.quality_check_at column missing after 0048")
+	}
+	if !db.Migrator().HasColumn(&NodeCheckProfile{}, "skip_tested_quality") || !db.Migrator().HasColumn(&NodeCheckProfile{}, "quality_cache_days") {
+		t.Fatalf("node_check_profiles 0048 columns missing")
+	}
+
+	type nodeCheckRow struct {
+		Name           string
+		QualityCheckAt string
+	}
+	var nodeRows []nodeCheckRow
+	if err := db.Table("nodes").Select("name, quality_check_at").Find(&nodeRows).Error; err != nil {
+		t.Fatalf("query nodes: %v", err)
+	}
+	byName := make(map[string]string, len(nodeRows))
+	for _, r := range nodeRows {
+		byName[r.Name] = r.QualityCheckAt
+	}
+
+	parsedWant, _ := time.Parse(time.RFC3339, detailTS)
+	if byName["tested-with-detail"] != FormatQualityCheckTime(parsedWant) {
+		t.Fatalf("tested-with-detail quality_check_at = %q, want %q", byName["tested-with-detail"], FormatQualityCheckTime(parsedWant))
+	}
+	if byName["tested-no-detail"] == "" {
+		t.Fatalf("tested-no-detail should be backfilled with non-empty timestamp")
+	}
+	if byName["untested-node"] != "" || byName["failed-node"] != "" {
+		t.Fatalf("untested/failed nodes should keep empty quality_check_at, got %q / %q", byName["untested-node"], byName["failed-node"])
+	}
+
+	var prof struct {
+		SkipTestedQuality bool
+		QualityCacheDays  int
+	}
+	if err := db.Table("node_check_profiles").Select("skip_tested_quality, quality_cache_days").Where("name = ?", "默认策略").Take(&prof).Error; err != nil {
+		t.Fatalf("query profile: %v", err)
+	}
+	if !prof.SkipTestedQuality || prof.QualityCacheDays != 7 {
+		t.Fatalf("expected legacy profile backfilled to skip=true days=7, got %+v", prof)
+	}
+
+	// 用户显式将策略改为 skip_tested_quality=false, quality_cache_days=14 后再次运行 0048（幂等验证不覆盖用户设置）
+	if err := db.Table("node_check_profiles").Where("name = ?", "默认策略").UpdateColumns(map[string]any{
+		"skip_tested_quality": false,
+		"quality_cache_days":  14,
+	}).Error; err != nil {
+		t.Fatalf("update user preference: %v", err)
+	}
+	if err := migrateIncrementalQualityCheckFields(db); err != nil {
+		t.Fatalf("second (idempotent) 0048 migration failed: %v", err)
+	}
+	if err := db.Table("node_check_profiles").Select("skip_tested_quality, quality_cache_days").Where("name = ?", "默认策略").Take(&prof).Error; err != nil {
+		t.Fatalf("re-query profile: %v", err)
+	}
+	if prof.SkipTestedQuality || prof.QualityCacheDays != 14 {
+		t.Fatalf("idempotent 0048 must NOT clobber user preference (false, 14), got %+v", prof)
+	}
+}

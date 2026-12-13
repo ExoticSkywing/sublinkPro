@@ -492,6 +492,13 @@ func RunMigrations() error {
 		utils.Error("执行迁移 0047_upgrade_default_quality_check_url 失败: %v", err)
 	}
 
+	// 0048_add_incremental_quality_check_fields - 节点新增 quality_check_at 并回填存量已测节点，检测策略新增增量免测开关与有效期
+	if err := database.RunCustomMigration("0048_add_incremental_quality_check_fields", func() error {
+		return migrateIncrementalQualityCheckFields(db)
+	}); err != nil {
+		utils.Error("执行迁移 0048_add_incremental_quality_check_fields 失败: %v", err)
+	}
+
 	if err := database.RunCustomMigration("0024_migrate_legacy_webhook_settings", func() error {
 		legacyURL, _ := GetSetting("webhook_url")
 		legacyMethod, _ := GetSetting("webhook_method")
@@ -1516,6 +1523,86 @@ func migrateDefaultQualityCheckURL(db *gorm.DB) error {
 	if res.RowsAffected > 0 {
 		utils.Info("迁移 0047 已将 %d 条节点检测策略的默认质量检测地址升级为 %s", res.RowsAffected, primaryQualityURL)
 	}
+	return nil
+}
+
+func migrateIncrementalQualityCheckFields(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+
+	// 1. nodes 表幂等新增 quality_check_at 列并回填存量已测成功节点
+	if db.Migrator().HasTable(&Node{}) {
+		if !db.Migrator().HasColumn(&Node{}, "quality_check_at") {
+			if err := db.Migrator().AddColumn(&Node{}, "quality_check_at"); err != nil {
+				return fmt.Errorf("添加 nodes.quality_check_at 列失败: %w", err)
+			}
+		}
+		if err := db.Table("nodes").Where("quality_check_at IS NULL").UpdateColumn("quality_check_at", "").Error; err != nil {
+			return fmt.Errorf("归一化 nodes.quality_check_at NULL 失败: %w", err)
+		}
+
+		type backfillRow struct {
+			ID           int
+			PurityDetail string
+		}
+		var rows []backfillRow
+		if err := db.Table("nodes").
+			Select("id", "purity_detail").
+			Where("quality_status = ? AND (quality_check_at IS NULL OR quality_check_at = '')", QualityStatusSuccess).
+			Find(&rows).Error; err != nil {
+			return fmt.Errorf("查询存量已测质量节点失败: %w", err)
+		}
+		if len(rows) > 0 {
+			fallbackNow := time.Now()
+			if err := db.Transaction(func(tx *gorm.DB) error {
+				for _, row := range rows {
+					checkedTime := fallbackNow
+					if parsed, ok := ParseQualityCheckTime("", row.PurityDetail); ok {
+						checkedTime = parsed
+					}
+					formatted := FormatQualityCheckTime(checkedTime)
+					if err := tx.Table("nodes").Where("id = ?", row.ID).UpdateColumn("quality_check_at", formatted).Error; err != nil {
+						return fmt.Errorf("回填节点 quality_check_at 失败(id=%d): %w", row.ID, err)
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			utils.Info("迁移 0048 已回填 %d 条存量已测节点的 quality_check_at", len(rows))
+		}
+	}
+
+	// 2. node_check_profiles 表幂等新增 skip_tested_quality 与 quality_cache_days 列并回填默认值
+	if db.Migrator().HasTable(&NodeCheckProfile{}) {
+		addedSkipCol := false
+		if !db.Migrator().HasColumn(&NodeCheckProfile{}, "skip_tested_quality") {
+			if err := db.Migrator().AddColumn(&NodeCheckProfile{}, "skip_tested_quality"); err != nil {
+				return fmt.Errorf("添加 node_check_profiles.skip_tested_quality 列失败: %w", err)
+			}
+			addedSkipCol = true
+		}
+		if !db.Migrator().HasColumn(&NodeCheckProfile{}, "quality_cache_days") {
+			if err := db.Migrator().AddColumn(&NodeCheckProfile{}, "quality_cache_days"); err != nil {
+				return fmt.Errorf("添加 node_check_profiles.quality_cache_days 列失败: %w", err)
+			}
+		}
+
+		if addedSkipCol {
+			if err := db.Table("node_check_profiles").Where("skip_tested_quality IS NULL OR skip_tested_quality = ?", false).UpdateColumn("skip_tested_quality", true).Error; err != nil {
+				return fmt.Errorf("回填 node_check_profiles.skip_tested_quality 失败: %w", err)
+			}
+		} else {
+			if err := db.Table("node_check_profiles").Where("skip_tested_quality IS NULL").UpdateColumn("skip_tested_quality", true).Error; err != nil {
+				return fmt.Errorf("回填 node_check_profiles.skip_tested_quality NULL 失败: %w", err)
+			}
+		}
+		if err := db.Table("node_check_profiles").Where("quality_cache_days IS NULL OR quality_cache_days <= 0").UpdateColumn("quality_cache_days", DefaultQualityCacheDays).Error; err != nil {
+			return fmt.Errorf("回填 node_check_profiles.quality_cache_days 失败: %w", err)
+		}
+	}
+
 	return nil
 }
 

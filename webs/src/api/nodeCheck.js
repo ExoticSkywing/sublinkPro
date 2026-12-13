@@ -64,21 +64,28 @@ export function deleteNodeCheckProfile(id) {
 // 执行节点检测（通用入口）
 // profileId: 策略ID（可选）
 // nodeIds: 节点ID列表（可选）
-export function runNodeCheck(profileId, nodeIds) {
+// options: { forceQualityRecheck?: boolean }
+export function runNodeCheck(profileId, nodeIds = [], options = {}) {
+  const data = {
+    profileId: profileId || 0,
+    nodeIds: nodeIds || []
+  };
+  if (options?.forceQualityRecheck) {
+    data.forceQualityRecheck = true;
+  }
   return request({
     url: '/v1/node-check/run',
     method: 'post',
-    data: {
-      profileId: profileId || 0,
-      nodeIds: nodeIds || []
-    }
+    data
   });
 }
 
 // 使用指定策略执行节点检测
-export function runNodeCheckWithProfile(profileId) {
+// options: { forceQualityRecheck?: boolean }
+export function runNodeCheckWithProfile(profileId, options = {}) {
   return request({
     url: `/v1/node-check/profiles/${profileId}/run`,
-    method: 'post'
+    method: 'post',
+    data: options?.forceQualityRecheck ? { forceQualityRecheck: true } : {}
   });
 }

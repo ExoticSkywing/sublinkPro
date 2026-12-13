@@ -28,6 +28,7 @@ func executeRemoteSpeedTestStage(
 	speedTestResults *[]models.SpeedTestResult,
 	successCount *int32,
 	failCount *int32,
+	qualitySkippedCount *int32,
 	completedCount *int32,
 	cancelled *bool,
 	recordTraffic func(n models.Node, bytesDownloaded int64),
@@ -82,17 +83,44 @@ func executeRemoteSpeedTestStage(
 		return false
 	}
 
-	// 按小批次切分任务列表，兼顾实时进度刷新与消除单批木桶等待
+	// 按小批次切分任务列表，兼顾实时进度刷新与消除单批木桶等待；
+	// 开启增量质量免测且未强制重测时，按有效期内已测老节点 vs 待测节点拆分批次，免测批次下发 DetectQuality=false 且 DetectCountry=true
 	type batchJob struct {
-		chunk []models.Node
+		chunk       []models.Node
+		skipQuality bool
 	}
-	chunks := make([]batchJob, 0, (totalNodes+batchSize-1)/batchSize)
-	for startIdx := 0; startIdx < totalNodes; startIdx += batchSize {
-		endIdx := startIdx + batchSize
-		if endIdx > totalNodes {
-			endIdx = totalNodes
+
+	appendChunks := func(dst []batchJob, list []models.Node, skipQuality bool) []batchJob {
+		for startIdx := 0; startIdx < len(list); startIdx += batchSize {
+			endIdx := startIdx + batchSize
+			if endIdx > len(list) {
+				endIdx = len(list)
+			}
+			dst = append(dst, batchJob{chunk: list[startIdx:endIdx], skipQuality: skipQuality})
 		}
-		chunks = append(chunks, batchJob{chunk: nodes[startIdx:endIdx]})
+		return dst
+	}
+
+	var skipQualityNodes, needQualityNodes []models.Node
+	if config.DetectQuality && config.SkipTestedQuality && !config.ForceQualityRecheck {
+		now := time.Now()
+		ttl := resolveQualityCacheTTL(config)
+		for _, n := range nodes {
+			if models.ShouldSkipNodeQualityCheck(n, ttl, now) {
+				skipQualityNodes = append(skipQualityNodes, n)
+			} else {
+				needQualityNodes = append(needQualityNodes, n)
+			}
+		}
+	} else {
+		needQualityNodes = nodes
+	}
+
+	chunks := make([]batchJob, 0, (len(skipQualityNodes)+batchSize-1)/batchSize+(len(needQualityNodes)+batchSize-1)/batchSize)
+	chunks = appendChunks(chunks, skipQualityNodes, true)
+	chunks = appendChunks(chunks, needQualityNodes, false)
+	if len(skipQualityNodes) > 0 {
+		utils.Info("远端探测启用质量增量免测：免测老节点 %d 个（仅测延迟+核对落地IP），需测质量节点 %d 个", len(skipQualityNodes), len(needQualityNodes))
 	}
 
 	// 仅在 tcp（延迟/落地/质量）模式开启 3 路流水线并发；mihomo 带宽测速保持单路避免互相抢占带宽
@@ -170,15 +198,27 @@ func executeRemoteSpeedTestStage(
 				nodeByID[n.ID] = n
 			}
 
+			batchDetectCountry := config.DetectCountry
+			batchDetectQuality := config.DetectQuality
+			batchLandingIPURL := config.LandingIPURL
+			if job.skipQuality {
+				// 有效期内老节点：关闭远端 IPPure 质量请求，强制保留轻量落地 IP 核对以检测动态换 IP
+				batchDetectQuality = false
+				batchDetectCountry = true
+				if strings.TrimSpace(batchLandingIPURL) == "" {
+					batchLandingIPURL = "https://api.ipify.org"
+				}
+			}
+
 			batchReq := probe.BatchProbeRequest{
 				Mode:               speedTestMode,
 				TestURL:            config.SpeedTestURL,
 				LatencyURL:         config.LatencyTestURL,
 				TimeoutSeconds:     timeoutSec,
 				IncludeHandshake:   config.IncludeHandshake,
-				DetectCountry:      config.DetectCountry,
-				LandingIPURL:       config.LandingIPURL,
-				DetectQuality:      config.DetectQuality,
+				DetectCountry:      batchDetectCountry,
+				LandingIPURL:       batchLandingIPURL,
+				DetectQuality:      batchDetectQuality,
 				QualityCheckURL:    resolveEffectiveQualityCheckURL(config.QualityCheckURL),
 				DetectUnlock:       config.DetectUnlock,
 				UnlockProviders:    unlockProviders,
@@ -300,8 +340,27 @@ func executeRemoteSpeedTestStage(
 					}
 				}
 
-				if config.DetectQuality {
+				qualitySkipped := false
+				if job.skipQuality {
+					if !isSuccess {
+						// 节点偶发超时/挂掉时保留原有已测质量与 QualityCheckAt，避免恢复后重复请求质量接口
+						preserveOrResetQualityOnFailure(&n)
+						qualitySkipped = true
+					} else if isSameOrEmptyLandingIP(prevLandingIP, newLandingIP) {
+						// 落地 IP 未变：100% 保留原有质量/纯净度/QualityCheckAt，跳过后续 L2 富化，全程 0 质量请求
+						qualitySkipped = true
+						if qualitySkippedCount != nil {
+							*qualitySkippedCount++
+						}
+					} else {
+						// 落地 IP 变更（动态家宽重拨或机场切换落地机）：清空旧 IP 质量，交由后续批量富化对新 LandingIP 自动补测
+						resetNodeQualityInfo(&n)
+					}
+				} else if config.DetectQuality {
 					applyNodeQualityResult(&n, itemRes.Quality, isSuccess, prevLandingIP, newLandingIP)
+					if !isSuccess && hasValidHistoricalQuality(&n) {
+						qualitySkipped = true
+					}
 					if isSuccess && newLandingIP == "" && n.LandingIP != "" && n.LandingIP != prevLandingIP {
 						if countryCode, geoErr := geoip.GetCountryISOCode(n.LandingIP); geoErr == nil && countryCode != "" {
 							n.LinkCountry = countryCode
@@ -336,6 +395,8 @@ func executeRemoteSpeedTestStage(
 					PurityDetail:    n.PurityDetail,
 					QualityStatus:   n.QualityStatus,
 					QualityFamily:   n.QualityFamily,
+					QualityCheckAt:  n.QualityCheckAt,
+					QualitySkipped:  qualitySkipped,
 					UnlockSummary:   n.UnlockSummary,
 					UnlockCheckAt:   n.UnlockCheckAt,
 				})

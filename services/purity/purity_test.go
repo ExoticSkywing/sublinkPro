@@ -757,4 +757,97 @@ func TestInspectNodePurityDirectFallbackWhenProxyUnreachable(t *testing.T) {
 	if resp.Report.Tier != models.PurityTierS || resp.Node.QualityStatus != models.QualityStatusSuccess || resp.Node.QualityFamily != models.QualityFamilyIPv4 || !resp.Node.IsResidential || resp.Node.FraudScore != resp.Report.Score {
 		t.Fatalf("unexpected rescued inspect result: node=%+v report=%+v", resp.Node, resp.Report)
 	}
+	if resp.Node.QualityCheckAt == "" {
+		t.Fatalf("expected InspectNodePurity to write QualityCheckAt")
+	}
+}
+
+func TestEnrichBatchRespectsQualitySkippedAndForceRefresh(t *testing.T) {
+	setupPurityServiceTestDB(t)
+	proxy := testutil.NewTrackingProxy(t, "")
+
+	var ipQueryCalls, proxyCheckCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v2/"):
+			proxyCheckCalls.Add(1)
+			ip := strings.TrimPrefix(r.URL.Path, "/v2/")
+			_, _ = fmt.Fprintf(w, `{"status":"ok","%s":{"proxy":"no","type":"Residential","risk":8,"provider":"ISP"}}`, ip)
+		default:
+			ipQueryCalls.Add(1)
+			ip := strings.TrimPrefix(r.URL.Path, "/")
+			_, _ = fmt.Fprintf(w, `{"ip":"%s","isp":{"asn":"AS1","org":"Org","isp":"ISP"},"risk":{"risk_score":10,"is_datacenter":false}}`, ip)
+		}
+	}))
+	defer srv.Close()
+
+	t.Cleanup(SetDefaultClientForTest(NewClient(ClientConfig{
+		IPQueryBaseURL:    srv.URL,
+		ProxyCheckBaseURL: srv.URL,
+	})))
+	t.Cleanup(SetAdapterFactoryForTest(func(node models.Node) (constant.Proxy, error) {
+		return proxy, nil
+	}))
+
+	nodes := []models.Node{
+		{ID: 1, Name: "old-skip", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.0.1:8388#n1"},
+		{ID: 2, Name: "fresh-node", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.0.2:8388#n2"},
+	}
+
+	// 1. QualitySkipped=true 的老节点必须 0 次 L2 请求、保留原时间戳；非跳过节点正常拉 L2 并写入 7 天缓存与 QualityCheckAt
+	results := []models.SpeedTestResult{
+		{
+			NodeID:         1,
+			DelayStatus:    constants.StatusSuccess,
+			LandingIP:      "203.0.113.10",
+			QualityStatus:  models.QualityStatusSuccess,
+			QualityCheckAt: "2026-12-10 09:00:00",
+			QualitySkipped: true,
+			FraudScore:     4,
+			PurityScore:    5,
+			PurityTier:     models.PurityTierS,
+		},
+		{
+			NodeID:        2,
+			DelayStatus:   constants.StatusSuccess,
+			LandingIP:     "203.0.113.20",
+			QualityStatus: models.QualityStatusSuccess,
+			FraudScore:    6,
+			IsResidential: true,
+		},
+	}
+
+	_ = EnrichSpeedTestBatchPurityWithOptions(context.Background(), nodes, results, BatchEnrichOptions{
+		AllowNetwork:  true,
+		DetectQuality: true,
+	})
+	if ipQueryCalls.Load() != 1 || proxyCheckCalls.Load() != 1 {
+		t.Fatalf("expected only non-skipped IP to query L2 (1/1), got %d/%d", ipQueryCalls.Load(), proxyCheckCalls.Load())
+	}
+	if results[0].QualityCheckAt != "2026-12-10 09:00:00" || results[0].PurityTier != models.PurityTierS {
+		t.Fatalf("skipped node should stay untouched, got %+v", results[0])
+	}
+	if results[1].QualityCheckAt == "" || results[1].PurityTier != models.PurityTierS {
+		t.Fatalf("fresh node should be enriched with QualityCheckAt, got %+v", results[1])
+	}
+
+	// 2. ForceRefresh=true 穿透 7 天缓存重新发起 L2 请求
+	resultsForce := []models.SpeedTestResult{
+		{
+			NodeID:        2,
+			DelayStatus:   constants.StatusSuccess,
+			LandingIP:     "203.0.113.20",
+			QualityStatus: models.QualityStatusSuccess,
+			FraudScore:    6,
+			IsResidential: true,
+		},
+	}
+	_ = EnrichSpeedTestBatchPurityWithOptions(context.Background(), nodes, resultsForce, BatchEnrichOptions{
+		AllowNetwork:  true,
+		DetectQuality: true,
+		ForceRefresh:  true,
+	})
+	if ipQueryCalls.Load() != 2 || proxyCheckCalls.Load() != 2 {
+		t.Fatalf("ForceRefresh=true should bypass 7-day cache and re-query L2 (2/2), got %d/%d", ipQueryCalls.Load(), proxyCheckCalls.Load())
+	}
 }

@@ -53,7 +53,7 @@ import { getTags } from 'api/tags';
 // local components
 import NodeCheckProfileFormDialog from 'views/nodes/component/NodeCheckProfileFormDialog';
 
-import { buildNodeCheckProfilePayload, formatUnlockProvidersSummary, setUnlockMeta } from 'views/nodes/utils';
+import { buildNodeCheckProfilePayload, formatUnlockProvidersSummary, normalizeQualityCacheDays, setUnlockMeta } from 'views/nodes/utils';
 
 // ==============================|| 节点检测策略管理 ||============================== //
 
@@ -335,6 +335,15 @@ export default function NodeCheckList() {
                         label={t('nodes.nodeCheckProfiles.detect.quality')}
                         size="small"
                         sx={getNodeCheckStrategyChipSx(themeTokens, 'warning')}
+                      />
+                    )}
+                    {profile.detectQuality && profile.skipTestedQuality !== false && (
+                      <Chip
+                        label={t('nodes.nodeCheckProfiles.detect.qualitySkipCache', {
+                          days: normalizeQualityCacheDays(profile.qualityCacheDays)
+                        })}
+                        size="small"
+                        sx={getNodeCheckStrategyChipSx(themeTokens, 'success')}
                       />
                     )}
                     {profile.detectUnlock && (

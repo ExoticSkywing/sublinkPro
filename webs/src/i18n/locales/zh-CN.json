@@ -2110,7 +2110,8 @@
       "detect": {
         "country": "国家",
         "quality": "质量",
-        "unlock": "解锁{{suffix}}"
+        "unlock": "解锁{{suffix}}",
+        "qualitySkipCache": "质量免测 {{days}}天"
       },
       "schedule": {
         "enabled": "定时已启用",
@@ -2156,7 +2157,8 @@
         "timeout": "超时时间",
         "units": {
           "seconds": "秒",
-          "milliseconds": "毫秒"
+          "milliseconds": "毫秒",
+          "days": "天"
         },
         "speedRecordMode": "速度记录模式",
         "speedRecordOptions": {
@@ -2231,7 +2233,11 @@
         "probeTestSuccess": "探针连接正常 · 区域: {{region}} · 往返延迟: {{rtt}}ms · 内核: {{mihomo}}",
         "probeTestFailed": "探针连接失败，请检查隧道代理、地址与密钥",
         "probeUrlRequired": "请填写远端探针服务地址",
-        "probeTokenRequired": "请填写远端探针认证密钥"
+        "probeTokenRequired": "请填写远端探针认证密钥",
+        "skipTestedQuality": "智能跳过已测有效节点（增量免测）",
+        "skipTestedQualityDesc": "开启后，有效期内已测出质量的节点仅测延迟与核对落地 IP，不再重复请求质量接口；仅对新增、未测成功、超期或落地 IP 变更的节点自动补测。",
+        "qualityCacheDays": "免测有效期",
+        "qualityCacheDaysHelper": "范围 1 ~ 90 天，默认 7 天"
       },
       "executor": {
         "remoteBadge": "国内探针"
@@ -2357,7 +2363,9 @@
       "messages": {
         "started": "检测任务已在后台启动",
         "executeFailed": "执行检测失败"
-      }
+      },
+      "forceQualityRecheck": "本次强制重测节点质量（忽略有效期内免测缓存）",
+      "forceQualityRecheckHint": "当前策略已开启 {{days}} 天质量免测，勾选后本次将强制刷新所有所选节点的质量评分"
     },
     "filters": {
       "group": "分组",

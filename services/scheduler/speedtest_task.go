@@ -27,6 +27,7 @@ func resetNodeQualityInfo(node *models.Node) {
 	node.PurityDetail = ""
 	node.QualityStatus = models.QualityStatusUntested
 	node.QualityFamily = ""
+	node.QualityCheckAt = ""
 }
 
 func applyNodeQualityInfo(node *models.Node, quality *mihomo.QualityCheckResult) {
@@ -47,6 +48,7 @@ func applyNodeQualityInfo(node *models.Node, quality *mihomo.QualityCheckResult)
 		node.PurityScore = score
 		node.PurityTier = tier
 		node.PurityDetail = detail
+		node.QualityCheckAt = models.FormatQualityCheckTime(time.Now())
 		return
 	}
 	node.IsBroadcast = false
@@ -55,6 +57,7 @@ func applyNodeQualityInfo(node *models.Node, quality *mihomo.QualityCheckResult)
 	node.PurityScore = -1
 	node.PurityTier = ""
 	node.PurityDetail = ""
+	node.QualityCheckAt = ""
 }
 
 func resolveEffectiveQualityCheckURL(raw string) string {
@@ -65,10 +68,41 @@ func resolveEffectiveQualityCheckURL(raw string) string {
 	return trimmed
 }
 
+func resolveQualityCacheTTL(config *SpeedTestConfig) time.Duration {
+	if config == nil {
+		return time.Duration(models.DefaultQualityCacheDays) * 24 * time.Hour
+	}
+	return time.Duration(models.NormalizeQualityCacheDays(config.QualityCacheDays)) * 24 * time.Hour
+}
+
+func shouldSkipQualityForNode(config *SpeedTestConfig, node models.Node, now time.Time) bool {
+	if config == nil || !config.DetectQuality || !config.SkipTestedQuality || config.ForceQualityRecheck {
+		return false
+	}
+	return models.ShouldSkipNodeQualityCheck(node, resolveQualityCacheTTL(config), now)
+}
+
 func hasValidHistoricalQuality(node *models.Node) bool {
 	return node != nil &&
 		node.QualityStatus == models.QualityStatusSuccess &&
 		node.FraudScore >= 0
+}
+
+func preserveOrResetQualityOnFailure(node *models.Node) {
+	if node == nil {
+		return
+	}
+	// 测活与质量真解耦：节点偶发超时/断连时，若原本已有有效质量与纯净度，保留其已知质量与 QualityCheckAt
+	if hasValidHistoricalQuality(node) {
+		if node.PurityTier == "" || node.PurityScore < 0 {
+			score, tier, detail := purity.ComputeL1Purity(node.FraudScore, node.IsResidential, node.IsBroadcast)
+			node.PurityScore = score
+			node.PurityTier = tier
+			node.PurityDetail = detail
+		}
+		return
+	}
+	resetNodeQualityInfo(node)
 }
 
 func isSameOrEmptyLandingIP(prevIP, newIP string) bool {
@@ -84,25 +118,27 @@ func applyNodeQualityResult(node *models.Node, quality *mihomo.QualityCheckResul
 	if node == nil {
 		return
 	}
-	if isSuccess && quality != nil && quality.Status == models.QualityStatusSuccess {
+	if !isSuccess {
+		preserveOrResetQualityOnFailure(node)
+		return
+	}
+	if quality != nil && quality.Status == models.QualityStatusSuccess {
 		applyNodeQualityInfo(node, quality)
 		return
 	}
-	if isSuccess {
-		effectiveNewIP := strings.TrimSpace(newLandingIP)
-		if effectiveNewIP == "" && quality != nil {
-			effectiveNewIP = strings.TrimSpace(quality.IP)
+	effectiveNewIP := strings.TrimSpace(newLandingIP)
+	if effectiveNewIP == "" && quality != nil {
+		effectiveNewIP = strings.TrimSpace(quality.IP)
+	}
+	if hasValidHistoricalQuality(node) && isSameOrEmptyLandingIP(prevLandingIP, effectiveNewIP) {
+		// 瞬时探测失败保活：节点连通且落地 IP 未变时，保留历史有效质量与纯净度档位，避免误抹成 -1 / 检测失败
+		if node.PurityTier == "" || node.PurityScore < 0 {
+			score, tier, detail := purity.ComputeL1Purity(node.FraudScore, node.IsResidential, node.IsBroadcast)
+			node.PurityScore = score
+			node.PurityTier = tier
+			node.PurityDetail = detail
 		}
-		if hasValidHistoricalQuality(node) && isSameOrEmptyLandingIP(prevLandingIP, effectiveNewIP) {
-			// 瞬时探测失败保活：节点连通且落地 IP 未变时，保留历史有效质量与纯净度档位，避免误抹成 -1 / 检测失败
-			if node.PurityTier == "" || node.PurityScore < 0 {
-				score, tier, detail := purity.ComputeL1Purity(node.FraudScore, node.IsResidential, node.IsBroadcast)
-				node.PurityScore = score
-				node.PurityTier = tier
-				node.PurityDetail = detail
-			}
-			return
-		}
+		return
 	}
 	applyNodeQualityInfo(node, quality)
 }
@@ -114,10 +150,13 @@ func enrichSpeedTestResultsPurity(
 	speedTestResults []models.SpeedTestResult,
 	allowNetwork bool,
 	detectQuality bool,
+	forceRefresh ...bool,
 ) map[string]purity.EnrichedIPSummary {
+	force := len(forceRefresh) > 0 && forceRefresh[0]
 	return purity.EnrichSpeedTestBatchPurityWithOptions(ctx, nodes, speedTestResults, purity.BatchEnrichOptions{
 		AllowNetwork:  allowNetwork,
 		DetectQuality: detectQuality,
+		ForceRefresh:  force,
 	})
 }
 
@@ -250,10 +289,11 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 	}
 
 	// 结果统计
-	var successCount, failCount int32
+	var successCount, failCount, qualitySkippedCount int32
 	var completedCount int32
 	var cancelled bool
 	var mu sync.Mutex
+	taskStartTime := time.Now()
 
 	// 流量统计累加器（内存累计，测速结束时写入数据库）
 	type trafficAccumulator struct {
@@ -302,6 +342,7 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 			&speedTestResults,
 			&successCount,
 			&failCount,
+			&qualitySkippedCount,
 			&completedCount,
 			&cancelled,
 			func(n models.Node, bytesDownloaded int64) {
@@ -385,8 +426,9 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 
 				// 使用 Mihomo URLTest 测量延迟
 				// TCP模式下需要检测IP（因为没有速度测试阶段），mihomo模式在速度阶段检测
-				detectIPInLatency := detectCountry && speedTestMode == "tcp"
-				detectQualityInLatency := detectQuality && speedTestMode == "tcp"
+				skipQuality := shouldSkipQualityForNode(config, n, taskStartTime)
+				detectIPInLatency := (detectCountry || skipQuality) && speedTestMode == "tcp"
+				detectQualityInLatency := detectQuality && !skipQuality && speedTestMode == "tcp"
 
 				// 准备 dialer 参数（如果节点配置了前置代理）
 				dialerName := ""
@@ -495,8 +537,23 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 							}
 						}
 					}
-					if detectQualityInLatency {
+					qualitySkipped := false
+					if skipQuality {
+						if !isSuccess {
+							preserveOrResetQualityOnFailure(&n)
+							qualitySkipped = true
+						} else if isSameOrEmptyLandingIP(prevLandingIP, landingIP) {
+							qualitySkipped = true
+							atomic.AddInt32(&qualitySkippedCount, 1)
+						} else {
+							// 落地 IP 变更：清空旧 IP 质量状态，交由后续批量富化对新 LandingIP 自动补测
+							resetNodeQualityInfo(&n)
+						}
+					} else if detectQualityInLatency {
 						applyNodeQualityResult(&n, qualityInfo, isSuccess, prevLandingIP, landingIP)
+						if !isSuccess && hasValidHistoricalQuality(&n) {
+							qualitySkipped = true
+						}
 						if isSuccess && landingIP == "" && n.LandingIP != "" && n.LandingIP != prevLandingIP {
 							if countryCode, geoErr := geoip.GetCountryISOCode(n.LandingIP); geoErr == nil && countryCode != "" {
 								n.LinkCountry = countryCode
@@ -532,6 +589,8 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 						PurityDetail:    n.PurityDetail,
 						QualityStatus:   n.QualityStatus,
 						QualityFamily:   n.QualityFamily,
+						QualityCheckAt:  n.QualityCheckAt,
+						QualitySkipped:  qualitySkipped,
 						UnlockSummary:   n.UnlockSummary,
 						UnlockCheckAt:   n.UnlockCheckAt,
 					})
@@ -611,8 +670,12 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 					mu.Lock()
 					failCount++
 					completedCount++
+					qualitySkipped := false
 					if detectQuality {
-						resetNodeQualityInfo(&nr.node)
+						preserveOrResetQualityOnFailure(&nr.node)
+						if hasValidHistoricalQuality(&nr.node) {
+							qualitySkipped = true
+						}
 					}
 					if detectUnlock {
 						nr.node.UnlockSummary = models.BuildUnlockSummaryJSON(nr.unlock)
@@ -642,6 +705,8 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 						PurityDetail:   nr.node.PurityDetail,
 						QualityStatus:  nr.node.QualityStatus,
 						QualityFamily:  nr.node.QualityFamily,
+						QualityCheckAt: nr.node.QualityCheckAt,
+						QualitySkipped: qualitySkipped,
 						UnlockSummary:  nr.node.UnlockSummary,
 						UnlockCheckAt:  nr.node.UnlockCheckAt,
 					})
@@ -690,14 +755,18 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 						}
 					}
 
+					skipQuality := shouldSkipQualityForNode(config, result.node, taskStartTime)
+					detectIPInSpeed := detectCountry || skipQuality
+					detectQualityInSpeed := detectQuality && !skipQuality
+
 					speed, _, bytesDownloaded, landingIP, qualityInfo, err := mihomo.MihomoSpeedTestWithExtra(
 						result.node.Link,
 						result.node.ClashExtra,
 						speedTestUrl,
 						speedTestTimeout,
-						detectCountry,
+						detectIPInSpeed,
 						landingIPUrl,
-						detectQuality,
+						detectQualityInSpeed,
 						qualityCheckURL,
 						speedRecordMode,
 						peakSampleInterval,
@@ -761,11 +830,15 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 
 					var resultStatus string
 					var resultData map[string]any
+					qualitySkipped := false
 
 					if err != nil {
 						atomic.AddInt32(&failCount, 1)
 						if detectQuality {
-							resetNodeQualityInfo(&result.node)
+							preserveOrResetQualityOnFailure(&result.node)
+							if hasValidHistoricalQuality(&result.node) {
+								qualitySkipped = true
+							}
 						}
 						utils.Debug("节点 [%s] 速度测试失败: %v (延迟: %d ms, 已下载: %s)", result.node.Name, err, result.latency, formatBytes(bytesDownloaded))
 						result.node.Speed = -1
@@ -802,7 +875,15 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 							}
 						}
 
-						if detectQuality {
+						if skipQuality {
+							if isSameOrEmptyLandingIP(prevLandingIP, landingIP) {
+								qualitySkipped = true
+								atomic.AddInt32(&qualitySkippedCount, 1)
+							} else {
+								// 落地 IP 变更：清空旧 IP 质量状态，交由后续批量富化对新 LandingIP 自动补测
+								resetNodeQualityInfo(&result.node)
+							}
+						} else if detectQualityInSpeed {
 							applyNodeQualityResult(&result.node, qualityInfo, true, prevLandingIP, landingIP)
 							if landingIP == "" && result.node.LandingIP != "" && result.node.LandingIP != prevLandingIP {
 								if countryCode, geoErr := geoip.GetCountryISOCode(result.node.LandingIP); geoErr == nil && countryCode != "" {
@@ -861,6 +942,8 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 						PurityDetail:   result.node.PurityDetail,
 						QualityStatus:  result.node.QualityStatus,
 						QualityFamily:  result.node.QualityFamily,
+						QualityCheckAt: result.node.QualityCheckAt,
+						QualitySkipped: qualitySkipped,
 						UnlockSummary:  result.node.UnlockSummary,
 						UnlockCheckAt:  result.node.UnlockCheckAt,
 					})
@@ -895,7 +978,7 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 	if cancelled || ctx.Err() != nil {
 		utils.Info("任务被取消")
 		if len(speedTestResults) > 0 {
-			enriched := enrichSpeedTestResultsPurity(context.Background(), nodes, speedTestResults, false, detectQuality)
+			enriched := enrichSpeedTestResultsPurity(context.Background(), nodes, speedTestResults, false, detectQuality, config.ForceQualityRecheck)
 			if err := models.BatchUpdateSpeedResults(speedTestResults); err != nil {
 				utils.Error("取消前写入已完成测速结果失败: %v", err)
 			} else {
@@ -907,7 +990,7 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 
 	// 批量写入所有测速结果到数据库（一次性操作，减少数据库I/O）
 	if len(speedTestResults) > 0 {
-		enriched := enrichSpeedTestResultsPurity(ctx, nodes, speedTestResults, true, detectQuality)
+		enriched := enrichSpeedTestResultsPurity(ctx, nodes, speedTestResults, true, detectQuality, config.ForceQualityRecheck)
 		if err := models.BatchUpdateSpeedResults(speedTestResults); err != nil {
 			utils.Error("批量更新测速结果失败: %v", err)
 		} else {
@@ -980,11 +1063,13 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 		trafficTotal := trafficAcc.totalBytes
 		trafficAcc.mutex.Unlock()
 
+		skippedQ := atomic.LoadInt32(&qualitySkippedCount)
 		resultData := map[string]any{
-			"success": successCount,
-			"fail":    failCount,
-			"total":   totalNodes,
-			"traffic": trafficData,
+			"success":        successCount,
+			"fail":           failCount,
+			"total":          totalNodes,
+			"qualitySkipped": skippedQ,
+			"traffic":        trafficData,
 		}
 		if detectUnlock {
 			unlockSummaries := make([]models.UnlockSummary, 0, len(speedTestResults))
@@ -999,13 +1084,21 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 			resultData["unlockProviders"] = unlockProviders
 			resultData["unlock"] = models.BuildUnlockAggregate(unlockSummaries, unlockProviders)
 		}
-		utils.Info("测速任务完成 - 总计: %d, 成功: %d, 失败: %d, 流量: %s", totalNodes, successCount, failCount, formatBytes(trafficTotal))
-		_ = tm.CompleteTask(taskID, fmt.Sprintf("测速完成 (成功: %d, 失败: %d, 流量: %s)", successCount, failCount, formatBytes(trafficTotal)), resultData)
+		completeMsg := fmt.Sprintf("测速完成 (成功: %d, 失败: %d, 流量: %s)", successCount, failCount, formatBytes(trafficTotal))
+		notifyMsg := fmt.Sprintf("测速完成: 成功 %d 个, 失败 %d 个, 消耗流量 %s", successCount, failCount, formatBytes(trafficTotal))
+		if skippedQ > 0 {
+			utils.Info("测速任务完成 - 总计: %d, 成功: %d, 失败: %d, 质量免测跳过: %d, 流量: %s", totalNodes, successCount, failCount, skippedQ, formatBytes(trafficTotal))
+			completeMsg = fmt.Sprintf("测速完成 (成功: %d, 失败: %d, 质量免测跳过: %d, 流量: %s)", successCount, failCount, skippedQ, formatBytes(trafficTotal))
+			notifyMsg = fmt.Sprintf("测速完成: 成功 %d 个, 失败 %d 个, 质量免测跳过 %d 个, 消耗流量 %s", successCount, failCount, skippedQ, formatBytes(trafficTotal))
+		} else {
+			utils.Info("测速任务完成 - 总计: %d, 成功: %d, 失败: %d, 流量: %s", totalNodes, successCount, failCount, formatBytes(trafficTotal))
+		}
+		_ = tm.CompleteTask(taskID, completeMsg, resultData)
 
 		// 广播测速完成通知（让用户在通知中心看到）
 		notifications.Publish("task.speed_test_completed", notifications.Payload{
 			Title:   "节点测速完成",
-			Message: fmt.Sprintf("测速完成: 成功 %d 个, 失败 %d 个, 消耗流量 %s", successCount, failCount, formatBytes(trafficTotal)),
+			Message: notifyMsg,
 			Data: map[string]any{
 				"status":           "success",
 				"success":          successCount,
@@ -1013,6 +1106,7 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 				"fail":             failCount,
 				"fail_count":       failCount,
 				"total":            totalNodes,
+				"qualitySkipped":   skippedQ,
 				"traffic":          formatBytes(trafficTotal),
 				"total_traffic_mb": float64(trafficTotal) / 1024 / 1024,
 			},
@@ -1043,12 +1137,17 @@ applyTags:
 
 }
 
-// ExecuteNodeCheckWithProfile 使用指定策略执行节点检测
+// ExecuteNodeCheckWithProfile 使用指定策略执行节点检测（默认遵守策略的增量质量免测设置）
 // profileID: 策略ID
 // nodeIDs: 指定节点ID列表（可选，为空则按策略范围执行）
 // trigger: 触发类型（手动/定时）
 func ExecuteNodeCheckWithProfile(profileID int, nodeIDs []int, trigger models.TaskTrigger) {
-	utils.Info("开始执行节点检测，策略ID: %d, 触发类型: %s", profileID, trigger)
+	ExecuteNodeCheckWithProfileOptions(profileID, nodeIDs, trigger, false)
+}
+
+// ExecuteNodeCheckWithProfileOptions 使用指定策略执行节点检测，并支持按本次任务显式强制重测节点质量。
+func ExecuteNodeCheckWithProfileOptions(profileID int, nodeIDs []int, trigger models.TaskTrigger, forceQualityRecheck bool) {
+	utils.Info("开始执行节点检测，策略ID: %d, 触发类型: %s, 强制重测质量: %v", profileID, trigger, forceQualityRecheck)
 
 	// 获取策略配置
 	profile, err := models.GetNodeCheckProfileByID(profileID)
@@ -1106,6 +1205,7 @@ func ExecuteNodeCheckWithProfile(profileID int, nodeIDs []int, trigger models.Ta
 
 	// 从策略构建独立的配置对象（并发安全，完全避免全局状态共享）
 	config := SpeedTestConfigFromProfile(profile)
+	config.ForceQualityRecheck = forceQualityRecheck
 
 	// 执行检测（使用策略名称作为任务名，传递独立配置）
 	RunSpeedTestWithConfig(nodes, trigger, profile.Name, config)

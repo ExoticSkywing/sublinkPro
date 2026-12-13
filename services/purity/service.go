@@ -165,7 +165,7 @@ func inferResidentialFromReport(rep PurityReport) bool {
 	return false
 }
 
-func applyEnrichedPurityToResult(r *models.SpeedTestResult, landingIP string, fused PurityReport, detailJSON string) {
+func applyEnrichedPurityToResult(r *models.SpeedTestResult, landingIP string, fused PurityReport, detailJSON string, checkedAt time.Time) {
 	if r == nil || fused.Tier == "" {
 		return
 	}
@@ -173,6 +173,9 @@ func applyEnrichedPurityToResult(r *models.SpeedTestResult, landingIP string, fu
 	r.PurityScore = fused.Score
 	r.PurityTier = fused.Tier
 	r.PurityDetail = detailJSON
+	if !checkedAt.IsZero() {
+		r.QualityCheckAt = models.FormatQualityCheckTime(checkedAt)
+	}
 
 	if strings.TrimSpace(r.QualityFamily) == "" {
 		if fam := detectIPQualityFamily(landingIP); fam != "" {
@@ -194,11 +197,14 @@ func applyEnrichedPurityToResult(r *models.SpeedTestResult, landingIP string, fu
 	}
 }
 
-func buildRescuedNodeQualityUpdates(node models.Node, landingIP string, report PurityReport, detailJSON string) map[string]any {
+func buildRescuedNodeQualityUpdates(node models.Node, landingIP string, report PurityReport, detailJSON string, checkedAt time.Time) map[string]any {
 	updates := map[string]any{
 		"purity_score":  report.Score,
 		"purity_tier":   report.Tier,
 		"purity_detail": detailJSON,
+	}
+	if !checkedAt.IsZero() {
+		updates["quality_check_at"] = models.FormatQualityCheckTime(checkedAt)
 	}
 	if report.Tier == "" {
 		return updates
@@ -255,15 +261,16 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 				}
 				report := FusePurityReport(buildPurityInputFromCachedReport(cachedReport, l1, true, cachedEntry.CheckedAt))
 				detailJSON := models.MarshalPurityReport(report)
+				checkNow := time.Now()
 				if node.QualityStatus != models.QualityStatusSuccess || node.FraudScore < 0 {
-					_ = models.UpdateNodeFields(node.ID, buildRescuedNodeQualityUpdates(node, knownLandingIP, report, detailJSON))
+					_ = models.UpdateNodeFields(node.ID, buildRescuedNodeQualityUpdates(node, knownLandingIP, report, detailJSON, checkNow))
 				}
 				siblingCount, propErr := models.PropagateLandingIPPurity(knownLandingIP, report.Score, report.Tier, detailJSON)
 				if propErr != nil {
 					utils.Warn("缓存命中回写同落地 IP(%s) 节点失败: %v", knownLandingIP, propErr)
 				}
 				if siblingCount == 0 {
-					_ = models.UpdateNodeFields(node.ID, buildRescuedNodeQualityUpdates(node, knownLandingIP, report, detailJSON))
+					_ = models.UpdateNodeFields(node.ID, buildRescuedNodeQualityUpdates(node, knownLandingIP, report, detailJSON, checkNow))
 					siblingCount = 1
 				}
 				updatedNode, _ := loadNodeByID(node.ID)
@@ -467,11 +474,13 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 	detailJSON := models.MarshalPurityReport(report)
 
 	// 5. 更新目标节点的质量与纯净度字段
+	checkedAtStr := models.FormatQualityCheckTime(now)
 	nodeUpdates := map[string]any{
-		"landing_ip":    landingIP,
-		"purity_score":  report.Score,
-		"purity_tier":   report.Tier,
-		"purity_detail": detailJSON,
+		"landing_ip":       landingIP,
+		"purity_score":     report.Score,
+		"purity_tier":      report.Tier,
+		"purity_detail":    detailJSON,
+		"quality_check_at": checkedAtStr,
 	}
 	if countryCode, geoErr := geoip.GetCountryISOCode(landingIP); geoErr == nil && countryCode != "" {
 		nodeUpdates["link_country"] = countryCode
@@ -487,7 +496,7 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 			nodeUpdates["quality_family"] = fam
 		}
 	} else if report.Tier != "" {
-		for k, v := range buildRescuedNodeQualityUpdates(node, landingIP, report, detailJSON) {
+		for k, v := range buildRescuedNodeQualityUpdates(node, landingIP, report, detailJSON, now) {
 			nodeUpdates[k] = v
 		}
 	}
@@ -529,6 +538,7 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 		updatedNode.PurityScore = report.Score
 		updatedNode.PurityTier = report.Tier
 		updatedNode.PurityDetail = detailJSON
+		updatedNode.QualityCheckAt = checkedAtStr
 	}
 
 	return &PurityCheckResponse{
@@ -549,6 +559,7 @@ type EnrichedIPSummary struct {
 type BatchEnrichOptions struct {
 	AllowNetwork  bool
 	DetectQuality bool
+	ForceRefresh  bool // 强制重测穿透：忽略 7 天 landing_ip 缓存，强制拉取最新 L2 源
 }
 
 // EnrichSpeedTestBatchPurity 对批量测速结果按唯一 LandingIP 去重执行 7 天缓存复用与 L2 (ipquery + ProxyCheck) 并发富化（兼容旧签名）。
@@ -601,18 +612,27 @@ func EnrichSpeedTestBatchPurityWithOptions(
 
 	for i := range results {
 		r := &results[i]
+		// 有效期内质量免测的老节点直接跳过，绝不发起任何 L2/缓存改写请求
+		if r.QualitySkipped {
+			continue
+		}
 		ip := strings.TrimSpace(r.LandingIP)
 		isL1Success := r.QualityStatus == models.QualityStatusSuccess
 		canRescueKnownIP := opts.DetectQuality && r.DelayStatus == constants.StatusSuccess && ip != ""
 		if !isL1Success && !canRescueKnownIP {
 			continue
 		}
-		// 兜底确保 L1 初始分与档位存在
-		if isL1Success && r.FraudScore >= 0 && (r.PurityTier == "" || r.PurityScore < 0) {
-			score, tier, detail := ComputeL1Purity(r.FraudScore, r.IsResidential, r.IsBroadcast)
-			r.PurityScore = score
-			r.PurityTier = tier
-			r.PurityDetail = detail
+		// 兜底确保 L1 初始分、档位与检测时间戳存在
+		if isL1Success && r.FraudScore >= 0 {
+			if r.PurityTier == "" || r.PurityScore < 0 {
+				score, tier, detail := ComputeL1Purity(r.FraudScore, r.IsResidential, r.IsBroadcast)
+				r.PurityScore = score
+				r.PurityTier = tier
+				r.PurityDetail = detail
+			}
+			if strings.TrimSpace(r.QualityCheckAt) == "" {
+				r.QualityCheckAt = models.FormatQualityCheckTime(time.Now())
+			}
 		}
 		if ip == "" {
 			continue
@@ -650,39 +670,42 @@ func EnrichSpeedTestBatchPurityWithOptions(
 	enrichedByIP := make(map[string]EnrichedIPSummary)
 	var missGroups []*ipGroup
 
-	// 1. 先检查 7 天 landing_ip 持久化缓存（0 网络请求）
+	// 1. 先检查 7 天 landing_ip 持久化缓存（0 网络请求；当 ForceRefresh && AllowNetwork 时穿透缓存强制拉新）
+	cacheNow := time.Now()
 	for _, ip := range groupOrder {
 		g := groups[ip]
-		cachedEntry, err := models.GetValidLandingIPPurityCache(ip, models.DefaultLandingIPPurityCacheTTL)
-		if err == nil && cachedEntry != nil && cachedEntry.HasL2 {
-			if cachedReport, ok := parseCachedReport(cachedEntry.ReportJSON); ok {
-				g.cachedRep = &cachedReport
-				g.cachedAt = cachedEntry.CheckedAt
-				for _, idx := range g.indices {
-					r := &results[idx]
-					var l1 *IPPureDetail
-					if r.QualityStatus == models.QualityStatusSuccess && r.FraudScore >= 0 {
-						l1 = &IPPureDetail{
-							FraudScore:    r.FraudScore,
-							IsResidential: r.IsResidential,
-							IsBroadcast:   r.IsBroadcast,
+		if !(opts.ForceRefresh && opts.AllowNetwork) {
+			cachedEntry, err := models.GetValidLandingIPPurityCache(ip, models.DefaultLandingIPPurityCacheTTL)
+			if err == nil && cachedEntry != nil && cachedEntry.HasL2 {
+				if cachedReport, ok := parseCachedReport(cachedEntry.ReportJSON); ok {
+					g.cachedRep = &cachedReport
+					g.cachedAt = cachedEntry.CheckedAt
+					for _, idx := range g.indices {
+						r := &results[idx]
+						var l1 *IPPureDetail
+						if r.QualityStatus == models.QualityStatusSuccess && r.FraudScore >= 0 {
+							l1 = &IPPureDetail{
+								FraudScore:    r.FraudScore,
+								IsResidential: r.IsResidential,
+								IsBroadcast:   r.IsBroadcast,
+							}
+						} else if g.groupL1 != nil {
+							l1 = g.groupL1
 						}
-					} else if g.groupL1 != nil {
-						l1 = g.groupL1
+						fused := FusePurityReport(buildPurityInputFromCachedReport(cachedReport, l1, true, cachedEntry.CheckedAt))
+						if fused.Tier == "" {
+							continue
+						}
+						detailJSON := models.MarshalPurityReport(fused)
+						applyEnrichedPurityToResult(r, ip, fused, detailJSON, cacheNow)
+						enrichedByIP[ip] = EnrichedIPSummary{
+							Score:      fused.Score,
+							Tier:       fused.Tier,
+							DetailJSON: detailJSON,
+						}
 					}
-					fused := FusePurityReport(buildPurityInputFromCachedReport(cachedReport, l1, true, cachedEntry.CheckedAt))
-					if fused.Tier == "" {
-						continue
-					}
-					detailJSON := models.MarshalPurityReport(fused)
-					applyEnrichedPurityToResult(r, ip, fused, detailJSON)
-					enrichedByIP[ip] = EnrichedIPSummary{
-						Score:      fused.Score,
-						Tier:       fused.Tier,
-						DetailJSON: detailJSON,
-					}
+					continue
 				}
-				continue
 			}
 		}
 		if opts.AllowNetwork && ctx.Err() == nil && (g.hasRep || (client.canDirectByIP() && net.ParseIP(ip) != nil)) {
@@ -780,7 +803,7 @@ func EnrichSpeedTestBatchPurityWithOptions(
 						continue
 					}
 					detailJSON := models.MarshalPurityReport(fused)
-					applyEnrichedPurityToResult(r, g.ip, fused, detailJSON)
+					applyEnrichedPurityToResult(r, g.ip, fused, detailJSON, now)
 					if !hasCacheReport || (cacheReport.IPPure == nil && fused.IPPure != nil) {
 						cacheReport = fused
 						cacheDetailJSON = detailJSON

@@ -151,23 +151,24 @@ func TestSchedulerBatchEnrichAndSiblingPropagation(t *testing.T) {
 func TestApplyNodeQualityResultPreservesHistoricalQualityOnTransientFailure(t *testing.T) {
 	baseNode := func() *models.Node {
 		return &models.Node{
-			Name:          "tw-res",
-			LandingIP:     "211.20.18.215",
-			IsBroadcast:   false,
-			IsResidential: true,
-			FraudScore:    5,
-			QualityStatus: models.QualityStatusSuccess,
-			QualityFamily: models.QualityFamilyIPv4,
-			PurityScore:   6,
-			PurityTier:    models.PurityTierS,
-			PurityDetail:  `{"tier":"S","score":6}`,
+			Name:           "tw-res",
+			LandingIP:      "211.20.18.215",
+			IsBroadcast:    false,
+			IsResidential:  true,
+			FraudScore:     5,
+			QualityStatus:  models.QualityStatusSuccess,
+			QualityFamily:  models.QualityFamilyIPv4,
+			QualityCheckAt: "2026-12-12 08:00:00",
+			PurityScore:    6,
+			PurityTier:     models.PurityTierS,
+			PurityDetail:   `{"tier":"S","score":6}`,
 		}
 	}
 
 	t.Run("same landing IP transient L1 failure preserves historical quality", func(t *testing.T) {
 		n := baseNode()
 		applyNodeQualityResult(n, &mihomo.QualityCheckResult{Status: models.QualityStatusFailed, Reason: "status_429"}, true, "211.20.18.215", "211.20.18.215")
-		if n.QualityStatus != models.QualityStatusSuccess || n.FraudScore != 5 || !n.IsResidential || n.PurityTier != models.PurityTierS || n.PurityScore != 6 || n.PurityDetail != `{"tier":"S","score":6}` {
+		if n.QualityStatus != models.QualityStatusSuccess || n.FraudScore != 5 || !n.IsResidential || n.PurityTier != models.PurityTierS || n.PurityScore != 6 || n.PurityDetail != `{"tier":"S","score":6}` || n.QualityCheckAt != "2026-12-12 08:00:00" {
 			t.Fatalf("historical quality was overwritten: %+v", n)
 		}
 	})
@@ -175,7 +176,7 @@ func TestApplyNodeQualityResultPreservesHistoricalQualityOnTransientFailure(t *t
 	t.Run("empty landing IP transient nil quality preserves historical quality", func(t *testing.T) {
 		n := baseNode()
 		applyNodeQualityResult(n, nil, true, "211.20.18.215", "")
-		if n.QualityStatus != models.QualityStatusSuccess || n.FraudScore != 5 || n.PurityTier != models.PurityTierS || n.PurityScore != 6 {
+		if n.QualityStatus != models.QualityStatusSuccess || n.FraudScore != 5 || n.PurityTier != models.PurityTierS || n.PurityScore != 6 || n.QualityCheckAt != "2026-12-12 08:00:00" {
 			t.Fatalf("historical quality was overwritten on empty IP: %+v", n)
 		}
 	})
@@ -184,16 +185,24 @@ func TestApplyNodeQualityResultPreservesHistoricalQualityOnTransientFailure(t *t
 		n := baseNode()
 		n.LandingIP = "198.51.100.99"
 		applyNodeQualityResult(n, &mihomo.QualityCheckResult{Status: models.QualityStatusFailed, Reason: "timeout"}, true, "211.20.18.215", "198.51.100.99")
-		if n.QualityStatus != models.QualityStatusFailed || n.FraudScore != -1 || n.PurityTier != "" || n.PurityScore != -1 {
+		if n.QualityStatus != models.QualityStatusFailed || n.FraudScore != -1 || n.PurityTier != "" || n.PurityScore != -1 || n.QualityCheckAt != "" {
 			t.Fatalf("changed IP should not retain stale IP quality: %+v", n)
 		}
 	})
 
-	t.Run("disconnected node does not preserve historical quality", func(t *testing.T) {
+	t.Run("disconnected node preserves existing valid historical quality", func(t *testing.T) {
 		n := baseNode()
 		applyNodeQualityResult(n, nil, false, "211.20.18.215", "")
+		if n.QualityStatus != models.QualityStatusSuccess || n.FraudScore != 5 || n.PurityTier != models.PurityTierS || n.PurityScore != 6 || n.QualityCheckAt != "2026-12-12 08:00:00" {
+			t.Fatalf("disconnected node with valid S quality should preserve historical quality: %+v", n)
+		}
+	})
+
+	t.Run("disconnected node without valid historical quality resets", func(t *testing.T) {
+		n := &models.Node{Name: "untested-node", QualityStatus: models.QualityStatusFailed, FraudScore: -1}
+		applyNodeQualityResult(n, nil, false, "", "")
 		if n.QualityStatus != models.QualityStatusUntested || n.FraudScore != -1 || n.PurityTier != "" || n.PurityScore != -1 {
-			t.Fatalf("failed node should reset quality: %+v", n)
+			t.Fatalf("disconnected untested/failed node should reset quality: %+v", n)
 		}
 	})
 }
