@@ -16,6 +16,7 @@ import MainCard from 'ui-component/cards/MainCard';
 import NodeProtocolChip from './NodeProtocolChip';
 import PurityTierChip from './PurityTierChip';
 import IpAttributeChip from './IpAttributeChip';
+import LandingIpInline from './LandingIpInline';
 
 // utils
 import {
@@ -40,6 +41,8 @@ export default function NodeCard({
   tagColorMap,
   protocolMeta,
   onSelect,
+  onIPClick,
+  onCopy,
   onQuickIncludeTag,
   onQuickExcludeTag,
   onViewDetails
@@ -169,6 +172,23 @@ export default function NodeCard({
               />
             );
           })()}
+          {node.LandingIP && (
+            <Box
+              sx={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                px: 0.85,
+                py: 0.15,
+                borderRadius: 1.5,
+                bgcolor: tokens.nestedPanelSurface,
+                border: '1px solid',
+                borderColor: tokens.softBorder,
+                maxWidth: '100%'
+              }}
+            >
+              <LandingIpInline ip={node.LandingIP} onIPClick={onIPClick} onCopy={onCopy} fontSize={11} />
+            </Box>
+          )}
         </Stack>
 
         <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap sx={{ mb: 1 }}>
@@ -368,6 +388,8 @@ NodeCard.propTypes = {
   tagColorMap: PropTypes.object,
   protocolMeta: PropTypes.array,
   onSelect: PropTypes.func.isRequired,
+  onIPClick: PropTypes.func,
+  onCopy: PropTypes.func,
   onQuickIncludeTag: PropTypes.func,
   onQuickExcludeTag: PropTypes.func,
   onViewDetails: PropTypes.func.isRequired

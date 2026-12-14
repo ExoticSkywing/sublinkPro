@@ -1071,7 +1071,7 @@ func (node *Node) List() ([]Node, error) {
 const UntaggedNodeFilterValue = "__untagged__"
 
 type NodeFilter struct {
-	Search          string   // 搜索关键词（匹配节点名称或链接）
+	Search          string   // 搜索关键词（匹配节点名称、链接或落地IP）
 	Group           string   // 分组过滤
 	Source          string   // 来源过滤
 	Protocol        string   // 协议类型过滤（如 vmess, vless, trojan 等）
@@ -1386,7 +1386,13 @@ func (node *Node) ListWithFilters(filter NodeFilter) ([]Node, error) {
 			remarkLower := strings.ToLower(n.Name)
 			linkNameLower := strings.ToLower(n.LinkName)
 			linkLower := strings.ToLower(n.Link)
-			if !strings.Contains(nameLower, searchLower) && !strings.Contains(remarkLower, searchLower) && !strings.Contains(linkNameLower, searchLower) && !strings.Contains(linkLower, searchLower) && !MatchUnlockSummary(unlockSummary, "", "", searchLower) {
+			landingIPLower := strings.ToLower(n.LandingIP)
+			if !strings.Contains(nameLower, searchLower) &&
+				!strings.Contains(remarkLower, searchLower) &&
+				!strings.Contains(linkNameLower, searchLower) &&
+				!strings.Contains(linkLower, searchLower) &&
+				!strings.Contains(landingIPLower, searchLower) &&
+				!MatchUnlockSummary(unlockSummary, "", "", searchLower) {
 				return false
 			}
 		}

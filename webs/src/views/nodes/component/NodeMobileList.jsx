@@ -22,6 +22,8 @@ export default function NodeMobileList({
   tagColorMap,
   protocolMeta,
   onSelect,
+  onIPClick,
+  onCopy,
   onQuickIncludeTag,
   onQuickExcludeTag,
   onViewDetails
@@ -48,6 +50,8 @@ export default function NodeMobileList({
           tagColorMap={tagColorMap}
           protocolMeta={protocolMeta}
           onSelect={onSelect}
+          onIPClick={onIPClick}
+          onCopy={onCopy}
           onQuickIncludeTag={onQuickIncludeTag}
           onQuickExcludeTag={onQuickExcludeTag}
           onViewDetails={onViewDetails}
@@ -65,6 +69,8 @@ NodeMobileList.propTypes = {
   tagColorMap: PropTypes.object,
   protocolMeta: PropTypes.array,
   onSelect: PropTypes.func.isRequired,
+  onIPClick: PropTypes.func,
+  onCopy: PropTypes.func,
   onQuickIncludeTag: PropTypes.func,
   onQuickExcludeTag: PropTypes.func,
   onViewDetails: PropTypes.func.isRequired

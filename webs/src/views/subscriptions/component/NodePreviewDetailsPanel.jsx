@@ -25,6 +25,7 @@ import { getProtocolPresentation } from '../../../utils/protocolPresentation';
 import { getCountryDisplay } from '../../../utils/countryDisplay';
 import { getNodeDisplayName } from 'utils/nodeDisplayName';
 import PurityTierChip from 'views/nodes/component/PurityTierChip';
+import LandingIpInline from 'views/nodes/component/LandingIpInline';
 
 import CloseIcon from '@mui/icons-material/Close';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
@@ -294,27 +295,13 @@ export default function NodePreviewDetailsPanel({ open, node, tagColorMap, onClo
               <Typography variant="caption" sx={{ color: secondaryText }}>
                 {t('subscriptions.previewDetails.landingIp')}
               </Typography>
-              {node.LandingIP ? (
-                <Typography
-                  variant="body2"
-                  fontWeight={500}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onViewIP?.(node.LandingIP);
-                  }}
-                  sx={{
-                    cursor: 'pointer',
-                    color: 'primary.main',
-                    '&:hover': { textDecoration: 'underline' }
-                  }}
-                >
-                  {node.LandingIP.length > 15 ? node.LandingIP.substring(0, 15) + '...' : node.LandingIP}
-                </Typography>
-              ) : (
-                <Typography variant="body2" fontWeight={500} sx={{ color: primaryText }}>
-                  -
-                </Typography>
-              )}
+              <LandingIpInline
+                ip={node.LandingIP}
+                onIPClick={onViewIP}
+                onCopy={(ip) => copyToClipboard(ip, t('subscriptions.previewDetails.landingIp'))}
+                fontSize={12}
+                sx={{ mt: 0.25 }}
+              />
             </Grid>
           </Grid>
 

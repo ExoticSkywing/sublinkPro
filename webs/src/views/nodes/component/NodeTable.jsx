@@ -33,6 +33,7 @@ import TuneIcon from '@mui/icons-material/Tune';
 import NodeProtocolChip from './NodeProtocolChip';
 import PurityTierChip from './PurityTierChip';
 import IpAttributeChip from './IpAttributeChip';
+import LandingIpInline from './LandingIpInline';
 
 // utils
 import {
@@ -66,6 +67,7 @@ export default function NodeTable({
   onSort,
   onSpeedTest,
   onCopy,
+  onIPClick,
   onEdit,
   onDelete,
   onQuickIncludeTag,
@@ -420,7 +422,7 @@ export default function NodeTable({
               <TableCell
                 sx={{
                   width: columnWidths.country,
-                  minWidth: 60,
+                  minWidth: 136,
                   whiteSpace: 'nowrap',
                   position: 'relative',
                   bgcolor: resizing?.columnKey === 'country' ? alpha(theme.palette.primary.main, 0.08) : 'transparent',
@@ -666,16 +668,20 @@ export default function NodeTable({
                       </Typography>
                     )}
                   </TableCell>
-                  <TableCell>
+                  <TableCell sx={{ maxWidth: columnWidths.country }}>
                     {(() => {
                       const countryDisplay = getCountryDisplay(node.LinkCountry, { unknownLabel: t('common.unknown') });
                       return (
-                        <Chip
-                          label={countryDisplay.text}
-                          color={countryDisplay.isUnknown ? 'default' : 'secondary'}
-                          variant="outlined"
-                          size="small"
-                        />
+                        <Stack spacing={0.35} alignItems="flex-start" sx={{ minWidth: 0, maxWidth: '100%' }}>
+                          <Chip
+                            label={countryDisplay.text}
+                            color={countryDisplay.isUnknown ? 'default' : 'secondary'}
+                            variant="outlined"
+                            size="small"
+                            sx={{ height: 22 }}
+                          />
+                          {node.LandingIP && <LandingIpInline ip={node.LandingIP} onIPClick={onIPClick} onCopy={onCopy} fontSize={10.5} />}
+                        </Stack>
                       );
                     })()}
                   </TableCell>
@@ -896,6 +902,7 @@ NodeTable.propTypes = {
   onSort: PropTypes.func.isRequired,
   onSpeedTest: PropTypes.func.isRequired,
   onCopy: PropTypes.func.isRequired,
+  onIPClick: PropTypes.func,
   onEdit: PropTypes.func.isRequired,
   onDelete: PropTypes.func.isRequired,
   onQuickIncludeTag: PropTypes.func,

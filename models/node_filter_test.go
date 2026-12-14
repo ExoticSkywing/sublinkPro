@@ -298,3 +298,80 @@ func TestNodeFilterCompoundDelayAndSpeedStatusWithMaxDelay(t *testing.T) {
 		}
 	})
 }
+
+func TestNodeFilterSearchMatchesLandingIP(t *testing.T) {
+	setupNodeFilterTestDB(t, []Node{
+		{
+			Name:      "ca-shared-a",
+			Link:      "ss://YWVzLTEyOC1nY206cGFzcw==@10.2.0.1:8388#ca-shared-a",
+			LandingIP: "167.114.20.81",
+		},
+		{
+			Name:      "ca-shared-b",
+			Link:      "ss://YWVzLTEyOC1nY206cGFzcw==@10.2.0.2:8388#ca-shared-b",
+			LandingIP: "167.114.20.81",
+		},
+		{
+			Name:      "ca-subnet-sibling",
+			Link:      "ss://YWVzLTEyOC1nY206cGFzcw==@10.2.0.3:8388#ca-subnet-sibling",
+			LandingIP: "167.114.20.99",
+		},
+		{
+			Name:      "jp-ipv6-node",
+			Link:      "ss://YWVzLTEyOC1nY206cGFzcw==@10.2.0.4:8388#jp-ipv6-node",
+			LandingIP: "2406:DA14:1A2B::CAFE",
+		},
+		{
+			Name:      "no-landing-ip",
+			Link:      "ss://YWVzLTEyOC1nY206cGFzcw==@10.2.0.5:8388#no-landing-ip",
+			LandingIP: "",
+		},
+	})
+
+	var q Node
+
+	t.Run("exact IPv4 LandingIP finds all nodes sharing that exit IP", func(t *testing.T) {
+		got, err := q.ListWithFilters(NodeFilter{Search: "167.114.20.81"})
+		if err != nil {
+			t.Fatalf("ListWithFilters: %v", err)
+		}
+		want := []string{"ca-shared-a", "ca-shared-b"}
+		if names := nodeNamesSorted(got); !reflect.DeepEqual(names, want) {
+			t.Fatalf("got %v, want %v", names, want)
+		}
+	})
+
+	t.Run("IPv4 prefix substring matches sibling exit IPs", func(t *testing.T) {
+		got, err := q.ListWithFilters(NodeFilter{Search: "167.114.20."})
+		if err != nil {
+			t.Fatalf("ListWithFilters: %v", err)
+		}
+		want := []string{"ca-shared-a", "ca-shared-b", "ca-subnet-sibling"}
+		if names := nodeNamesSorted(got); !reflect.DeepEqual(names, want) {
+			t.Fatalf("got %v, want %v", names, want)
+		}
+	})
+
+	t.Run("IPv6 exact and substring match case-insensitively", func(t *testing.T) {
+		for _, keyword := range []string{"2406:da14:1a2b::cafe", "2406:DA14:1a2b", "cafe"} {
+			got, err := q.ListWithFilters(NodeFilter{Search: keyword})
+			if err != nil {
+				t.Fatalf("ListWithFilters(%q): %v", keyword, err)
+			}
+			want := []string{"jp-ipv6-node"}
+			if names := nodeNamesSorted(got); !reflect.DeepEqual(names, want) {
+				t.Fatalf("keyword %q got %v, want %v", keyword, names, want)
+			}
+		}
+	})
+
+	t.Run("non-matching IP returns empty", func(t *testing.T) {
+		got, err := q.ListWithFilters(NodeFilter{Search: "198.51.100.77"})
+		if err != nil {
+			t.Fatalf("ListWithFilters: %v", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("got %v, want empty", nodeNamesSorted(got))
+		}
+	})
+}

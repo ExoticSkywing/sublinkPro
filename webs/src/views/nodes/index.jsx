@@ -82,10 +82,10 @@ const DEFAULT_COLUMN_WIDTHS = {
   protocol: 92,
   group: 120,
   source: 120,
-  tags: 120,
-  country: 80,
+  tags: 112,
+  country: 148,
   delay: 130,
-  speed: 130,
+  speed: 116,
   ipFeatures: 240,
   actions: 140
 };
@@ -217,6 +217,16 @@ export default function NodeList() {
           parsed.delay = halfWidth;
           parsed.speed = halfWidth;
           delete parsed.delaySpeed;
+        }
+        // 一次性平滑升级：为「国家 / 落地IP」双行展示确保足够列宽
+        if (!parsed._countryIpV1 && (!parsed.country || parsed.country < 140)) {
+          parsed.country = DEFAULT_COLUMN_WIDTHS.country;
+          parsed._countryIpV1 = true;
+          try {
+            localStorage.setItem('nodes_columnWidths', JSON.stringify(parsed));
+          } catch {
+            // ignore storage write error
+          }
         }
         return { ...DEFAULT_COLUMN_WIDTHS, ...parsed };
       }
@@ -1490,6 +1500,11 @@ export default function NodeList() {
           tagColorMap={tagColorMap}
           protocolMeta={protocolMeta}
           onSelect={handleSelectNode}
+          onIPClick={(ip) => {
+            setSelectedIP(ip);
+            setIpDialogOpen(true);
+          }}
+          onCopy={copyToClipboard}
           onQuickIncludeTag={handleQuickIncludeTag}
           onQuickExcludeTag={handleQuickExcludeTag}
           onViewDetails={(node) => {
@@ -1514,6 +1529,10 @@ export default function NodeList() {
           onSort={handleSort}
           onSpeedTest={handleSingleSpeedTest}
           onCopy={copyToClipboard}
+          onIPClick={(ip) => {
+            setSelectedIP(ip);
+            setIpDialogOpen(true);
+          }}
           onEdit={handleEditNode}
           onDelete={handleDeleteNode}
           onQuickIncludeTag={handleQuickIncludeTag}

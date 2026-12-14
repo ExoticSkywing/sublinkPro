@@ -66,6 +66,7 @@ import { withAlpha } from 'utils/colorUtils';
 // components
 import PurityTierChip from './PurityTierChip';
 import IpAttributeChip from './IpAttributeChip';
+import LandingIpInline from './LandingIpInline';
 import {
   getNodeActionButtonSx,
   getNodeDialogPaperSx,
@@ -859,32 +860,7 @@ export default function NodeDetailsPanel({
             <Typography variant="body2" fontWeight={700} noWrap sx={{ fontSize: 12.5, lineHeight: 1.4, mt: 0.2, color: 'text.primary' }}>
               {countryDisplay.text}
             </Typography>
-            {node.LandingIP ? (
-              <Tooltip title={t('nodes.details.viewIpDetails')} arrow enterDelay={200}>
-                <Typography
-                  variant="caption"
-                  noWrap
-                  onClick={() => onIPClick && onIPClick(node.LandingIP)}
-                  sx={{
-                    display: 'block',
-                    fontSize: 10.5,
-                    fontFamily: 'monospace',
-                    fontWeight: 600,
-                    color: 'primary.main',
-                    cursor: onIPClick ? 'pointer' : 'default',
-                    lineHeight: 1.25,
-                    mt: 0.15,
-                    '&:hover': onIPClick ? { textDecoration: 'underline' } : {}
-                  }}
-                >
-                  {node.LandingIP}
-                </Typography>
-              </Tooltip>
-            ) : (
-              <Typography variant="caption" color="text.disabled" sx={{ display: 'block', fontSize: 10.5, lineHeight: 1.25, mt: 0.15 }}>
-                -
-              </Typography>
-            )}
+            <LandingIpInline ip={node.LandingIP} onIPClick={onIPClick} onCopy={onCopy} fontSize={10.5} sx={{ mt: 0.15 }} />
           </Box>
         </Box>
       </Box>

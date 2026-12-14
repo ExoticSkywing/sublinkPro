@@ -1970,7 +1970,8 @@
       },
       "sections": {
         "ownership": "节点归属与链路"
-      }
+      },
+      "copyIp": "复制落地 IP"
     },
     "rawProtocolDialog": {
       "title": "协议参数",
@@ -2338,7 +2339,7 @@
       "group": "分组",
       "source": "来源",
       "tags": "标签",
-      "country": "国家",
+      "country": "国家 / 落地IP",
       "delay": "延迟",
       "speed": "速度",
       "ipFeatures": "IP特征",
@@ -2378,7 +2379,7 @@
     "filters": {
       "group": "分组",
       "ungrouped": "未分组",
-      "searchPlaceholder": "搜索节点备注或链接",
+      "searchPlaceholder": "搜索节点备注、链接或落地IP",
       "source": "来源",
       "manualSource": "手动添加",
       "protocol": "协议",

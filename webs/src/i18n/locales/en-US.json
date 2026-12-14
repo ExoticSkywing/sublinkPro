@@ -1972,7 +1972,8 @@
       },
       "sections": {
         "ownership": "Ownership & Routing"
-      }
+      },
+      "copyIp": "Copy landing IP"
     },
     "rawProtocolDialog": {
       "title": "Protocol Parameters",
@@ -2340,7 +2341,7 @@
       "group": "Group",
       "source": "Source",
       "tags": "Tags",
-      "country": "Country",
+      "country": "Country / Landing IP",
       "delay": "Delay",
       "speed": "Speed",
       "ipFeatures": "IP Features",
@@ -2380,7 +2381,7 @@
     "filters": {
       "group": "Group",
       "ungrouped": "Ungrouped",
-      "searchPlaceholder": "Search node remark or link",
+      "searchPlaceholder": "Search node remark, link, or landing IP",
       "source": "Source",
       "manualSource": "Manual add",
       "protocol": "Protocol",
