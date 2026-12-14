@@ -24,3 +24,4 @@ export { default as NodeCard } from './NodeCard';
 export { default as NodeMobileList } from './NodeMobileList';
 export { default as NodeTable } from './NodeTable';
 export { default as PurityTierChip } from './PurityTierChip';
+export { default as IpAttributeChip } from './IpAttributeChip';

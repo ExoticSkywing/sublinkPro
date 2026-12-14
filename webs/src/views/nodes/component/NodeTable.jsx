@@ -32,6 +32,7 @@ import TuneIcon from '@mui/icons-material/Tune';
 // project imports
 import NodeProtocolChip from './NodeProtocolChip';
 import PurityTierChip from './PurityTierChip';
+import IpAttributeChip from './IpAttributeChip';
 
 // utils
 import {
@@ -723,40 +724,20 @@ export default function NodeTable({
                           ) : (
                             <>
                               <PurityTierChip node={node} hideUntested />
-                              {ipTypeDisplay.tooltip ? (
-                                <Tooltip title={ipTypeDisplay.tooltip}>
-                                  <Chip
-                                    label={ipTypeDisplay.label}
-                                    color={ipTypeDisplay.color}
-                                    variant={ipTypeDisplay.variant}
-                                    size="small"
-                                  />
-                                </Tooltip>
-                              ) : (
-                                <Chip
-                                  label={ipTypeDisplay.label}
-                                  color={ipTypeDisplay.color}
-                                  variant={ipTypeDisplay.variant}
-                                  size="small"
-                                />
-                              )}
-                              {residentialDisplay.tooltip ? (
-                                <Tooltip title={residentialDisplay.tooltip}>
-                                  <Chip
-                                    label={residentialDisplay.label}
-                                    color={residentialDisplay.color}
-                                    variant={residentialDisplay.variant}
-                                    size="small"
-                                  />
-                                </Tooltip>
-                              ) : (
-                                <Chip
-                                  label={residentialDisplay.label}
-                                  color={residentialDisplay.color}
-                                  variant={residentialDisplay.variant}
-                                  size="small"
-                                />
-                              )}
+                              <IpAttributeChip
+                                kind={ipTypeDisplay.kind}
+                                label={ipTypeDisplay.label}
+                                color={ipTypeDisplay.color}
+                                variant={ipTypeDisplay.variant}
+                                tooltip={ipTypeDisplay.tooltip}
+                              />
+                              <IpAttributeChip
+                                kind={residentialDisplay.kind}
+                                label={residentialDisplay.label}
+                                color={residentialDisplay.color}
+                                variant={residentialDisplay.variant}
+                                tooltip={residentialDisplay.tooltip}
+                              />
                               {fraudScoreDisplay.tooltip ? (
                                 <Tooltip title={fraudScoreDisplay.tooltip}>
                                   <Chip

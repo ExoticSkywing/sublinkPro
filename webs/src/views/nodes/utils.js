@@ -863,6 +863,69 @@ export const getDelayDisplay = (delay, delayStatus) => {
   return { label: `${delay}ms`, color: getDelayColor(delay), variant: 'outlined' };
 };
 
+export const IP_ATTRIBUTE_PALETTE = {
+  native: {
+    light: { color: '#0f766e', bg: 'rgba(13, 148, 136, 0.10)', border: 'rgba(13, 148, 136, 0.34)', accent: '#0d9488' },
+    dark: { color: '#2dd4bf', bg: 'rgba(45, 212, 191, 0.16)', border: 'rgba(45, 212, 191, 0.42)', accent: '#2dd4bf' }
+  },
+  broadcast: {
+    light: { color: '#b45309', bg: 'rgba(217, 119, 6, 0.10)', border: 'rgba(217, 119, 6, 0.34)', accent: '#d97706' },
+    dark: { color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.16)', border: 'rgba(251, 191, 36, 0.42)', accent: '#fbbf24' }
+  },
+  residential: {
+    light: { color: '#6d28d9', bg: 'rgba(124, 58, 237, 0.10)', border: 'rgba(124, 58, 237, 0.34)', accent: '#7c3aed' },
+    dark: { color: '#c4b5fd', bg: 'rgba(167, 139, 250, 0.18)', border: 'rgba(167, 139, 250, 0.45)', accent: '#a78bfa' }
+  },
+  datacenter: {
+    light: { color: '#0369a1', bg: 'rgba(2, 132, 199, 0.09)', border: 'rgba(2, 132, 199, 0.30)', accent: '#0284c7' },
+    dark: { color: '#38bdf8', bg: 'rgba(56, 189, 248, 0.15)', border: 'rgba(56, 189, 248, 0.38)', accent: '#38bdf8' }
+  }
+};
+
+export const getIpAttributeChipSx = (kind) => {
+  const palette = IP_ATTRIBUTE_PALETTE[kind];
+  if (!palette) return undefined;
+  return (theme) => ({
+    fontWeight: 600,
+    color: palette.light.color,
+    borderColor: palette.light.border,
+    backgroundColor: palette.light.bg,
+    '& .MuiChip-icon': {
+      color: 'inherit'
+    },
+    ...theme.applyStyles('dark', {
+      color: palette.dark.color,
+      borderColor: palette.dark.border,
+      backgroundColor: palette.dark.bg
+    })
+  });
+};
+
+export const getRiskScoreChipSx = (score) => {
+  if (typeof score !== 'number' || Number.isNaN(score) || score < 0) return undefined;
+  const tone =
+    score <= 25
+      ? {
+          light: { color: '#15803d', borderColor: 'rgba(34, 197, 94, 0.36)', backgroundColor: 'rgba(34, 197, 94, 0.10)' },
+          dark: { color: '#4ade80', borderColor: 'rgba(74, 222, 128, 0.42)', backgroundColor: 'rgba(74, 222, 128, 0.16)' }
+        }
+      : score <= 59
+        ? {
+            light: { color: '#c2410c', borderColor: 'rgba(249, 115, 22, 0.36)', backgroundColor: 'rgba(249, 115, 22, 0.10)' },
+            dark: { color: '#fb923c', borderColor: 'rgba(251, 146, 60, 0.44)', backgroundColor: 'rgba(251, 146, 60, 0.16)' }
+          }
+        : {
+            light: { color: '#b91c1c', borderColor: 'rgba(239, 68, 68, 0.38)', backgroundColor: 'rgba(239, 68, 68, 0.10)' },
+            dark: { color: '#f87171', borderColor: 'rgba(248, 113, 113, 0.46)', backgroundColor: 'rgba(248, 113, 113, 0.18)' }
+          };
+
+  return (theme) => ({
+    fontWeight: 600,
+    ...tone.light,
+    ...theme.applyStyles('dark', tone.dark)
+  });
+};
+
 export const getFraudScoreDisplay = (fraudScore, qualityStatus = QUALITY_STATUS.UNTESTED, qualityFamily = '') => {
   if (qualityStatus !== QUALITY_STATUS.SUCCESS) {
     const statusMeta = getQualityStatusMeta(qualityStatus, qualityFamily);
@@ -884,60 +947,94 @@ export const getFraudScoreDisplay = (fraudScore, qualityStatus = QUALITY_STATUS.
   const matchedLevel = getFraudScoreLevel(fraudScore);
   const levelStyles = {
     excellentPlus: {
-      sx: (theme) => [
-        {
-          color: '#6b7280',
-          borderColor: '#9ca3af',
-          backgroundColor: 'rgba(148,163,184,0.08)'
-        },
-        theme.applyStyles('dark', {
-          color: '#e5e7eb',
-          borderColor: '#94a3b8',
-          backgroundColor: 'rgba(148,163,184,0.12)'
+      accentColor: '#059669',
+      darkAccentColor: '#34d399',
+      sx: (theme) => ({
+        fontWeight: 600,
+        color: '#047857',
+        borderColor: 'rgba(5, 150, 105, 0.38)',
+        backgroundColor: 'rgba(5, 150, 105, 0.10)',
+        ...theme.applyStyles('dark', {
+          color: '#34d399',
+          borderColor: 'rgba(52, 211, 153, 0.44)',
+          backgroundColor: 'rgba(52, 211, 153, 0.16)'
         })
-      ]
+      })
     },
     excellent: {
-      sx: {
+      accentColor: '#15803d',
+      darkAccentColor: '#4ade80',
+      sx: (theme) => ({
+        fontWeight: 600,
         color: '#15803d',
-        borderColor: '#22c55e',
-        backgroundColor: 'rgba(34,197,94,0.08)'
-      }
+        borderColor: 'rgba(34, 197, 94, 0.38)',
+        backgroundColor: 'rgba(34, 197, 94, 0.09)',
+        ...theme.applyStyles('dark', {
+          color: '#4ade80',
+          borderColor: 'rgba(74, 222, 128, 0.44)',
+          backgroundColor: 'rgba(74, 222, 128, 0.16)'
+        })
+      })
     },
     good: {
-      sx: {
+      accentColor: '#a16207',
+      darkAccentColor: '#facc15',
+      sx: (theme) => ({
+        fontWeight: 600,
         color: '#a16207',
-        borderColor: '#eab308',
-        backgroundColor: 'rgba(234,179,8,0.10)'
-      }
+        borderColor: 'rgba(234, 179, 8, 0.42)',
+        backgroundColor: 'rgba(234, 179, 8, 0.11)',
+        ...theme.applyStyles('dark', {
+          color: '#facc15',
+          borderColor: 'rgba(250, 204, 21, 0.44)',
+          backgroundColor: 'rgba(250, 204, 21, 0.16)'
+        })
+      })
     },
     medium: {
-      sx: {
+      accentColor: '#c2410c',
+      darkAccentColor: '#fb923c',
+      sx: (theme) => ({
+        fontWeight: 600,
         color: '#c2410c',
-        borderColor: '#f97316',
-        backgroundColor: 'rgba(249,115,22,0.10)'
-      }
+        borderColor: 'rgba(249, 115, 22, 0.40)',
+        backgroundColor: 'rgba(249, 115, 22, 0.10)',
+        ...theme.applyStyles('dark', {
+          color: '#fb923c',
+          borderColor: 'rgba(251, 146, 60, 0.46)',
+          backgroundColor: 'rgba(251, 146, 60, 0.17)'
+        })
+      })
     },
     poor: {
-      sx: {
+      accentColor: '#b91c1c',
+      darkAccentColor: '#f87171',
+      sx: (theme) => ({
+        fontWeight: 600,
         color: '#b91c1c',
-        borderColor: '#ef4444',
-        backgroundColor: 'rgba(239,68,68,0.10)'
-      }
+        borderColor: 'rgba(239, 68, 68, 0.42)',
+        backgroundColor: 'rgba(239, 68, 68, 0.11)',
+        ...theme.applyStyles('dark', {
+          color: '#f87171',
+          borderColor: 'rgba(248, 113, 113, 0.48)',
+          backgroundColor: 'rgba(248, 113, 113, 0.18)'
+        })
+      })
     },
     veryPoor: {
-      sx: (theme) => [
-        {
-          color: '#111827',
-          borderColor: '#1f2937',
-          backgroundColor: 'rgba(15,23,42,0.08)'
-        },
-        theme.applyStyles('dark', {
-          color: '#cbd5e1',
-          borderColor: '#64748b',
-          backgroundColor: 'rgba(15,23,42,0.35)'
+      accentColor: '#991b1b',
+      darkAccentColor: '#fca5a5',
+      sx: (theme) => ({
+        fontWeight: 700,
+        color: '#991b1b',
+        borderColor: 'rgba(185, 28, 28, 0.48)',
+        backgroundColor: 'rgba(153, 27, 27, 0.12)',
+        ...theme.applyStyles('dark', {
+          color: '#fca5a5',
+          borderColor: 'rgba(248, 113, 113, 0.54)',
+          backgroundColor: 'rgba(220, 38, 38, 0.22)'
         })
-      ]
+      })
     }
   };
   const matchedStyle = levelStyles[matchedLevel.category] || levelStyles.veryPoor;
@@ -947,6 +1044,9 @@ export const getFraudScoreDisplay = (fraudScore, qualityStatus = QUALITY_STATUS.
     detailLabel: categoryLabel ? `${fraudScore} (${categoryLabel})` : `${fraudScore}`,
     color: 'default',
     variant: 'outlined',
+    category: matchedLevel.category,
+    accentColor: matchedStyle.accentColor,
+    darkAccentColor: matchedStyle.darkAccentColor,
     sx: matchedStyle.sx
   };
 };
@@ -956,15 +1056,23 @@ export const getIpTypeDisplay = (isBroadcast, qualityStatus = QUALITY_STATUS.UNT
     const statusMeta = getQualityStatusMeta(qualityStatus, qualityFamily);
     return {
       label: statusMeta.shortLabel,
+      kind: '',
       color: statusMeta.color,
       variant: statusMeta.variant,
       tooltip: statusMeta.tooltip,
       state: qualityStatus
     };
   }
-  return isBroadcast
-    ? { label: translate('nodeConditions.ipType.broadcast', 'Broadcast IP'), color: 'warning', variant: 'outlined' }
-    : { label: translate('nodeConditions.ipType.native', 'Native IP'), color: 'success', variant: 'outlined' };
+  const kind = isBroadcast ? 'broadcast' : 'native';
+  return {
+    label: isBroadcast
+      ? translate('nodeConditions.ipType.broadcast', 'Broadcast IP')
+      : translate('nodeConditions.ipType.native', 'Native IP'),
+    kind,
+    color: 'default',
+    variant: 'outlined',
+    sx: getIpAttributeChipSx(kind)
+  };
 };
 
 export const getResidentialDisplay = (isResidential, qualityStatus = QUALITY_STATUS.UNTESTED, qualityFamily = '') => {
@@ -972,15 +1080,23 @@ export const getResidentialDisplay = (isResidential, qualityStatus = QUALITY_STA
     const statusMeta = getQualityStatusMeta(qualityStatus, qualityFamily);
     return {
       label: statusMeta.shortLabel,
+      kind: '',
       color: statusMeta.color,
       variant: statusMeta.variant,
       tooltip: statusMeta.tooltip,
       state: qualityStatus
     };
   }
-  return isResidential
-    ? { label: translate('nodeConditions.residential.residential', 'Residential IP'), color: 'success', variant: 'outlined' }
-    : { label: translate('nodeConditions.residential.datacenter', 'Datacenter IP'), color: 'default', variant: 'outlined' };
+  const kind = isResidential ? 'residential' : 'datacenter';
+  return {
+    label: isResidential
+      ? translate('nodeConditions.residential.residential', 'Residential IP')
+      : translate('nodeConditions.residential.datacenter', 'Datacenter IP'),
+    kind,
+    color: 'default',
+    variant: 'outlined',
+    sx: getIpAttributeChipSx(kind)
+  };
 };
 
 export const getQualityStatusDisplay = (qualityStatus, qualityFamily) => getQualityStatusMeta(qualityStatus, qualityFamily);

@@ -15,6 +15,7 @@ import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 import MainCard from 'ui-component/cards/MainCard';
 import NodeProtocolChip from './NodeProtocolChip';
 import PurityTierChip from './PurityTierChip';
+import IpAttributeChip from './IpAttributeChip';
 
 // utils
 import {
@@ -190,12 +191,6 @@ export default function NodeCard({ node, isSelected, tagColorMap, protocolMeta, 
               return qualityStatusDisplay.tooltip ? <Tooltip title={qualityStatusDisplay.tooltip}>{mergedChip}</Tooltip> : mergedChip;
             }
 
-            const ipTypeChip = (
-              <Chip label={ipTypeDisplay.label} color={ipTypeDisplay.color} variant={ipTypeDisplay.variant} size="small" />
-            );
-            const residentialChip = (
-              <Chip label={residentialDisplay.label} color={residentialDisplay.color} variant={residentialDisplay.variant} size="small" />
-            );
             const fraudChip = (
               <Chip
                 label={
@@ -213,8 +208,20 @@ export default function NodeCard({ node, isSelected, tagColorMap, protocolMeta, 
             return (
               <>
                 <PurityTierChip node={node} hideUntested />
-                {ipTypeDisplay.tooltip ? <Tooltip title={ipTypeDisplay.tooltip}>{ipTypeChip}</Tooltip> : ipTypeChip}
-                {residentialDisplay.tooltip ? <Tooltip title={residentialDisplay.tooltip}>{residentialChip}</Tooltip> : residentialChip}
+                <IpAttributeChip
+                  kind={ipTypeDisplay.kind}
+                  label={ipTypeDisplay.label}
+                  color={ipTypeDisplay.color}
+                  variant={ipTypeDisplay.variant}
+                  tooltip={ipTypeDisplay.tooltip}
+                />
+                <IpAttributeChip
+                  kind={residentialDisplay.kind}
+                  label={residentialDisplay.label}
+                  color={residentialDisplay.color}
+                  variant={residentialDisplay.variant}
+                  tooltip={residentialDisplay.tooltip}
+                />
                 {fraudScoreDisplay.tooltip ? <Tooltip title={fraudScoreDisplay.tooltip}>{fraudChip}</Tooltip> : fraudChip}
               </>
             );

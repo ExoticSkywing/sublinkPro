@@ -54,6 +54,7 @@ import {
   getNodeUnlockSummaryDisplay,
   getQualityStatusDisplay,
   getResidentialDisplay,
+  getRiskScoreChipSx,
   getSpeedDisplay,
   parsePurityDetail,
   SCAMALYTICS_BLACKLIST_KEYS,
@@ -64,6 +65,7 @@ import { withAlpha } from 'utils/colorUtils';
 
 // components
 import PurityTierChip from './PurityTierChip';
+import IpAttributeChip from './IpAttributeChip';
 import {
   getNodeActionButtonSx,
   getNodeDialogPaperSx,
@@ -306,6 +308,43 @@ export default function NodeDetailsPanel({
   const ipAttrSubline = qualitySucceeded
     ? `${t('nodes.details.labels.fraudScore')} ${fraudScoreDisplay.detailLabel || fraudScoreDisplay.label}`
     : qualityStatusDisplay.tooltip || '-';
+  const fraudAccentColor = isDark
+    ? fraudScoreDisplay.darkAccentColor || tokens.secondaryText
+    : fraudScoreDisplay.accentColor || tokens.secondaryText;
+
+  // 顶部第 3 格「IP 属性」卡片底纹与边框语义联动
+  const ipAttrCardSx = (() => {
+    if (!qualitySucceeded) {
+      return {
+        bgcolor: tokens.nestedPanelSurface,
+        borderColor: tokens.softBorder
+      };
+    }
+    if (typeof node.FraudScore === 'number' && node.FraudScore >= 70) {
+      return {
+        bgcolor: isDark ? 'rgba(248, 113, 113, 0.13)' : 'rgba(239, 68, 68, 0.08)',
+        borderColor: isDark ? 'rgba(248, 113, 113, 0.36)' : 'rgba(239, 68, 68, 0.28)'
+      };
+    }
+    if (!node.IsBroadcast && node.IsResidential) {
+      return {
+        background: isDark
+          ? 'linear-gradient(135deg, rgba(45, 212, 191, 0.13) 0%, rgba(167, 139, 250, 0.16) 100%)'
+          : 'linear-gradient(135deg, rgba(13, 148, 136, 0.08) 0%, rgba(124, 58, 237, 0.09) 100%)',
+        borderColor: isDark ? 'rgba(167, 139, 250, 0.42)' : 'rgba(124, 58, 237, 0.28)'
+      };
+    }
+    if (!node.IsBroadcast) {
+      return {
+        bgcolor: isDark ? 'rgba(45, 212, 191, 0.12)' : 'rgba(13, 148, 136, 0.08)',
+        borderColor: isDark ? 'rgba(45, 212, 191, 0.34)' : 'rgba(13, 148, 136, 0.26)'
+      };
+    }
+    return {
+      bgcolor: isDark ? 'rgba(251, 191, 36, 0.12)' : 'rgba(217, 119, 6, 0.08)',
+      borderColor: isDark ? 'rgba(251, 191, 36, 0.34)' : 'rgba(217, 119, 6, 0.26)'
+    };
+  })();
 
   // L1 / L2 多源分卡列表（用于在桌面端自适应 1/2/3 列并排展示）
   const baseSourceCards = [];
@@ -333,28 +372,24 @@ export default function NodeDetailsPanel({
                   size="small"
                   variant="outlined"
                   label={t('nodes.purity.sources.fraudScore', { score: purityDetail.ippure.fraudScore })}
-                  sx={{ height: 20, fontSize: 10.5 }}
+                  sx={[getFraudScoreDisplay(purityDetail.ippure.fraudScore, 'success').sx, { height: 20, fontSize: 10.5 }]}
                 />
               )}
             </Stack>
             <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
-              <Chip
-                size="small"
-                variant="outlined"
-                color={purityDetail.ippure.isResidential ? 'success' : 'default'}
+              <IpAttributeChip
+                kind={purityDetail.ippure.isResidential ? 'residential' : 'datacenter'}
                 label={
                   purityDetail.ippure.isResidential
                     ? t('nodeConditions.residential.residential')
                     : t('nodeConditions.residential.datacenter')
                 }
-                sx={{ height: 20, fontSize: 10.5 }}
+                compact
               />
-              <Chip
-                size="small"
-                variant="outlined"
-                color={purityDetail.ippure.isBroadcast ? 'warning' : 'success'}
+              <IpAttributeChip
+                kind={purityDetail.ippure.isBroadcast ? 'broadcast' : 'native'}
                 label={purityDetail.ippure.isBroadcast ? t('nodeConditions.ipType.broadcast') : t('nodeConditions.ipType.native')}
-                sx={{ height: 20, fontSize: 10.5 }}
+                compact
               />
             </Stack>
           </Stack>
@@ -388,7 +423,7 @@ export default function NodeDetailsPanel({
                   size="small"
                   variant="outlined"
                   label={t('nodes.purity.sources.riskScore', { score: purityDetail.ipquery.riskScore })}
-                  sx={{ height: 20, fontSize: 10.5 }}
+                  sx={[getRiskScoreChipSx(purityDetail.ipquery.riskScore), { height: 20, fontSize: 10.5 }]}
                 />
               )}
             </Stack>
@@ -463,7 +498,7 @@ export default function NodeDetailsPanel({
                   size="small"
                   variant="outlined"
                   label={t('nodes.purity.sources.riskScore', { score: purityDetail.proxycheck.risk })}
-                  sx={{ height: 20, fontSize: 10.5 }}
+                  sx={[getRiskScoreChipSx(purityDetail.proxycheck.risk), { height: 20, fontSize: 10.5 }]}
                 />
               )}
             </Stack>
@@ -719,38 +754,90 @@ export default function NodeDetailsPanel({
           <Tooltip title={`${ipAttrHeadline} · ${ipAttrSubline}`} arrow enterDelay={250}>
             <Box
               sx={{
-                px: 1.25,
+                px: 1.15,
                 py: 0.85,
                 borderRadius: 2,
-                bgcolor: tokens.nestedPanelSurface,
                 border: '1px solid',
-                borderColor: tokens.softBorder,
-                minWidth: 0
+                minWidth: 0,
+                ...ipAttrCardSx
               }}
             >
               <Typography variant="caption" color="text.secondary" fontWeight={600} sx={{ fontSize: 10.5, display: 'block' }}>
                 {t('nodes.details.metrics.ipAttr')}
               </Typography>
-              <Typography
-                variant="body2"
-                fontWeight={700}
-                noWrap
-                sx={{
-                  fontSize: 12.5,
-                  lineHeight: 1.4,
-                  mt: 0.2,
-                  color: qualitySucceeded ? 'text.primary' : 'text.secondary'
-                }}
-              >
-                {ipAttrHeadline}
-              </Typography>
-              <Typography
-                variant="caption"
-                noWrap
-                sx={{ color: 'text.secondary', display: 'block', fontSize: 10.5, lineHeight: 1.25, mt: 0.15 }}
-              >
-                {ipAttrSubline}
-              </Typography>
+              {qualitySucceeded ? (
+                <>
+                  <Stack direction="row" spacing={0.45} flexWrap="wrap" useFlexGap sx={{ mt: 0.35 }}>
+                    <IpAttributeChip
+                      kind={ipTypeDisplay.kind}
+                      label={ipTypeDisplay.label}
+                      compact
+                      sx={{
+                        height: 19,
+                        fontSize: 10,
+                        '& .MuiChip-icon': { ml: 0.45, mr: -0.4 },
+                        '& .MuiChip-label': { px: 0.55 }
+                      }}
+                    />
+                    <IpAttributeChip
+                      kind={residentialDisplay.kind}
+                      label={residentialDisplay.label}
+                      compact
+                      sx={{
+                        height: 19,
+                        fontSize: 10,
+                        '& .MuiChip-icon': { ml: 0.45, mr: -0.4 },
+                        '& .MuiChip-label': { px: 0.55 }
+                      }}
+                    />
+                  </Stack>
+                  <Stack direction="row" alignItems="center" spacing={0.55} sx={{ mt: 0.4, minWidth: 0 }}>
+                    <Box
+                      component="span"
+                      sx={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: '50%',
+                        bgcolor: fraudAccentColor,
+                        boxShadow: `0 0 0 2px ${withAlpha(fraudAccentColor, isDark ? 0.25 : 0.16)}`,
+                        flexShrink: 0
+                      }}
+                    />
+                    <Typography
+                      variant="caption"
+                      noWrap
+                      sx={{
+                        color: fraudAccentColor,
+                        fontWeight: 700,
+                        display: 'block',
+                        fontSize: 10.5,
+                        lineHeight: 1.25
+                      }}
+                    >
+                      {ipAttrSubline}
+                    </Typography>
+                  </Stack>
+                </>
+              ) : (
+                <>
+                  <Box sx={{ mt: 0.35 }}>
+                    <Chip
+                      label={qualityStatusDisplay.label}
+                      color={qualityStatusDisplay.color}
+                      variant={qualityStatusDisplay.variant}
+                      size="small"
+                      sx={{ height: 19, fontSize: 10 }}
+                    />
+                  </Box>
+                  <Typography
+                    variant="caption"
+                    noWrap
+                    sx={{ color: 'text.secondary', display: 'block', fontSize: 10, lineHeight: 1.25, mt: 0.35 }}
+                  >
+                    {ipAttrSubline}
+                  </Typography>
+                </>
+              )}
             </Box>
           </Tooltip>
 
@@ -969,7 +1056,7 @@ export default function NodeDetailsPanel({
                             size="small"
                             variant="outlined"
                             label={t('nodes.purity.sources.fraudScore', { score: scamalyticsData.score })}
-                            sx={{ height: 20, fontSize: 10.5 }}
+                            sx={[getFraudScoreDisplay(scamalyticsData.score, 'success').sx, { height: 20, fontSize: 10.5 }]}
                           />
                         )}
                         {typeof scamalyticsData.residentialProxyScore === 'number' && scamalyticsData.residentialProxyScore > 0 && (
