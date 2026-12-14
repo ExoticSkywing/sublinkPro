@@ -11,15 +11,14 @@ import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Chip from '@mui/material/Chip';
 import CircularProgress from '@mui/material/CircularProgress';
+import Dialog from '@mui/material/Dialog';
 import Divider from '@mui/material/Divider';
-
 import Drawer from '@mui/material/Drawer';
 import IconButton from '@mui/material/IconButton';
-import List from '@mui/material/List';
-import ListItem from '@mui/material/ListItem';
 import Stack from '@mui/material/Stack';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
+import Zoom from '@mui/material/Zoom';
 
 // icons
 import CloseIcon from '@mui/icons-material/Close';
@@ -27,11 +26,8 @@ import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import DeleteIcon from '@mui/icons-material/Delete';
 import EditIcon from '@mui/icons-material/Edit';
 import TuneIcon from '@mui/icons-material/Tune';
-import AccessTimeIcon from '@mui/icons-material/AccessTime';
-import PublicIcon from '@mui/icons-material/Public';
 import FolderIcon from '@mui/icons-material/Folder';
 import SourceIcon from '@mui/icons-material/Source';
-import LinkIcon from '@mui/icons-material/Link';
 import RouterIcon from '@mui/icons-material/Router';
 import FilterVintageIcon from '@mui/icons-material/FilterVintage';
 import VpnLockIcon from '@mui/icons-material/VpnLock';
@@ -42,10 +38,6 @@ import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
 import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline';
 import TravelExploreIcon from '@mui/icons-material/TravelExplore';
 
-// dialog
-import Dialog from '@mui/material/Dialog';
-
-import Zoom from '@mui/material/Zoom';
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 
 // api
@@ -89,11 +81,11 @@ const getProtocolInfo = (link, protocolMeta) => {
   const presentation = resolveProtocolPresentationFromLink(link, protocolMeta);
 
   if (!link) {
-    return { name: presentation.label, color: presentation.color, icon: <FilterVintageIcon /> };
+    return { name: presentation.label, color: presentation.color, icon: <FilterVintageIcon fontSize="small" /> };
   }
 
   if (!presentation.value) {
-    return { name: presentation.label, color: presentation.color, icon: <VpnLockIcon /> };
+    return { name: presentation.label, color: presentation.color, icon: <VpnLockIcon fontSize="small" /> };
   }
 
   return {
@@ -104,74 +96,36 @@ const getProtocolInfo = (link, protocolMeta) => {
 };
 
 /**
- * 列表项组件 - 完全自定义布局，避免 MUI ListItemText 的 HTML 嵌套问题
+ * 紧凑键值对单元（用于信息网格）
  */
-const DetailItem = ({ icon, label, value, isLink, onClick, secondary, noBorder }) => (
-  <ListItem
-    disablePadding
-    sx={{
-      py: 1.5,
-      borderBottom: noBorder ? 'none' : '1px dashed',
-      borderColor: 'divider',
-      display: 'block' // 确保根元素不是 flex，以便内部 stack 能够控制
-    }}
-  >
-    <Stack direction="row" alignItems="flex-start" spacing={2} width="100%">
-      <Avatar
-        sx={{
-          width: 36,
-          height: 36,
-          bgcolor: (theme) => alpha(theme.palette.primary.main, 0.08),
-          color: 'primary.main',
-          borderRadius: 2,
-          mt: 0.5 // 对齐微调
-        }}
-      >
-        {icon}
-      </Avatar>
-      <Box sx={{ flex: 1, minWidth: 0 }}>
-        <Typography variant="caption" color="text.secondary" display="block" mb={0.2}>
-          {label}
-        </Typography>
-        <Box>
-          {' '}
-          {/* 使用 Box 包裹内容，避免 Typography 嵌套问题 */}
-          {value ? (
-            <Typography
-              variant="body2"
-              color={isLink ? 'primary' : 'text.primary'}
-              fontWeight={500}
-              sx={{
-                wordBreak: 'break-all',
-                cursor: onClick ? 'pointer' : 'default',
-                lineHeight: 1.5,
-                '&:hover': onClick ? { textDecoration: 'underline' } : {}
-              }}
-              onClick={onClick}
-              component={isLink ? 'span' : 'p'} // 显式指定 component
-            >
-              {value}
-            </Typography>
-          ) : (
-            <Typography variant="body2" color="text.disabled">
-              -
-            </Typography>
-          )}
-        </Box>
-        {secondary && (
-          <Box mt={0.5}>
-            <Typography variant="caption" color="text.secondary" display="block">
-              {secondary}
-            </Typography>
-          </Box>
-        )}
-      </Box>
-    </Stack>
-  </ListItem>
+const CompactMetaField = ({ label, value }) => (
+  <Box sx={{ minWidth: 0 }}>
+    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', fontSize: 10.5, lineHeight: 1.3 }}>
+      {label}
+    </Typography>
+    <Typography
+      variant="body2"
+      sx={{
+        fontSize: 12,
+        fontWeight: 500,
+        color: value ? 'text.primary' : 'text.disabled',
+        wordBreak: 'break-word',
+        lineHeight: 1.4,
+        mt: 0.15
+      }}
+    >
+      {value || '-'}
+    </Typography>
+  </Box>
 );
 
+CompactMetaField.propTypes = {
+  label: PropTypes.string.isRequired,
+  value: PropTypes.node
+};
+
 /**
- * 节点详情面板组件
+ * 节点详情面板组件（紧凑高密度仪表盘布局）
  */
 export default function NodeDetailsPanel({
   open,
@@ -338,21 +292,215 @@ export default function NodeDetailsPanel({
   const nameModeHint = usesRemarkName && node.LinkName ? t('nodes.details.nameHints.original', { name: node.LinkName }) : '';
   const remarkHint =
     !usesRemarkName && node.Name && node.Name !== effectiveName ? t('nodes.details.nameHints.remark', { name: node.Name }) : '';
+  const sourceLabel = node.Source === 'manual' ? t('nodes.details.values.manualAdd') : node.Source || '';
+  const tagList = node.Tags
+    ? node.Tags.split(',')
+        .map((tag) => tag.trim())
+        .filter(Boolean)
+    : [];
 
   const delayStyles = getNodeStatusMetricSx(tokens, delayDisplay.color);
   const speedStyles = getNodeStatusMetricSx(tokens, speedDisplay.color);
+  const qualitySucceeded = node.QualityStatus === 'success';
+  const ipAttrHeadline = qualitySucceeded ? `${ipTypeDisplay.label} · ${residentialDisplay.label}` : qualityStatusDisplay.label;
+  const ipAttrSubline = qualitySucceeded
+    ? `${t('nodes.details.labels.fraudScore')} ${fraudScoreDisplay.detailLabel || fraudScoreDisplay.label}`
+    : qualityStatusDisplay.tooltip || '-';
+
+  // L1 / L2 多源分卡列表（用于在桌面端自适应 1/2/3 列并排展示）
+  const baseSourceCards = [];
+  if (purityDetail?.ippure) {
+    baseSourceCards.push({
+      key: 'ippure',
+      content: (
+        <Box
+          sx={{
+            p: 1.1,
+            borderRadius: 1.75,
+            bgcolor: tokens.nestedPanelSurface,
+            border: '1px solid',
+            borderColor: tokens.softBorder,
+            height: '100%'
+          }}
+        >
+          <Stack spacing={0.7}>
+            <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={0.5}>
+              <Typography variant="caption" fontWeight={700} color="text.primary">
+                IPPure
+              </Typography>
+              {typeof purityDetail.ippure.fraudScore === 'number' && (
+                <Chip
+                  size="small"
+                  variant="outlined"
+                  label={t('nodes.purity.sources.fraudScore', { score: purityDetail.ippure.fraudScore })}
+                  sx={{ height: 20, fontSize: 10.5 }}
+                />
+              )}
+            </Stack>
+            <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
+              <Chip
+                size="small"
+                variant="outlined"
+                color={purityDetail.ippure.isResidential ? 'success' : 'default'}
+                label={
+                  purityDetail.ippure.isResidential
+                    ? t('nodeConditions.residential.residential')
+                    : t('nodeConditions.residential.datacenter')
+                }
+                sx={{ height: 20, fontSize: 10.5 }}
+              />
+              <Chip
+                size="small"
+                variant="outlined"
+                color={purityDetail.ippure.isBroadcast ? 'warning' : 'success'}
+                label={purityDetail.ippure.isBroadcast ? t('nodeConditions.ipType.broadcast') : t('nodeConditions.ipType.native')}
+                sx={{ height: 20, fontSize: 10.5 }}
+              />
+            </Stack>
+          </Stack>
+        </Box>
+      )
+    });
+  }
+
+  if (purityDetail?.ipquery) {
+    const ipqOrgText = [purityDetail.ipquery.isp, purityDetail.ipquery.org, purityDetail.ipquery.asn].filter(Boolean).join(' · ');
+    baseSourceCards.push({
+      key: 'ipquery',
+      content: (
+        <Box
+          sx={{
+            p: 1.1,
+            borderRadius: 1.75,
+            bgcolor: tokens.nestedPanelSurface,
+            border: '1px solid',
+            borderColor: tokens.softBorder,
+            height: '100%'
+          }}
+        >
+          <Stack spacing={0.7}>
+            <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={0.5}>
+              <Typography variant="caption" fontWeight={700} color="text.primary">
+                ipquery.io
+              </Typography>
+              {typeof purityDetail.ipquery.riskScore === 'number' && (
+                <Chip
+                  size="small"
+                  variant="outlined"
+                  label={t('nodes.purity.sources.riskScore', { score: purityDetail.ipquery.riskScore })}
+                  sx={{ height: 20, fontSize: 10.5 }}
+                />
+              )}
+            </Stack>
+            <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
+              {ipqueryRiskFlags.length > 0 ? (
+                ipqueryRiskFlags.map((flag) => (
+                  <Chip
+                    key={`ipq-${flag.key}`}
+                    size="small"
+                    variant="outlined"
+                    color={flag.severity}
+                    label={flag.label}
+                    sx={{ height: 20, fontSize: 10.5 }}
+                  />
+                ))
+              ) : (
+                <Chip
+                  size="small"
+                  variant="outlined"
+                  color="success"
+                  label={t('nodes.purity.sources.noRiskFlags')}
+                  sx={{ height: 20, fontSize: 10.5 }}
+                />
+              )}
+            </Stack>
+            {ipqOrgText && (
+              <Tooltip title={ipqOrgText} arrow enterDelay={250}>
+                <Typography
+                  variant="caption"
+                  color="text.secondary"
+                  sx={{
+                    fontSize: 10.5,
+                    lineHeight: 1.35,
+                    display: '-webkit-box',
+                    WebkitLineClamp: 2,
+                    WebkitBoxOrient: 'vertical',
+                    overflow: 'hidden',
+                    wordBreak: 'break-word'
+                  }}
+                >
+                  {ipqOrgText}
+                </Typography>
+              </Tooltip>
+            )}
+          </Stack>
+        </Box>
+      )
+    });
+  }
+
+  if (purityDetail?.proxycheck) {
+    baseSourceCards.push({
+      key: 'proxycheck',
+      content: (
+        <Box
+          sx={{
+            p: 1.1,
+            borderRadius: 1.75,
+            bgcolor: tokens.nestedPanelSurface,
+            border: '1px solid',
+            borderColor: tokens.softBorder,
+            height: '100%'
+          }}
+        >
+          <Stack spacing={0.7}>
+            <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={0.5}>
+              <Typography variant="caption" fontWeight={700} color="text.primary">
+                ProxyCheck.io
+              </Typography>
+              {typeof purityDetail.proxycheck.risk === 'number' && (
+                <Chip
+                  size="small"
+                  variant="outlined"
+                  label={t('nodes.purity.sources.riskScore', { score: purityDetail.proxycheck.risk })}
+                  sx={{ height: 20, fontSize: 10.5 }}
+                />
+              )}
+            </Stack>
+            <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
+              <Chip
+                size="small"
+                variant="outlined"
+                color={purityDetail.proxycheck.isProxy ? 'error' : 'success'}
+                label={purityDetail.proxycheck.isProxy ? t('nodes.purity.sources.proxyDetected') : t('nodes.purity.sources.proxyClean')}
+                sx={{ height: 20, fontSize: 10.5 }}
+              />
+              {purityDetail.proxycheck.type && (
+                <Chip size="small" variant="outlined" label={purityDetail.proxycheck.type} sx={{ height: 20, fontSize: 10.5 }} />
+              )}
+            </Stack>
+            {purityDetail.proxycheck.provider && (
+              <Typography variant="caption" color="text.secondary" sx={{ fontSize: 10.5, lineHeight: 1.35, wordBreak: 'break-word' }}>
+                {t('nodes.purity.sources.provider', { provider: purityDetail.proxycheck.provider })}
+              </Typography>
+            )}
+          </Stack>
+        </Box>
+      )
+    });
+  }
 
   // Common content to be reused in both Dialog and Drawer
   const NodeContent = (
     <>
-      {/* 顶部区域 */}
+      {/* 顶部紧凑单行 Header + 4格单行核心指标条 */}
       <Box
         sx={{
           position: 'relative',
           bgcolor: tokens.mutedPanelSurface,
-          pb: 3,
-          pt: isMobile ? 2 : 3,
-          px: 3,
+          pt: isMobile ? 1.25 : 1.75,
+          pb: 1.5,
+          px: isMobile ? 2 : 2.5,
           borderBottom: '1px solid',
           borderColor: tokens.panelBorder,
           flexShrink: 0,
@@ -367,303 +515,312 @@ export default function NodeDetailsPanel({
           }
         }}
       >
-        {/* 关闭按钮 (Only needed if not using DialogTitle/Actions standard close in mobile or custom layout) */}
-        {!isMobile && (
-          <IconButton
-            onClick={onClose}
-            sx={{ position: 'absolute', right: 16, top: 16, ...getNodeIconButtonSx(theme, tokens, tokens.palette.text.secondary) }}
-          >
-            <CloseIcon />
-          </IconButton>
-        )}
-
-        {/* Mobile Swipe Indicator (Optional visual cue) */}
         {isMobile && (
           <Box
             sx={{
-              width: 40,
+              width: 36,
               height: 4,
               bgcolor: 'divider',
               borderRadius: 2,
               mx: 'auto',
-              mb: 2,
+              mb: 1,
               opacity: 0.6
             }}
           />
         )}
 
-        {/* 协议与名称核心展示 */}
-        <Box sx={{ textAlign: 'center' }}>
-          <Box sx={{ position: 'relative', display: 'inline-block', mb: 2 }}>
-            <Avatar
-              sx={{
-                width: 80,
-                height: 80,
-                bgcolor: protocolInfo.color,
-                color: theme.palette.common.white,
-                fontSize: 36,
-                fontWeight: 'bold',
-                boxShadow: `0 8px 24px ${alpha(protocolInfo.color, 0.25)}`,
-                border: `4px solid ${tokens.dialogSurface}`
-              }}
-            >
-              {protocolInfo.icon}
-            </Avatar>
-            <Chip
-              icon={<RouterIcon sx={{ fontSize: '12px !important', color: 'inherit !important' }} />}
-              label={protocolInfo.name}
-              size="small"
-              sx={{
-                position: 'absolute',
-                bottom: -10,
-                left: '50%',
-                transform: 'translateX(-50%)',
-                bgcolor: tokens.elevatedSurface,
-                color: protocolInfo.color,
-                fontWeight: 700,
-                fontSize: 11,
-                height: 22,
-                boxShadow: theme.shadows[2],
-                border: '1px solid',
-                borderColor: alpha(protocolInfo.color, 0.2),
-                maxWidth: 'none',
-                '& .MuiChip-label': {
-                  px: 1,
-                  display: 'block',
-                  whiteSpace: 'nowrap',
-                  overflow: 'visible'
-                }
-              }}
-            />
+        {/* 单行横向 Header */}
+        <Stack direction="row" alignItems="flex-start" spacing={1.5}>
+          <Avatar
+            variant="rounded"
+            sx={{
+              width: 42,
+              height: 42,
+              borderRadius: 2,
+              bgcolor: protocolInfo.color,
+              color: theme.palette.common.white,
+              fontSize: 20,
+              fontWeight: 700,
+              flexShrink: 0,
+              boxShadow: `0 4px 12px ${alpha(protocolInfo.color, isDark ? 0.34 : 0.24)}`
+            }}
+          >
+            {protocolInfo.icon}
+          </Avatar>
+
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Tooltip title={effectiveName || ''} arrow enterDelay={300}>
+              <Typography
+                variant="subtitle1"
+                fontWeight={700}
+                sx={{
+                  fontSize: isMobile ? 15 : 16,
+                  lineHeight: 1.25,
+                  wordBreak: 'break-word',
+                  display: '-webkit-box',
+                  WebkitLineClamp: 2,
+                  WebkitBoxOrient: 'vertical',
+                  overflow: 'hidden',
+                  pr: 1
+                }}
+              >
+                {effectiveName}
+              </Typography>
+            </Tooltip>
+
+            <Stack direction="row" alignItems="center" spacing={0.6} flexWrap="wrap" useFlexGap sx={{ mt: 0.5 }}>
+              <Chip
+                label={protocolInfo.name}
+                size="small"
+                sx={{
+                  height: 20,
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                  bgcolor: withAlpha(protocolInfo.color, isDark ? 0.2 : 0.12),
+                  color: protocolInfo.color,
+                  border: '1px solid',
+                  borderColor: withAlpha(protocolInfo.color, isDark ? 0.36 : 0.24),
+                  '& .MuiChip-label': { px: 0.85 }
+                }}
+              />
+              <PurityTierChip node={node} compact />
+              {node.Group && (
+                <Chip
+                  label={node.Group}
+                  size="small"
+                  variant="outlined"
+                  sx={{
+                    height: 20,
+                    fontSize: 10.5,
+                    color: 'text.secondary',
+                    borderColor: tokens.softBorder,
+                    '& .MuiChip-label': { px: 0.8 }
+                  }}
+                />
+              )}
+              {sourceLabel && (
+                <Chip
+                  label={sourceLabel}
+                  size="small"
+                  variant="outlined"
+                  sx={{
+                    height: 20,
+                    fontSize: 10.5,
+                    color: 'text.secondary',
+                    borderColor: tokens.softBorder,
+                    '& .MuiChip-label': { px: 0.8 }
+                  }}
+                />
+              )}
+              <Typography variant="caption" sx={{ color: tokens.secondaryText, fontSize: 11, lineHeight: 1.3 }}>
+                {usesRemarkName ? t('nodes.details.currentRemarkName') : t('nodes.details.currentOriginalName')}
+                {nameModeHint || remarkHint}
+              </Typography>
+            </Stack>
           </Box>
 
-          <Typography variant="h5" fontWeight="800" sx={{ mt: 2, mb: 0.5, lineHeight: 1.3, wordBreak: 'break-word' }}>
-            {effectiveName}
-          </Typography>
+          <IconButton
+            size="small"
+            onClick={onClose}
+            sx={{
+              width: 32,
+              height: 32,
+              borderRadius: 1.75,
+              flexShrink: 0,
+              ...getNodeIconButtonSx(theme, tokens, tokens.palette.text.secondary)
+            }}
+          >
+            <CloseIcon fontSize="small" />
+          </IconButton>
+        </Stack>
 
-          <Typography variant="caption" sx={{ color: tokens.secondaryText, display: 'block', mb: 0.75 }}>
-            {usesRemarkName ? t('nodes.details.currentRemarkName') : t('nodes.details.currentOriginalName')}
-            {nameModeHint || remarkHint}
-          </Typography>
-
-          {node.Group && (
-            <Chip
-              label={node.Group}
-              size="small"
-              variant="outlined"
-              sx={{
-                color: 'text.secondary',
-                borderColor: tokens.softBorder,
-                height: 20,
-                fontSize: 11,
-                fontWeight: 500
-              }}
-            />
-          )}
-
-          {/* 性能指标卡片 */}
-          <Stack direction="row" spacing={2} sx={{ mt: 3 }}>
+        {/* 4 格单行核心指标条（移动端 2x2，桌面端 1x4） */}
+        <Box
+          sx={{
+            mt: 1.5,
+            display: 'grid',
+            gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(4, minmax(0, 1fr))' },
+            gap: 1
+          }}
+        >
+          {/* 1. 延迟 */}
+          <Tooltip title={node.LatencyCheckAt ? `${t('nodes.details.metrics.delay')}: ${node.LatencyCheckAt}` : ''} arrow enterDelay={250}>
             <Box
               sx={{
-                flex: 1,
-                p: 1.5,
-                borderRadius: 4,
+                px: 1.25,
+                py: 0.85,
+                borderRadius: 2,
                 bgcolor: delayStyles.bg,
                 border: '1px solid',
                 borderColor: delayStyles.border,
-                textAlign: 'center',
-                position: 'relative',
-                overflow: 'hidden'
+                minWidth: 0
               }}
             >
-              <Typography variant="caption" fontWeight={600} sx={{ color: delayStyles.color, opacity: 0.9, display: 'block', mb: 0.5 }}>
+              <Typography
+                variant="caption"
+                fontWeight={600}
+                sx={{ color: delayStyles.color, opacity: 0.88, fontSize: 10.5, display: 'block' }}
+              >
                 {t('nodes.details.metrics.delay')}
               </Typography>
-              <Typography variant="h5" fontWeight="800" sx={{ color: delayStyles.color }}>
+              <Typography variant="subtitle1" fontWeight={800} sx={{ color: delayStyles.color, fontSize: 16, lineHeight: 1.25, mt: 0.1 }}>
                 {node.DelayTime > 0 ? node.DelayTime : '-'}
-                <Typography component="span" variant="caption" sx={{ ml: 0.5, opacity: 0.8 }}>
+                <Typography component="span" variant="caption" sx={{ ml: 0.35, opacity: 0.8, fontSize: 10.5 }}>
                   ms
                 </Typography>
               </Typography>
-              {node.LatencyCheckAt && (
-                <Typography variant="caption" sx={{ color: 'text.secondary', opacity: 0.7, display: 'block', mt: 0.5, fontSize: 10 }}>
-                  {node.LatencyCheckAt}
-                </Typography>
-              )}
+              <Typography
+                variant="caption"
+                noWrap
+                sx={{ color: 'text.secondary', opacity: 0.78, display: 'block', fontSize: 10, lineHeight: 1.25, mt: 0.15 }}
+              >
+                {node.LatencyCheckAt || '-'}
+              </Typography>
             </Box>
+          </Tooltip>
 
+          {/* 2. 速度 */}
+          <Tooltip title={node.SpeedCheckAt ? `${t('nodes.details.metrics.speed')}: ${node.SpeedCheckAt}` : ''} arrow enterDelay={250}>
             <Box
               sx={{
-                flex: 1,
-                p: 1.5,
-                borderRadius: 4,
+                px: 1.25,
+                py: 0.85,
+                borderRadius: 2,
                 bgcolor: speedStyles.bg,
                 border: '1px solid',
                 borderColor: speedStyles.border,
-                textAlign: 'center',
-                position: 'relative',
-                overflow: 'hidden'
+                minWidth: 0
               }}
             >
-              <Typography variant="caption" fontWeight={600} sx={{ color: speedStyles.color, opacity: 0.9, display: 'block', mb: 0.5 }}>
+              <Typography
+                variant="caption"
+                fontWeight={600}
+                sx={{ color: speedStyles.color, opacity: 0.88, fontSize: 10.5, display: 'block' }}
+              >
                 {t('nodes.details.metrics.speed')}
               </Typography>
-              <Typography variant="h5" fontWeight="800" sx={{ color: speedStyles.color }}>
+              <Typography variant="subtitle1" fontWeight={800} sx={{ color: speedStyles.color, fontSize: 16, lineHeight: 1.25, mt: 0.1 }}>
                 {node.Speed > 0 ? node.Speed.toFixed(1) : '-'}
-                <Typography component="span" variant="caption" sx={{ ml: 0.5, opacity: 0.8 }}>
+                <Typography component="span" variant="caption" sx={{ ml: 0.35, opacity: 0.8, fontSize: 10.5 }}>
                   MB/s
                 </Typography>
               </Typography>
-              {node.SpeedCheckAt && (
-                <Typography variant="caption" sx={{ color: 'text.secondary', opacity: 0.7, display: 'block', mt: 0.5, fontSize: 10 }}>
-                  {node.SpeedCheckAt}
-                </Typography>
-              )}
+              <Typography
+                variant="caption"
+                noWrap
+                sx={{ color: 'text.secondary', opacity: 0.78, display: 'block', fontSize: 10, lineHeight: 1.25, mt: 0.15 }}
+              >
+                {node.SpeedCheckAt || '-'}
+              </Typography>
             </Box>
-          </Stack>
+          </Tooltip>
+
+          {/* 3. IP 属性 + 欺诈分 */}
+          <Tooltip title={`${ipAttrHeadline} · ${ipAttrSubline}`} arrow enterDelay={250}>
+            <Box
+              sx={{
+                px: 1.25,
+                py: 0.85,
+                borderRadius: 2,
+                bgcolor: tokens.nestedPanelSurface,
+                border: '1px solid',
+                borderColor: tokens.softBorder,
+                minWidth: 0
+              }}
+            >
+              <Typography variant="caption" color="text.secondary" fontWeight={600} sx={{ fontSize: 10.5, display: 'block' }}>
+                {t('nodes.details.metrics.ipAttr')}
+              </Typography>
+              <Typography
+                variant="body2"
+                fontWeight={700}
+                noWrap
+                sx={{
+                  fontSize: 12.5,
+                  lineHeight: 1.4,
+                  mt: 0.2,
+                  color: qualitySucceeded ? 'text.primary' : 'text.secondary'
+                }}
+              >
+                {ipAttrHeadline}
+              </Typography>
+              <Typography
+                variant="caption"
+                noWrap
+                sx={{ color: 'text.secondary', display: 'block', fontSize: 10.5, lineHeight: 1.25, mt: 0.15 }}
+              >
+                {ipAttrSubline}
+              </Typography>
+            </Box>
+          </Tooltip>
+
+          {/* 4. 落地 IP & 地区 */}
+          <Box
+            sx={{
+              px: 1.25,
+              py: 0.85,
+              borderRadius: 2,
+              bgcolor: tokens.nestedPanelSurface,
+              border: '1px solid',
+              borderColor: tokens.softBorder,
+              minWidth: 0
+            }}
+          >
+            <Typography variant="caption" color="text.secondary" fontWeight={600} sx={{ fontSize: 10.5, display: 'block' }}>
+              {t('nodes.details.metrics.landing')}
+            </Typography>
+            <Typography variant="body2" fontWeight={700} noWrap sx={{ fontSize: 12.5, lineHeight: 1.4, mt: 0.2, color: 'text.primary' }}>
+              {countryDisplay.text}
+            </Typography>
+            {node.LandingIP ? (
+              <Tooltip title={t('nodes.details.viewIpDetails')} arrow enterDelay={200}>
+                <Typography
+                  variant="caption"
+                  noWrap
+                  onClick={() => onIPClick && onIPClick(node.LandingIP)}
+                  sx={{
+                    display: 'block',
+                    fontSize: 10.5,
+                    fontFamily: 'monospace',
+                    fontWeight: 600,
+                    color: 'primary.main',
+                    cursor: onIPClick ? 'pointer' : 'default',
+                    lineHeight: 1.25,
+                    mt: 0.15,
+                    '&:hover': onIPClick ? { textDecoration: 'underline' } : {}
+                  }}
+                >
+                  {node.LandingIP}
+                </Typography>
+              </Tooltip>
+            ) : (
+              <Typography variant="caption" color="text.disabled" sx={{ display: 'block', fontSize: 10.5, lineHeight: 1.25, mt: 0.15 }}>
+                -
+              </Typography>
+            )}
+          </Box>
         </Box>
       </Box>
 
-      {/* 滚动详情区域 */}
-      <Box sx={{ flex: 1, overflowY: 'auto', px: 3, py: 2, bgcolor: tokens.dialogSurface }}>
-        <List disablePadding sx={{ mb: 3 }}>
-          <ListItem disablePadding sx={{ py: 1.5, borderBottom: '1px dashed', borderColor: 'divider', display: 'block' }}>
-            <Stack direction="row" alignItems="flex-start" spacing={2} width="100%">
-              <Box
-                sx={{
-                  minWidth: 36,
-                  height: 36,
-                  borderRadius: 12,
-                  bgcolor: (theme) => alpha(theme.palette.primary.main, 0.1),
-                  color: 'primary.main',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  mt: 0.5
-                }}
-              >
-                <RouterIcon fontSize="small" />
-              </Box>
-              <Box sx={{ flex: 1 }}>
-                <Typography variant="caption" color="text.secondary" display="block" mb={0.5}>
-                  {t('nodes.details.nameSettings.title')}
-                </Typography>
-                <Stack spacing={0.4}>
-                  <Typography variant="body2" sx={{ wordBreak: 'break-word', fontWeight: 600 }}>
-                    {t('nodes.details.nameSettings.effectiveName', { name: effectiveName || '-' })}
-                  </Typography>
-                  <Typography variant="caption" color="text.secondary" display="block" sx={{ fontSize: 11, wordBreak: 'break-word' }}>
-                    {t('nodes.details.nameSettings.originalName', { name: node.LinkName || '-' })}
-                  </Typography>
-                  <Typography variant="caption" color="text.secondary" display="block" sx={{ fontSize: 11, wordBreak: 'break-word' }}>
-                    {t('nodes.details.nameSettings.remarkName', { name: node.Name || '-' })}
-                  </Typography>
-                </Stack>
-              </Box>
-            </Stack>
-          </ListItem>
-
-          <DetailItem
-            icon={<SourceIcon fontSize="small" />}
-            label={t('nodes.details.labels.source')}
-            value={node.Source === 'manual' ? t('nodes.details.values.manualAdd') : node.Source}
-          />
-          {node.DialerProxyName && (
-            <DetailItem icon={<LinkIcon fontSize="small" />} label={t('nodes.details.labels.dialerProxy')} value={node.DialerProxyName} />
-          )}
-
-          {node.Tags && (
-            <ListItem disablePadding sx={{ py: 1.5, borderBottom: '1px dashed', borderColor: 'divider', display: 'block' }}>
-              <Stack direction="row" alignItems="flex-start" spacing={2} width="100%">
-                <Box
-                  sx={{
-                    minWidth: 36,
-                    height: 36,
-                    borderRadius: 12,
-                    bgcolor: (theme) => alpha(theme.palette.secondary.main, 0.1),
-                    color: 'secondary.main',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    mt: 0.5
-                  }}
-                >
-                  <FolderIcon fontSize="small" />
-                </Box>
-                <Box sx={{ flex: 1, minWidth: 0 }}>
-                  <Typography variant="caption" color="text.secondary" display="block" mb={0.8}>
-                    {t('nodes.details.labels.tags')}
-                  </Typography>
-                  <Stack direction="row" flexWrap="wrap" gap={0.8}>
-                    {node.Tags.split(',')
-                      .filter((t) => t.trim())
-                      .map((tag, idx) => (
-                        <Chip
-                          key={idx}
-                          label={tag.trim()}
-                          size="small"
-                          sx={{
-                            fontSize: 11,
-                            height: 24,
-                            ...getNodeTagChipSx(theme, tokens, tagColorMap?.[tag.trim()] || theme.palette.primary.main)
-                          }}
-                        />
-                      ))}
-                  </Stack>
-                </Box>
-              </Stack>
-            </ListItem>
-          )}
-        </List>
-
-        <List disablePadding sx={{ mt: 1, mb: 2 }}>
-          <DetailItem icon={<PublicIcon fontSize="small" />} label={t('nodes.details.labels.countryRegion')} value={countryDisplay.text} />
-          {node.LandingIP && (
-            <DetailItem
-              icon={<RouterIcon fontSize="small" />}
-              label={t('nodes.details.labels.landingIP')}
-              value={node.LandingIP}
-              isLink
-              onClick={() => onIPClick && onIPClick(node.LandingIP)}
-              secondary={t('nodes.details.viewIpDetails')}
-            />
-          )}
-          <DetailItem icon={<PublicIcon fontSize="small" />} label={t('nodes.details.labels.ipType')} value={ipTypeDisplay.label} />
-          <DetailItem
-            icon={<PublicIcon fontSize="small" />}
-            label={t('nodes.details.labels.residential')}
-            value={residentialDisplay.label}
-          />
-          <DetailItem
-            icon={<PublicIcon fontSize="small" />}
-            label={t('nodes.details.labels.qualityStatus')}
-            value={qualityStatusDisplay.label}
-          />
-          <DetailItem
-            icon={<PublicIcon fontSize="small" />}
-            label={t('nodes.details.labels.fraudScore')}
-            value={fraudScoreDisplay.detailLabel || fraudScoreDisplay.label}
-          />
-        </List>
-
-        {/* 多源 IP 纯净度深度诊断与按需体检卡片 */}
+      {/* 滚动详情主体区：纯净度卡片置顶 + 双列紧凑网格 */}
+      <Box sx={{ flex: 1, overflowY: 'auto', px: isMobile ? 2 : 2.5, py: 1.75, bgcolor: tokens.dialogSurface }}>
+        {/* 第一区块：多源 IP 纯净度深度诊断与按需体检卡片（首屏立即可见） */}
         <Box
           sx={{
-            mb: 3,
-            p: 2,
-            borderRadius: 3,
+            p: 1.5,
+            borderRadius: 2.5,
             bgcolor: tokens.mutedPanelSurface,
             border: '1px solid',
             borderColor: tokens.panelBorder
           }}
         >
           <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1} flexWrap="wrap" useFlexGap>
-            <Stack direction="row" alignItems="center" spacing={1}>
+            <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0 }}>
               <Box
                 sx={{
-                  width: 32,
-                  height: 32,
-                  borderRadius: 2,
+                  width: 28,
+                  height: 28,
+                  borderRadius: 1.5,
                   bgcolor: alpha(theme.palette.success.main, isDark ? 0.16 : 0.1),
                   color: 'success.main',
                   display: 'flex',
@@ -672,19 +829,19 @@ export default function NodeDetailsPanel({
                   flexShrink: 0
                 }}
               >
-                <VerifiedUserIcon fontSize="small" />
+                <VerifiedUserIcon sx={{ fontSize: 16 }} />
               </Box>
-              <Box>
-                <Typography variant="subtitle2" fontWeight={700} sx={{ lineHeight: 1.2 }}>
+              <Box sx={{ minWidth: 0 }}>
+                <Typography variant="subtitle2" fontWeight={700} sx={{ fontSize: 13.5, lineHeight: 1.2 }}>
                   {t('nodes.purity.panel.title')}
                 </Typography>
-                <Typography variant="caption" color="text.secondary">
+                <Typography variant="caption" color="text.secondary" sx={{ fontSize: 11 }}>
                   {t('nodes.purity.panel.subtitle')}
                 </Typography>
               </Box>
             </Stack>
 
-            <Stack direction="row" alignItems="center" spacing={1}>
+            <Stack direction="row" alignItems="center" spacing={0.75}>
               <PurityTierChip node={node} size="small" />
               <Button
                 size="small"
@@ -692,9 +849,12 @@ export default function NodeDetailsPanel({
                 color="primary"
                 disabled={purityChecking}
                 onClick={handleDeepPurityCheck}
-                startIcon={purityChecking ? <CircularProgress size={14} color="inherit" /> : <TravelExploreIcon fontSize="small" />}
+                startIcon={purityChecking ? <CircularProgress size={13} color="inherit" /> : <TravelExploreIcon sx={{ fontSize: 15 }} />}
                 sx={{
-                  borderRadius: 2,
+                  height: 30,
+                  px: 1.25,
+                  borderRadius: 1.75,
+                  fontSize: 12,
                   textTransform: 'none',
                   fontWeight: 600,
                   whiteSpace: 'nowrap'
@@ -706,15 +866,15 @@ export default function NodeDetailsPanel({
           </Stack>
 
           {purityDetail ? (
-            <Stack spacing={1.5} sx={{ mt: 1.75 }}>
+            <Stack spacing={1.25} sx={{ mt: 1.25 }}>
               {/* 综合评分、聚合源与缓存状态条 */}
-              <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap alignItems="center">
+              <Stack direction="row" spacing={0.6} flexWrap="wrap" useFlexGap alignItems="center">
                 {typeof purityDetail.score === 'number' && purityDetail.score >= 0 && (
                   <Chip
                     size="small"
                     variant="outlined"
                     label={t('nodes.purity.panel.compositeScore', { score: Math.round(purityDetail.score) })}
-                    sx={{ fontWeight: 600, height: 22, fontSize: 11 }}
+                    sx={{ fontWeight: 600, height: 21, fontSize: 11 }}
                   />
                 )}
                 {typeof purityDetail.rawScore === 'number' &&
@@ -724,7 +884,7 @@ export default function NodeDetailsPanel({
                       size="small"
                       variant="outlined"
                       label={t('nodes.purity.panel.rawScore', { score: Math.round(purityDetail.rawScore) })}
-                      sx={{ height: 22, fontSize: 11, opacity: 0.85 }}
+                      sx={{ height: 21, fontSize: 11, opacity: 0.85 }}
                     />
                   )}
                 {puritySources.map((src) => (
@@ -734,7 +894,7 @@ export default function NodeDetailsPanel({
                     label={formatPuritySourceLabel(src)}
                     color="primary"
                     variant="outlined"
-                    sx={{ height: 22, fontSize: 11 }}
+                    sx={{ height: 21, fontSize: 11 }}
                   />
                 ))}
                 {purityDetail.fromCache && (
@@ -743,7 +903,7 @@ export default function NodeDetailsPanel({
                     label={t('nodes.purity.panel.fromCacheBadge')}
                     color="info"
                     variant="outlined"
-                    sx={{ height: 22, fontSize: 11 }}
+                    sx={{ height: 21, fontSize: 11 }}
                   />
                 )}
                 {purityDetail.checkedAt && (
@@ -754,188 +914,62 @@ export default function NodeDetailsPanel({
               </Stack>
 
               {purityDetail.scamalyticsSkipped && (
-                <Alert severity="info" variant="outlined" sx={{ py: 0.5, borderRadius: 2, '& .MuiAlert-message': { fontSize: 12 } }}>
+                <Alert severity="info" variant="outlined" sx={{ py: 0.25, borderRadius: 1.75, '& .MuiAlert-message': { fontSize: 11.5 } }}>
                   {t('nodes.purity.panel.scamalyticsSkipped')}
                   {purityDetail.scamalyticsReason ? ` (${purityDetail.scamalyticsReason})` : ''}
                 </Alert>
               )}
 
-              <Divider sx={{ borderStyle: 'dashed' }} />
+              {(baseSourceCards.length > 0 || hasScamalyticsMetrics) && <Divider sx={{ borderStyle: 'dashed' }} />}
 
-              {/* IPPure */}
-              {purityDetail.ippure && (
+              {/* L1/L2 多源紧凑并排网格（桌面端最多 3 列，移动端单列） */}
+              {baseSourceCards.length > 0 && (
                 <Box
                   sx={{
-                    p: 1.25,
-                    borderRadius: 2,
-                    bgcolor: tokens.nestedPanelSurface,
-                    border: '1px solid',
-                    borderColor: tokens.softBorder
+                    display: 'grid',
+                    gridTemplateColumns: {
+                      xs: '1fr',
+                      sm:
+                        baseSourceCards.length >= 3
+                          ? 'repeat(3, minmax(0, 1fr))'
+                          : baseSourceCards.length === 2
+                            ? 'repeat(2, minmax(0, 1fr))'
+                            : '1fr'
+                    },
+                    gap: 1
                   }}
                 >
-                  <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1} flexWrap="wrap" useFlexGap>
-                    <Typography variant="caption" fontWeight={700} color="text.primary">
-                      IPPure
-                    </Typography>
-                    <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
-                      {typeof purityDetail.ippure.fraudScore === 'number' && (
-                        <Chip
-                          size="small"
-                          variant="outlined"
-                          label={t('nodes.purity.sources.fraudScore', { score: purityDetail.ippure.fraudScore })}
-                          sx={{ height: 22, fontSize: 11 }}
-                        />
-                      )}
-                      <Chip
-                        size="small"
-                        variant="outlined"
-                        color={purityDetail.ippure.isResidential ? 'success' : 'default'}
-                        label={
-                          purityDetail.ippure.isResidential
-                            ? t('nodeConditions.residential.residential')
-                            : t('nodeConditions.residential.datacenter')
-                        }
-                        sx={{ height: 22, fontSize: 11 }}
-                      />
-                      <Chip
-                        size="small"
-                        variant="outlined"
-                        color={purityDetail.ippure.isBroadcast ? 'warning' : 'success'}
-                        label={purityDetail.ippure.isBroadcast ? t('nodeConditions.ipType.broadcast') : t('nodeConditions.ipType.native')}
-                        sx={{ height: 22, fontSize: 11 }}
-                      />
-                    </Stack>
-                  </Stack>
+                  {baseSourceCards.map((card) => (
+                    <Box key={card.key} sx={{ minWidth: 0 }}>
+                      {card.content}
+                    </Box>
+                  ))}
                 </Box>
               )}
 
-              {/* ipquery.io */}
-              {purityDetail.ipquery && (
-                <Box
-                  sx={{
-                    p: 1.25,
-                    borderRadius: 2,
-                    bgcolor: tokens.nestedPanelSurface,
-                    border: '1px solid',
-                    borderColor: tokens.softBorder
-                  }}
-                >
-                  <Stack spacing={0.8}>
-                    <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1} flexWrap="wrap" useFlexGap>
-                      <Typography variant="caption" fontWeight={700} color="text.primary">
-                        ipquery.io
-                      </Typography>
-                      <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
-                        {typeof purityDetail.ipquery.riskScore === 'number' && (
-                          <Chip
-                            size="small"
-                            variant="outlined"
-                            label={t('nodes.purity.sources.riskScore', { score: purityDetail.ipquery.riskScore })}
-                            sx={{ height: 22, fontSize: 11 }}
-                          />
-                        )}
-                        {ipqueryRiskFlags.length > 0 ? (
-                          ipqueryRiskFlags.map((flag) => (
-                            <Chip
-                              key={`ipq-${flag.key}`}
-                              size="small"
-                              variant="outlined"
-                              color={flag.severity}
-                              label={flag.label}
-                              sx={{ height: 22, fontSize: 11 }}
-                            />
-                          ))
-                        ) : (
-                          <Chip
-                            size="small"
-                            variant="outlined"
-                            color="success"
-                            label={t('nodes.purity.sources.noRiskFlags')}
-                            sx={{ height: 22, fontSize: 11 }}
-                          />
-                        )}
-                      </Stack>
-                    </Stack>
-                    {(purityDetail.ipquery.isp || purityDetail.ipquery.org || purityDetail.ipquery.asn) && (
-                      <Typography variant="caption" color="text.secondary" sx={{ wordBreak: 'break-word' }}>
-                        {[purityDetail.ipquery.isp, purityDetail.ipquery.org, purityDetail.ipquery.asn].filter(Boolean).join(' · ')}
-                      </Typography>
-                    )}
-                  </Stack>
-                </Box>
-              )}
-
-              {/* ProxyCheck.io */}
-              {purityDetail.proxycheck && (
-                <Box
-                  sx={{
-                    p: 1.25,
-                    borderRadius: 2,
-                    bgcolor: tokens.nestedPanelSurface,
-                    border: '1px solid',
-                    borderColor: tokens.softBorder
-                  }}
-                >
-                  <Stack spacing={0.6}>
-                    <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1} flexWrap="wrap" useFlexGap>
-                      <Typography variant="caption" fontWeight={700} color="text.primary">
-                        ProxyCheck.io
-                      </Typography>
-                      <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
-                        {typeof purityDetail.proxycheck.risk === 'number' && (
-                          <Chip
-                            size="small"
-                            variant="outlined"
-                            label={t('nodes.purity.sources.riskScore', { score: purityDetail.proxycheck.risk })}
-                            sx={{ height: 22, fontSize: 11 }}
-                          />
-                        )}
-                        <Chip
-                          size="small"
-                          variant="outlined"
-                          color={purityDetail.proxycheck.isProxy ? 'error' : 'success'}
-                          label={
-                            purityDetail.proxycheck.isProxy ? t('nodes.purity.sources.proxyDetected') : t('nodes.purity.sources.proxyClean')
-                          }
-                          sx={{ height: 22, fontSize: 11 }}
-                        />
-                        {purityDetail.proxycheck.type && (
-                          <Chip size="small" variant="outlined" label={purityDetail.proxycheck.type} sx={{ height: 22, fontSize: 11 }} />
-                        )}
-                      </Stack>
-                    </Stack>
-                    {purityDetail.proxycheck.provider && (
-                      <Typography variant="caption" color="text.secondary" sx={{ wordBreak: 'break-word' }}>
-                        {t('nodes.purity.sources.provider', { provider: purityDetail.proxycheck.provider })}
-                      </Typography>
-                    )}
-                  </Stack>
-                </Box>
-              )}
-
-              {/* Scamalytics 四源深度报告（含 5 项外部黑名单胶囊与 6 项代理风险标签） */}
+              {/* Scamalytics 四源深度报告（全宽紧凑，黑名单与代理风险桌面端双列） */}
               {hasScamalyticsMetrics && (
                 <Box
                   sx={{
-                    p: 1.25,
-                    borderRadius: 2,
+                    p: 1.15,
+                    borderRadius: 1.75,
                     bgcolor: tokens.nestedPanelSurface,
                     border: '1px solid',
                     borderColor: tokens.softBorder
                   }}
                 >
-                  <Stack spacing={1}>
-                    <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1} flexWrap="wrap" useFlexGap>
+                  <Stack spacing={0.9}>
+                    <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={0.75} flexWrap="wrap" useFlexGap>
                       <Typography variant="caption" fontWeight={700} color="text.primary">
                         Scamalytics
                       </Typography>
-                      <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
+                      <Stack direction="row" spacing={0.6} flexWrap="wrap" useFlexGap>
                         {typeof scamalyticsData.score === 'number' && (
                           <Chip
                             size="small"
                             variant="outlined"
                             label={t('nodes.purity.sources.fraudScore', { score: scamalyticsData.score })}
-                            sx={{ height: 22, fontSize: 11 }}
+                            sx={{ height: 20, fontSize: 10.5 }}
                           />
                         )}
                         {typeof scamalyticsData.residentialProxyScore === 'number' && scamalyticsData.residentialProxyScore > 0 && (
@@ -944,7 +978,7 @@ export default function NodeDetailsPanel({
                             variant="outlined"
                             color="warning"
                             label={t('nodes.purity.sources.residentialProxyScore', { score: scamalyticsData.residentialProxyScore })}
-                            sx={{ height: 22, fontSize: 11 }}
+                            sx={{ height: 20, fontSize: 10.5 }}
                           />
                         )}
                         {scamalyticsData.lastProxyProvider && (
@@ -953,91 +987,114 @@ export default function NodeDetailsPanel({
                             variant="outlined"
                             color="warning"
                             label={t('nodes.purity.sources.lastProxyProvider', { provider: scamalyticsData.lastProxyProvider })}
-                            sx={{ height: 22, fontSize: 11 }}
+                            sx={{ height: 20, fontSize: 10.5 }}
                           />
                         )}
                       </Stack>
                     </Stack>
 
-                    {blacklistEntries.length > 0 && (
-                      <Box>
-                        <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 0.6, fontWeight: 600 }}>
-                          {t('nodes.purity.sources.externalBlacklists')}
-                        </Typography>
-                        <Stack direction="row" spacing={0.6} flexWrap="wrap" useFlexGap>
-                          {blacklistEntries.map((item) => {
-                            const tint = item.listed ? dangerTint : successTint;
-                            return (
-                              <Tooltip
-                                key={`bl-${item.name}`}
-                                title={`${item.name}: ${item.listed ? t('nodes.purity.sources.listed') : t('nodes.purity.sources.clean')}`}
-                                arrow
-                              >
-                                <Chip
-                                  size="small"
-                                  icon={
-                                    item.listed ? (
-                                      <ErrorOutlineIcon sx={{ fontSize: '14px !important', color: `${tint} !important` }} />
-                                    ) : (
-                                      <CheckCircleOutlineIcon sx={{ fontSize: '14px !important', color: `${tint} !important` }} />
-                                    )
-                                  }
-                                  label={item.name}
-                                  variant="outlined"
-                                  sx={{
-                                    height: 22,
-                                    fontSize: 11,
-                                    fontWeight: item.listed ? 700 : 500,
-                                    color: tint,
-                                    bgcolor: withAlpha(tint, isDark ? 0.14 : 0.08),
-                                    borderColor: withAlpha(tint, isDark ? 0.4 : 0.3)
-                                  }}
-                                />
-                              </Tooltip>
-                            );
-                          })}
-                        </Stack>
-                      </Box>
-                    )}
+                    {(blacklistEntries.length > 0 || proxyEntries.length > 0) && (
+                      <Box
+                        sx={{
+                          display: 'grid',
+                          gridTemplateColumns: {
+                            xs: '1fr',
+                            sm: blacklistEntries.length > 0 && proxyEntries.length > 0 ? 'repeat(2, minmax(0, 1fr))' : '1fr'
+                          },
+                          gap: 1
+                        }}
+                      >
+                        {blacklistEntries.length > 0 && (
+                          <Box sx={{ minWidth: 0 }}>
+                            <Typography
+                              variant="caption"
+                              color="text.secondary"
+                              display="block"
+                              sx={{ mb: 0.5, fontWeight: 600, fontSize: 10.5 }}
+                            >
+                              {t('nodes.purity.sources.externalBlacklists')}
+                            </Typography>
+                            <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
+                              {blacklistEntries.map((item) => {
+                                const tint = item.listed ? dangerTint : successTint;
+                                return (
+                                  <Tooltip
+                                    key={`bl-${item.name}`}
+                                    title={`${item.name}: ${item.listed ? t('nodes.purity.sources.listed') : t('nodes.purity.sources.clean')}`}
+                                    arrow
+                                  >
+                                    <Chip
+                                      size="small"
+                                      icon={
+                                        item.listed ? (
+                                          <ErrorOutlineIcon sx={{ fontSize: '13px !important', color: `${tint} !important` }} />
+                                        ) : (
+                                          <CheckCircleOutlineIcon sx={{ fontSize: '13px !important', color: `${tint} !important` }} />
+                                        )
+                                      }
+                                      label={item.name}
+                                      variant="outlined"
+                                      sx={{
+                                        height: 20,
+                                        fontSize: 10.5,
+                                        fontWeight: item.listed ? 700 : 500,
+                                        color: tint,
+                                        bgcolor: withAlpha(tint, isDark ? 0.14 : 0.08),
+                                        borderColor: withAlpha(tint, isDark ? 0.4 : 0.3)
+                                      }}
+                                    />
+                                  </Tooltip>
+                                );
+                              })}
+                            </Stack>
+                          </Box>
+                        )}
 
-                    {proxyEntries.length > 0 && (
-                      <Box>
-                        <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 0.6, fontWeight: 600 }}>
-                          {t('nodes.purity.sources.proxyRisks')}
-                        </Typography>
-                        <Stack direction="row" spacing={0.6} flexWrap="wrap" useFlexGap>
-                          {proxyEntries.map((item) => {
-                            const tint = item.flagged ? warningTint : successTint;
-                            return (
-                              <Tooltip
-                                key={`proxy-${item.name}`}
-                                title={`${item.name}: ${item.flagged ? t('nodes.purity.sources.flagged') : t('nodes.purity.sources.clean')}`}
-                                arrow
-                              >
-                                <Chip
-                                  size="small"
-                                  icon={
-                                    item.flagged ? (
-                                      <ErrorOutlineIcon sx={{ fontSize: '14px !important', color: `${tint} !important` }} />
-                                    ) : (
-                                      <CheckCircleOutlineIcon sx={{ fontSize: '14px !important', color: `${tint} !important` }} />
-                                    )
-                                  }
-                                  label={item.name}
-                                  variant="outlined"
-                                  sx={{
-                                    height: 22,
-                                    fontSize: 11,
-                                    fontWeight: item.flagged ? 700 : 500,
-                                    color: item.flagged ? tint : 'text.secondary',
-                                    bgcolor: withAlpha(tint, isDark ? (item.flagged ? 0.16 : 0.08) : item.flagged ? 0.1 : 0.05),
-                                    borderColor: withAlpha(tint, isDark ? (item.flagged ? 0.42 : 0.25) : item.flagged ? 0.32 : 0.22)
-                                  }}
-                                />
-                              </Tooltip>
-                            );
-                          })}
-                        </Stack>
+                        {proxyEntries.length > 0 && (
+                          <Box sx={{ minWidth: 0 }}>
+                            <Typography
+                              variant="caption"
+                              color="text.secondary"
+                              display="block"
+                              sx={{ mb: 0.5, fontWeight: 600, fontSize: 10.5 }}
+                            >
+                              {t('nodes.purity.sources.proxyRisks')}
+                            </Typography>
+                            <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
+                              {proxyEntries.map((item) => {
+                                const tint = item.flagged ? warningTint : successTint;
+                                return (
+                                  <Tooltip
+                                    key={`proxy-${item.name}`}
+                                    title={`${item.name}: ${item.flagged ? t('nodes.purity.sources.flagged') : t('nodes.purity.sources.clean')}`}
+                                    arrow
+                                  >
+                                    <Chip
+                                      size="small"
+                                      icon={
+                                        item.flagged ? (
+                                          <ErrorOutlineIcon sx={{ fontSize: '13px !important', color: `${tint} !important` }} />
+                                        ) : (
+                                          <CheckCircleOutlineIcon sx={{ fontSize: '13px !important', color: `${tint} !important` }} />
+                                        )
+                                      }
+                                      label={item.name}
+                                      variant="outlined"
+                                      sx={{
+                                        height: 20,
+                                        fontSize: 10.5,
+                                        fontWeight: item.flagged ? 700 : 500,
+                                        color: item.flagged ? tint : 'text.secondary',
+                                        bgcolor: withAlpha(tint, isDark ? (item.flagged ? 0.16 : 0.08) : item.flagged ? 0.1 : 0.05),
+                                        borderColor: withAlpha(tint, isDark ? (item.flagged ? 0.42 : 0.25) : item.flagged ? 0.32 : 0.22)
+                                      }}
+                                    />
+                                  </Tooltip>
+                                );
+                              })}
+                            </Stack>
+                          </Box>
+                        )}
                       </Box>
                     )}
                   </Stack>
@@ -1045,115 +1102,222 @@ export default function NodeDetailsPanel({
               )}
             </Stack>
           ) : (
-            <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1.25, lineHeight: 1.6 }}>
+            <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1, lineHeight: 1.55 }}>
               {t('nodes.purity.panel.emptyHint')}
             </Typography>
           )}
         </Box>
 
-        <List disablePadding sx={{ mt: 0, mb: 3 }}>
-          {unlockDisplay && (
-            <ListItem disablePadding sx={{ py: 1.5, borderBottom: '1px dashed', borderColor: 'divider', display: 'block' }}>
-              <Stack direction="row" alignItems="flex-start" spacing={2} width="100%">
-                <Box
+        {/* 第二区块：双列紧凑信息网格（名称对照 + 归属与链路） */}
+        <Box
+          sx={{
+            mt: 1.5,
+            display: 'grid',
+            gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))' },
+            gap: 1.25
+          }}
+        >
+          {/* 名称对照卡片 */}
+          <Box
+            sx={{
+              p: 1.25,
+              borderRadius: 2,
+              bgcolor: tokens.mutedPanelSurface,
+              border: '1px solid',
+              borderColor: tokens.softBorder,
+              minWidth: 0
+            }}
+          >
+            <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mb: 0.9 }}>
+              <RouterIcon sx={{ fontSize: 15, color: 'primary.main' }} />
+              <Typography variant="caption" fontWeight={700} color="text.primary" sx={{ fontSize: 12 }}>
+                {t('nodes.details.nameSettings.title')}
+              </Typography>
+            </Stack>
+            <Stack spacing={0.45}>
+              <Typography variant="body2" sx={{ fontSize: 12, wordBreak: 'break-word', fontWeight: 600, lineHeight: 1.4 }}>
+                {t('nodes.details.nameSettings.effectiveName', { name: effectiveName || '-' })}
+              </Typography>
+              <Typography variant="caption" color="text.secondary" sx={{ fontSize: 11, wordBreak: 'break-word', lineHeight: 1.4 }}>
+                {t('nodes.details.nameSettings.originalName', { name: node.LinkName || '-' })}
+              </Typography>
+              <Typography variant="caption" color="text.secondary" sx={{ fontSize: 11, wordBreak: 'break-word', lineHeight: 1.4 }}>
+                {t('nodes.details.nameSettings.remarkName', { name: node.Name || '-' })}
+              </Typography>
+            </Stack>
+          </Box>
+
+          {/* 节点归属与链路卡片 */}
+          <Box
+            sx={{
+              p: 1.25,
+              borderRadius: 2,
+              bgcolor: tokens.mutedPanelSurface,
+              border: '1px solid',
+              borderColor: tokens.softBorder,
+              minWidth: 0
+            }}
+          >
+            <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mb: 0.9 }}>
+              <SourceIcon sx={{ fontSize: 15, color: 'primary.main' }} />
+              <Typography variant="caption" fontWeight={700} color="text.primary" sx={{ fontSize: 12 }}>
+                {t('nodes.details.sections.ownership')}
+              </Typography>
+            </Stack>
+            <Box
+              sx={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                columnGap: 1.25,
+                rowGap: 0.75
+              }}
+            >
+              <CompactMetaField label={t('nodes.details.labels.source')} value={sourceLabel} />
+              <CompactMetaField label={t('nodes.details.labels.group')} value={node.Group} />
+              <CompactMetaField label={t('nodes.details.labels.dialerProxy')} value={node.DialerProxyName} />
+              <CompactMetaField label={t('nodes.details.labels.qualityStatus')} value={qualityStatusDisplay.label} />
+              <CompactMetaField label={t('nodes.details.labels.updatedAt')} value={formatDateTime(node.UpdatedAt)} />
+              {node.QualityCheckAt && (
+                <CompactMetaField label={t('nodes.details.labels.qualityCheckAt')} value={formatDateTime(node.QualityCheckAt)} />
+              )}
+            </Box>
+          </Box>
+        </Box>
+
+        {/* 标签紧凑横向区块 */}
+        {tagList.length > 0 && (
+          <Box
+            sx={{
+              mt: 1.25,
+              p: 1.25,
+              borderRadius: 2,
+              bgcolor: tokens.mutedPanelSurface,
+              border: '1px solid',
+              borderColor: tokens.softBorder
+            }}
+          >
+            <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mb: 0.8 }}>
+              <FolderIcon sx={{ fontSize: 15, color: 'secondary.main' }} />
+              <Typography variant="caption" fontWeight={700} color="text.primary" sx={{ fontSize: 12 }}>
+                {t('nodes.details.labels.tags')}
+              </Typography>
+            </Stack>
+            <Stack direction="row" flexWrap="wrap" gap={0.65} useFlexGap>
+              {tagList.map((tag, idx) => (
+                <Chip
+                  key={`${tag}-${idx}`}
+                  label={tag}
+                  size="small"
                   sx={{
-                    minWidth: 36,
-                    height: 36,
-                    borderRadius: 12,
-                    bgcolor: (theme) => alpha(theme.palette.info.main, 0.1),
-                    color: 'info.main',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    mt: 0.5
+                    fontSize: 11,
+                    height: 22,
+                    ...getNodeTagChipSx(theme, tokens, tagColorMap?.[tag] || theme.palette.primary.main)
                   }}
-                >
-                  <LockOpenIcon fontSize="small" />
-                </Box>
-                <Box sx={{ flex: 1, minWidth: 0 }}>
-                  <Typography variant="caption" color="text.secondary" display="block" mb={0.8}>
-                    {t('nodes.details.unlockCheck')}
-                  </Typography>
-                  {unlockDisplay.items.length > 0 ? (
-                    <Stack spacing={1}>
-                      <Stack direction="row" flexWrap="wrap" gap={0.8} useFlexGap>
-                        {unlockDisplay.items.map((item) => (
-                          <Chip
-                            key={`unlock-detail-${item.provider}`}
-                            label={`${item.providerLabel} · ${item.statusLabel}${item.region ? ` · ${item.region}` : ''}`}
-                            size="small"
-                            color={item.color}
-                            variant={item.variant}
-                            sx={{ fontSize: 11, height: 24, borderRadius: 1.5 }}
-                          />
-                        ))}
-                      </Stack>
-                      <Stack spacing={0.8}>
-                        {unlockDisplay.items
-                          .filter((item) => item.reason || item.detail)
-                          .map((item) => (
-                            <Typography
-                              key={`unlock-reason-${item.provider}`}
-                              variant="caption"
-                              color="text.secondary"
-                              display="block"
-                              sx={{
-                                lineHeight: 1.7,
-                                whiteSpace: 'pre-wrap',
-                                wordBreak: 'break-word',
-                                overflowWrap: 'anywhere'
-                              }}
-                            >
-                              <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
-                                {item.providerLabel}：
-                              </Box>
-                              {[item.reason, item.detail].filter(Boolean).join(' · ')}
-                            </Typography>
-                          ))}
-                      </Stack>
-                      <Typography variant="caption" color="text.secondary">
-                        {t('nodes.details.recentCheck', { time: formatDateTime(unlockDisplay.checkedAt) })}
-                      </Typography>
-                    </Stack>
-                  ) : (
-                    <Typography variant="body2" color="text.disabled">
-                      {t('nodes.details.noUnlockResults')}
-                    </Typography>
-                  )}
-                </Box>
+                />
+              ))}
+            </Stack>
+          </Box>
+        )}
+
+        {/* 流媒体 / AI 解锁紧凑区块 */}
+        {unlockDisplay && (
+          <Box
+            sx={{
+              mt: 1.25,
+              p: 1.25,
+              borderRadius: 2,
+              bgcolor: tokens.mutedPanelSurface,
+              border: '1px solid',
+              borderColor: tokens.softBorder
+            }}
+          >
+            <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1} sx={{ mb: 0.8 }}>
+              <Stack direction="row" alignItems="center" spacing={0.75}>
+                <LockOpenIcon sx={{ fontSize: 15, color: 'info.main' }} />
+                <Typography variant="caption" fontWeight={700} color="text.primary" sx={{ fontSize: 12 }}>
+                  {t('nodes.details.unlockCheck')}
+                </Typography>
               </Stack>
-            </ListItem>
-          )}
-          <DetailItem
-            icon={<AccessTimeIcon fontSize="small" />}
-            label={t('nodes.details.labels.updatedAt')}
-            value={formatDateTime(node.UpdatedAt)}
-            noBorder
-          />
-        </List>
+              {unlockDisplay.checkedAt && (
+                <Typography variant="caption" color="text.secondary" sx={{ fontSize: 10.5 }}>
+                  {t('nodes.details.recentCheck', { time: formatDateTime(unlockDisplay.checkedAt) })}
+                </Typography>
+              )}
+            </Stack>
+
+            {unlockDisplay.items.length > 0 ? (
+              <Stack spacing={0.8}>
+                <Stack direction="row" flexWrap="wrap" gap={0.65} useFlexGap>
+                  {unlockDisplay.items.map((item) => (
+                    <Chip
+                      key={`unlock-detail-${item.provider}`}
+                      label={`${item.providerLabel} · ${item.statusLabel}${item.region ? ` · ${item.region}` : ''}`}
+                      size="small"
+                      color={item.color}
+                      variant={item.variant}
+                      sx={{ fontSize: 11, height: 22, borderRadius: 1.5 }}
+                    />
+                  ))}
+                </Stack>
+                {unlockDisplay.items.some((item) => item.reason || item.detail) && (
+                  <Stack spacing={0.45}>
+                    {unlockDisplay.items
+                      .filter((item) => item.reason || item.detail)
+                      .map((item) => (
+                        <Typography
+                          key={`unlock-reason-${item.provider}`}
+                          variant="caption"
+                          color="text.secondary"
+                          display="block"
+                          sx={{
+                            fontSize: 11,
+                            lineHeight: 1.5,
+                            whiteSpace: 'pre-wrap',
+                            wordBreak: 'break-word',
+                            overflowWrap: 'anywhere'
+                          }}
+                        >
+                          <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
+                            {item.providerLabel}：
+                          </Box>
+                          {[item.reason, item.detail].filter(Boolean).join(' · ')}
+                        </Typography>
+                      ))}
+                  </Stack>
+                )}
+              </Stack>
+            ) : (
+              <Typography variant="caption" color="text.disabled">
+                {t('nodes.details.noUnlockResults')}
+              </Typography>
+            )}
+          </Box>
+        )}
       </Box>
     </>
   );
 
-  // Common Action Bar
+  // 精致精简底部操作栏（高度 38px）
   const ActionBar = (
     <Box
       sx={{
-        p: 2,
-        pb: isMobile ? 3 : 2, // Extra padding for bottom safe area on mobile
+        px: isMobile ? 2 : 2.5,
+        py: 1.25,
+        pb: isMobile ? 2 : 1.25,
         bgcolor: tokens.mutedPanelSurface,
         borderTop: '1px solid',
         borderColor: tokens.panelBorder,
         display: 'flex',
         alignItems: 'center',
-        gap: 1.5,
+        gap: 1.25,
+        flexShrink: 0,
         zIndex: 10
       }}
     >
       <Button
         variant="contained"
         color="primary"
-        startIcon={<PlayArrowIcon />}
+        startIcon={<PlayArrowIcon fontSize="small" />}
         onClick={() => {
           onSpeedTest(node);
           onClose();
@@ -1161,25 +1325,26 @@ export default function NodeDetailsPanel({
         fullWidth
         sx={{
           ...getNodeActionButtonSx(theme, tokens, tokens.palette.primary.main, { variant: 'solid' }),
-          borderRadius: 3,
-          height: 48,
+          borderRadius: 2,
+          height: 38,
           fontWeight: 700,
-          fontSize: 15,
+          fontSize: 13.5,
           textTransform: 'none'
         }}
       >
         {t('nodes.details.actions.runNow')}
       </Button>
 
-      <Stack direction="row" spacing={1}>
+      <Stack direction="row" spacing={0.75} sx={{ flexShrink: 0 }}>
         <Tooltip title={t('nodes.details.actions.copyLink')}>
           <IconButton
+            size="small"
             onClick={() => onCopy(node.Link)}
             color="primary"
             sx={{
-              borderRadius: 3,
-              width: 48,
-              height: 48,
+              borderRadius: 2,
+              width: 38,
+              height: 38,
               ...getNodeIconButtonSx(theme, tokens, tokens.palette.primary.main)
             }}
           >
@@ -1189,14 +1354,15 @@ export default function NodeDetailsPanel({
 
         <Tooltip title={t('nodes.details.actions.editProtocol')}>
           <IconButton
+            size="small"
             onClick={() => {
               onOpenRawProtocol?.(node);
             }}
             color="warning"
             sx={{
-              borderRadius: 3,
-              width: 48,
-              height: 48,
+              borderRadius: 2,
+              width: 38,
+              height: 38,
               ...getNodeIconButtonSx(theme, tokens, tokens.palette.warning.main)
             }}
           >
@@ -1206,15 +1372,16 @@ export default function NodeDetailsPanel({
 
         <Tooltip title={t('nodes.details.actions.edit')}>
           <IconButton
+            size="small"
             onClick={() => {
               onEdit(node);
               onClose();
             }}
             color="info"
             sx={{
-              borderRadius: 3,
-              width: 48,
-              height: 48,
+              borderRadius: 2,
+              width: 38,
+              height: 38,
               ...getNodeIconButtonSx(theme, tokens, tokens.palette.info.main)
             }}
           >
@@ -1224,15 +1391,16 @@ export default function NodeDetailsPanel({
 
         <Tooltip title={t('nodes.details.actions.delete')}>
           <IconButton
+            size="small"
             onClick={() => {
               onDelete(node);
               onClose();
             }}
             color="error"
             sx={{
-              borderRadius: 3,
-              width: 48,
-              height: 48,
+              borderRadius: 2,
+              width: 38,
+              height: 38,
               ...getNodeIconButtonSx(theme, tokens, tokens.palette.error.main)
             }}
           >
@@ -1252,10 +1420,10 @@ export default function NodeDetailsPanel({
           onClose={onClose}
           PaperProps={{
             sx: {
-              borderTopLeftRadius: 24,
-              borderTopRightRadius: 24,
-              maxHeight: '85vh',
-              overflow: 'hidden', // Let children scroll
+              borderTopLeftRadius: 20,
+              borderTopRightRadius: 20,
+              maxHeight: '88vh',
+              overflow: 'hidden',
               display: 'flex',
               flexDirection: 'column',
               bgcolor: tokens.dialogSurface,
@@ -1272,16 +1440,17 @@ export default function NodeDetailsPanel({
         <Dialog
           open={open}
           onClose={onClose}
-          maxWidth="sm"
+          maxWidth="md"
           fullWidth
           TransitionComponent={Zoom}
           PaperProps={{
             sx: {
               ...getNodeDialogPaperSx(theme, tokens, protocolInfo.color || tokens.palette.primary.main),
-              borderRadius: 4,
+              borderRadius: 3,
+              maxWidth: 740,
               display: 'flex',
               flexDirection: 'column',
-              maxHeight: 'calc(100% - 64px)'
+              maxHeight: '88vh'
             }
           }}
         >

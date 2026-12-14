@@ -1929,7 +1929,9 @@
       },
       "metrics": {
         "delay": "延迟",
-        "speed": "速度"
+        "speed": "速度",
+        "ipAttr": "IP 属性",
+        "landing": "落地 IP & 地区"
       },
       "nameSettings": {
         "title": "名称设置",
@@ -1947,7 +1949,9 @@
         "residential": "住宅属性",
         "qualityStatus": "质量状态",
         "fraudScore": "欺诈评分",
-        "updatedAt": "更新时间"
+        "updatedAt": "更新时间",
+        "group": "分组",
+        "qualityCheckAt": "质量检测时间"
       },
       "values": {
         "manualAdd": "手动添加"
@@ -1963,6 +1967,9 @@
         "editProtocol": "协议参数",
         "edit": "编辑",
         "delete": "删除"
+      },
+      "sections": {
+        "ownership": "节点归属与链路"
       }
     },
     "rawProtocolDialog": {

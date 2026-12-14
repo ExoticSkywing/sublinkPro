@@ -1931,7 +1931,9 @@
       },
       "metrics": {
         "delay": "Delay",
-        "speed": "Speed"
+        "speed": "Speed",
+        "ipAttr": "IP Profile",
+        "landing": "Landing & Region"
       },
       "nameSettings": {
         "title": "Name settings",
@@ -1949,7 +1951,9 @@
         "residential": "Residential attribute",
         "qualityStatus": "Quality status",
         "fraudScore": "Fraud score",
-        "updatedAt": "Updated at"
+        "updatedAt": "Updated at",
+        "group": "Group",
+        "qualityCheckAt": "Quality checked"
       },
       "values": {
         "manualAdd": "Manual add"
@@ -1965,6 +1969,9 @@
         "editProtocol": "Protocol",
         "edit": "Edit",
         "delete": "Delete"
+      },
+      "sections": {
+        "ownership": "Ownership & Routing"
       }
     },
     "rawProtocolDialog": {
