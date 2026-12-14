@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import PropTypes from 'prop-types';
 
@@ -37,12 +37,17 @@ import {
   getUnlockStatusOptions,
   PURITY_TIER_OPTIONS,
   QUALITY_STATUS_OPTIONS,
-  STATUS_OPTIONS
+  STATUS_OPTIONS,
+  UNTAGGED_NODE_FILTER_VALUE
 } from '../utils';
 import { getNodeActionButtonSx, getNodeColorChipSx, getNodeFieldControlSx, getNodeThemeTokens } from '../nodeTheme';
 import { withAlpha } from 'utils/colorUtils';
 
 const UNGROUPED_GROUP_VALUE = '\u672a\u5206\u7ec4';
+const BAD_DELAY_TAG_NAME = '延迟不达标';
+const NEGATIVE_TAG_PATTERN = /不达标|失败|超时|异常|淘汰|bad|fail|timeout|slow/i;
+
+const getTagOptionName = (option) => (typeof option === 'string' ? option : option?.name || '');
 
 export default function NodeFilters({
   searchQuery,
@@ -77,6 +82,8 @@ export default function NodeFilters({
   setCountryFilter,
   tagFilter,
   setTagFilter,
+  excludeTagFilter,
+  setExcludeTagFilter,
   protocolFilter,
   setProtocolFilter,
   groupOptions,
@@ -95,6 +102,141 @@ export default function NodeFilters({
   const normalizedUnlockRules = Array.isArray(unlockRules) ? unlockRules : [];
   const [unlockExpanded, setUnlockExpanded] = useState(false);
   const allLabel = t('common.all');
+
+  const normalizedTagOptions = useMemo(() => (Array.isArray(tagOptions) ? tagOptions : []), [tagOptions]);
+  const normalizedTagFilter = useMemo(() => (Array.isArray(tagFilter) ? tagFilter : []), [tagFilter]);
+  const normalizedExcludeTagFilter = useMemo(() => (Array.isArray(excludeTagFilter) ? excludeTagFilter : []), [excludeTagFilter]);
+
+  const tagFilterOptions = useMemo(
+    () => [{ name: UNTAGGED_NODE_FILTER_VALUE, isUntagged: true }, ...normalizedTagOptions],
+    [normalizedTagOptions]
+  );
+
+  const getTagDisplayLabel = (option) => {
+    const name = getTagOptionName(option);
+    return name === UNTAGGED_NODE_FILTER_VALUE ? t('nodes.filters.untaggedOption') : name;
+  };
+
+  const badDelayTagOption = useMemo(
+    () => normalizedTagOptions.find((item) => item.name === BAD_DELAY_TAG_NAME) || null,
+    [normalizedTagOptions]
+  );
+
+  const quickExcludeTagOptions = useMemo(() => {
+    if (normalizedTagOptions.length === 0) return [];
+    const baseList =
+      normalizedTagOptions.length <= 4
+        ? [...normalizedTagOptions]
+        : normalizedTagOptions.filter((item) => NEGATIVE_TAG_PATTERN.test(item.name || ''));
+
+    return baseList.sort((a, b) => {
+      if (a.name === BAD_DELAY_TAG_NAME) return -1;
+      if (b.name === BAD_DELAY_TAG_NAME) return 1;
+      return 0;
+    });
+  }, [normalizedTagOptions]);
+
+  const isTagExcluded = (tagName) => normalizedExcludeTagFilter.some((item) => getTagOptionName(item) === tagName);
+
+  const handleIncludeTagsChange = (_, newValue) => {
+    setTagFilter(newValue);
+    const nextNames = new Set(newValue.map(getTagOptionName));
+    if (nextNames.size > 0) {
+      setExcludeTagFilter((prev) => prev.filter((item) => !nextNames.has(getTagOptionName(item))));
+    }
+  };
+
+  const handleExcludeTagsChange = (_, newValue) => {
+    setExcludeTagFilter(newValue);
+    const nextNames = new Set(newValue.map(getTagOptionName));
+    if (nextNames.size > 0) {
+      setTagFilter((prev) => prev.filter((item) => !nextNames.has(getTagOptionName(item))));
+    }
+  };
+
+  const toggleQuickExcludeTag = (tagOption) => {
+    const tagName = getTagOptionName(tagOption);
+    if (!tagName) return;
+    if (isTagExcluded(tagName)) {
+      setExcludeTagFilter((prev) => prev.filter((item) => getTagOptionName(item) !== tagName));
+    } else {
+      setExcludeTagFilter((prev) => [...prev, tagOption]);
+      setTagFilter((prev) => prev.filter((item) => getTagOptionName(item) !== tagName));
+    }
+  };
+
+  // 快捷筛选激活态判定
+  const isDelayOkActive = delayStatusFilter === 'success' && String(maxDelay) === '999';
+  const isFastActive = delayStatusFilter === 'success' && String(maxDelay) === '300';
+  const isNotFailedActive = delayStatusFilter === 'not_failed';
+  const isHighPurityActive =
+    Array.isArray(purityTiers) && purityTiers.length === 2 && purityTiers.includes('S') && purityTiers.includes('A');
+  const isNativeResidentialActive = ipType === 'native' && residentialType === 'residential';
+
+  const handleToggleDelayOk = () => {
+    if (isDelayOkActive) {
+      setDelayStatusFilter('');
+      setMaxDelay('');
+      if (badDelayTagOption) {
+        setExcludeTagFilter((prev) => prev.filter((item) => getTagOptionName(item) !== BAD_DELAY_TAG_NAME));
+      }
+    } else {
+      setDelayStatusFilter('success');
+      setMaxDelay('999');
+      if (badDelayTagOption) {
+        setExcludeTagFilter((prev) =>
+          prev.some((item) => getTagOptionName(item) === BAD_DELAY_TAG_NAME) ? prev : [...prev, badDelayTagOption]
+        );
+        setTagFilter((prev) => prev.filter((item) => getTagOptionName(item) !== BAD_DELAY_TAG_NAME));
+      }
+    }
+  };
+
+  const handleToggleFast = () => {
+    if (isFastActive) {
+      setDelayStatusFilter('');
+      setMaxDelay('');
+    } else {
+      setDelayStatusFilter('success');
+      setMaxDelay('300');
+    }
+  };
+
+  const handleToggleNotFailed = () => {
+    setDelayStatusFilter(isNotFailedActive ? '' : 'not_failed');
+  };
+
+  const handleToggleHighPurity = () => {
+    setPurityTiers(isHighPurityActive ? [] : ['S', 'A']);
+  };
+
+  const handleToggleNativeResidential = () => {
+    if (isNativeResidentialActive) {
+      setIpType('');
+      setResidentialType('');
+    } else {
+      setIpType('native');
+      setResidentialType('residential');
+    }
+  };
+
+  const buildQuickPresetChipSx = (active, accentColor) => ({
+    height: 26,
+    fontSize: 12,
+    fontWeight: active ? 700 : 500,
+    borderRadius: 1.75,
+    transition: 'all 0.16s ease',
+    color: active ? (isDark ? '#0f172a' : '#ffffff') : tokens.primaryText,
+    bgcolor: active ? accentColor : tokens.nestedPanelSurface,
+    border: '1px solid',
+    borderColor: active ? accentColor : tokens.softBorder,
+    '&:hover': {
+      bgcolor: active ? accentColor : withAlpha(accentColor, isDark ? 0.16 : 0.1),
+      borderColor: accentColor
+    }
+  });
+
+  const excludeAccent = isDark ? '#fb7185' : '#e11d48';
 
   const updateUnlockRule = (index, patch) => {
     setUnlockRules(normalizedUnlockRules.map((rule, ruleIndex) => (ruleIndex === index ? { ...rule, ...patch } : rule)));
@@ -123,6 +265,73 @@ export default function NodeFilters({
       flexWrap="wrap"
       useFlexGap
     >
+      {/* 快捷筛选胶囊栏 */}
+      <Stack
+        direction="row"
+        spacing={0.85}
+        flexWrap="wrap"
+        useFlexGap
+        alignItems="center"
+        sx={{
+          width: '100%',
+          pb: 1.25,
+          borderBottom: '1px dashed',
+          borderColor: tokens.softBorder
+        }}
+      >
+        <Typography variant="caption" fontWeight={700} sx={{ color: tokens.secondaryText, mr: 0.5, whiteSpace: 'nowrap' }}>
+          ⚡ {t('nodes.filters.quickPresets.title')}
+        </Typography>
+        <Chip
+          clickable
+          size="small"
+          label={`✅ ${t('nodes.filters.quickPresets.delayOk')}`}
+          onClick={handleToggleDelayOk}
+          sx={buildQuickPresetChipSx(isDelayOkActive, isDark ? '#34d399' : '#059669')}
+        />
+        <Chip
+          clickable
+          size="small"
+          label={`⚡ ${t('nodes.filters.quickPresets.fastNodes')}`}
+          onClick={handleToggleFast}
+          sx={buildQuickPresetChipSx(isFastActive, isDark ? '#38bdf8' : '#0284c7')}
+        />
+        <Chip
+          clickable
+          size="small"
+          label={`🛡️ ${t('nodes.filters.quickPresets.excludeFailed')}`}
+          onClick={handleToggleNotFailed}
+          sx={buildQuickPresetChipSx(isNotFailedActive, isDark ? '#60a5fa' : '#2563eb')}
+        />
+        {quickExcludeTagOptions.map((opt) => {
+          const active = isTagExcluded(opt.name);
+          return (
+            <Chip
+              key={`quick-exclude-${opt.name}`}
+              clickable
+              size="small"
+              label={`🚫 ${t('nodes.filters.quickPresets.excludeTag', { tag: opt.name })}`}
+              onClick={() => toggleQuickExcludeTag(opt)}
+              sx={buildQuickPresetChipSx(active, excludeAccent)}
+            />
+          );
+        })}
+        <Chip
+          clickable
+          size="small"
+          label={`🏆 ${t('nodes.filters.quickPresets.highPurity')}`}
+          onClick={handleToggleHighPurity}
+          sx={buildQuickPresetChipSx(isHighPurityActive, isDark ? '#fbbf24' : '#d97706')}
+        />
+        <Chip
+          clickable
+          size="small"
+          label={`🏠 ${t('nodes.filters.quickPresets.nativeResidential')}`}
+          onClick={handleToggleNativeResidential}
+          sx={buildQuickPresetChipSx(isNativeResidentialActive, isDark ? '#a78bfa' : '#7c3aed')}
+        />
+      </Stack>
+
       <FormControl size="small" sx={{ minWidth: 120, ...fieldControlSx }}>
         <InputLabel>{t('nodes.filters.group')}</InputLabel>
         <Select value={groupFilter} label={t('nodes.filters.group')} onChange={(e) => setGroupFilter(e.target.value)} variant={'outlined'}>
@@ -174,7 +383,7 @@ export default function NodeFilters({
           ))}
         </Select>
       </FormControl>
-      <FormControl size="small" sx={{ minWidth: 100, ...fieldControlSx }}>
+      <FormControl size="small" sx={{ minWidth: 145, ...fieldControlSx }}>
         <InputLabel>{t('nodes.filters.delayStatus')}</InputLabel>
         <Select value={delayStatusFilter} label={t('nodes.filters.delayStatus')} onChange={(e) => setDelayStatusFilter(e.target.value)}>
           {STATUS_OPTIONS.map((opt) => (
@@ -184,7 +393,7 @@ export default function NodeFilters({
           ))}
         </Select>
       </FormControl>
-      <FormControl size="small" sx={{ minWidth: 100, ...fieldControlSx }}>
+      <FormControl size="small" sx={{ minWidth: 145, ...fieldControlSx }}>
         <InputLabel>{t('nodes.filters.speedStatus')}</InputLabel>
         <Select value={speedStatusFilter} label={t('nodes.filters.speedStatus')} onChange={(e) => setSpeedStatusFilter(e.target.value)}>
           {STATUS_OPTIONS.map((opt) => (
@@ -196,7 +405,8 @@ export default function NodeFilters({
       </FormControl>
       <TextField
         size="small"
-        placeholder={t('nodes.filters.maxDelay')}
+        label={t('nodes.filters.maxDelay')}
+        placeholder="999"
         type="number"
         value={maxDelay}
         onChange={(e) => setMaxDelay(e.target.value)}
@@ -205,7 +415,8 @@ export default function NodeFilters({
       />
       <TextField
         size="small"
-        placeholder={t('nodes.filters.minSpeed')}
+        label={t('nodes.filters.minSpeed')}
+        placeholder="5"
         type="number"
         value={minSpeed}
         onChange={(e) => setMinSpeed(e.target.value)}
@@ -214,7 +425,8 @@ export default function NodeFilters({
       />
       <TextField
         size="small"
-        placeholder={t('nodes.filters.maxFraudScore')}
+        label={t('nodes.filters.maxFraudScore')}
+        placeholder="50"
         type="number"
         value={maxFraudScore}
         onChange={(e) => setMaxFraudScore(e.target.value)}
@@ -356,57 +568,129 @@ export default function NodeFilters({
           )}
         />
       )}
-      {tagOptions && tagOptions.length > 0 && (
-        <Autocomplete
-          multiple
-          size="small"
-          options={tagOptions}
-          value={tagFilter}
-          onChange={(_, newValue) => setTagFilter(newValue)}
-          sx={{ minWidth: 150, ...fieldControlSx }}
-          getOptionLabel={(option) => option.name || option}
-          isOptionEqualToValue={(option, value) => option.name === (value.name || value)}
-          renderOption={(props, option) => {
-            const { key, ...otherProps } = props;
+      <Autocomplete
+        multiple
+        size="small"
+        disableCloseOnSelect
+        options={tagFilterOptions}
+        value={normalizedTagFilter}
+        onChange={handleIncludeTagsChange}
+        sx={{ minWidth: 185, maxWidth: 280, ...fieldControlSx }}
+        getOptionLabel={getTagDisplayLabel}
+        isOptionEqualToValue={(option, value) => getTagOptionName(option) === getTagOptionName(value)}
+        renderOption={(props, option) => {
+          const { key, ...otherProps } = props;
+          const isUntagged = getTagOptionName(option) === UNTAGGED_NODE_FILTER_VALUE;
+          return (
+            <li key={key} {...otherProps}>
+              <Box
+                sx={{
+                  width: 11,
+                  height: 11,
+                  borderRadius: '50%',
+                  backgroundColor: isUntagged ? 'transparent' : option.color || tokens.palette.primary.main,
+                  border: isUntagged ? `1.5px dashed ${tokens.secondaryText}` : 'none',
+                  mr: 1,
+                  flexShrink: 0
+                }}
+              />
+              {getTagDisplayLabel(option)}
+            </li>
+          );
+        }}
+        renderTags={(value, getTagProps) =>
+          value.map((option, index) => {
+            const { key, ...tagProps } = getTagProps({ index });
+            const isUntagged = getTagOptionName(option) === UNTAGGED_NODE_FILTER_VALUE;
+            const chipColor = isUntagged ? theme.palette.text.secondary : option.color || theme.palette.primary.main;
             return (
-              <li key={key} {...otherProps}>
-                <Box
-                  sx={{
-                    width: 12,
-                    height: 12,
-                    borderRadius: '50%',
-                    backgroundColor: option.color || tokens.palette.primary.main,
-                    mr: 1,
-                    flexShrink: 0
-                  }}
-                />
-                {option.name}
-              </li>
+              <Chip
+                key={key}
+                label={getTagDisplayLabel(option)}
+                size="small"
+                sx={{
+                  ...getNodeColorChipSx(theme, tokens, chipColor, { deletable: true }),
+                  bgcolor: tokens.isDark ? withAlpha(chipColor, 0.14) : undefined,
+                  borderColor: tokens.isDark ? withAlpha(chipColor, 0.34) : undefined
+                }}
+                {...tagProps}
+              />
             );
-          }}
-          renderTags={(value, getTagProps) =>
-            value.map((option, index) => {
-              const { key, ...tagProps } = getTagProps({ index });
-              return (
-                <Chip
-                  key={key}
-                  label={option.name || option}
-                  size="small"
-                  sx={{
-                    ...getNodeColorChipSx(theme, tokens, option.color || theme.palette.primary.main, { deletable: true }),
-                    bgcolor: tokens.isDark ? withAlpha(option.color || theme.palette.primary.main, 0.12) : undefined,
-                    borderColor: tokens.isDark ? withAlpha(option.color || theme.palette.primary.main, 0.3) : undefined
-                  }}
-                  {...tagProps}
-                />
-              );
-            })
-          }
-          renderInput={(params) => (
-            <TextField {...params} label={t('nodes.filters.tags')} placeholder={t('nodes.filters.tagsPlaceholder')} sx={fieldControlSx} />
-          )}
-        />
-      )}
+          })
+        }
+        renderInput={(params) => (
+          <TextField
+            {...params}
+            label={t('nodes.filters.tags')}
+            placeholder={normalizedTagFilter.length === 0 ? t('nodes.filters.tagsPlaceholder') : ''}
+            sx={fieldControlSx}
+          />
+        )}
+      />
+      <Autocomplete
+        multiple
+        size="small"
+        disableCloseOnSelect
+        options={tagFilterOptions}
+        value={normalizedExcludeTagFilter}
+        onChange={handleExcludeTagsChange}
+        sx={{ minWidth: 185, maxWidth: 280, ...fieldControlSx }}
+        getOptionLabel={getTagDisplayLabel}
+        isOptionEqualToValue={(option, value) => getTagOptionName(option) === getTagOptionName(value)}
+        renderOption={(props, option) => {
+          const { key, ...otherProps } = props;
+          const isUntagged = getTagOptionName(option) === UNTAGGED_NODE_FILTER_VALUE;
+          return (
+            <li key={key} {...otherProps}>
+              <Box
+                sx={{
+                  width: 11,
+                  height: 11,
+                  borderRadius: '50%',
+                  backgroundColor: isUntagged ? 'transparent' : option.color || excludeAccent,
+                  border: isUntagged ? `1.5px dashed ${excludeAccent}` : 'none',
+                  mr: 1,
+                  flexShrink: 0
+                }}
+              />
+              {getTagDisplayLabel(option)}
+            </li>
+          );
+        }}
+        renderTags={(value, getTagProps) =>
+          value.map((option, index) => {
+            const { key, ...tagProps } = getTagProps({ index });
+            return (
+              <Chip
+                key={key}
+                label={`🚫 ${getTagDisplayLabel(option)}`}
+                size="small"
+                {...tagProps}
+                sx={{
+                  height: 22,
+                  fontWeight: 600,
+                  color: excludeAccent,
+                  bgcolor: withAlpha(excludeAccent, isDark ? 0.18 : 0.1),
+                  border: '1px solid',
+                  borderColor: withAlpha(excludeAccent, isDark ? 0.45 : 0.36),
+                  '& .MuiChip-deleteIcon': {
+                    color: withAlpha(excludeAccent, 0.78),
+                    '&:hover': { color: excludeAccent }
+                  }
+                }}
+              />
+            );
+          })
+        }
+        renderInput={(params) => (
+          <TextField
+            {...params}
+            label={t('nodes.filters.excludeTags')}
+            placeholder={normalizedExcludeTagFilter.length === 0 ? t('nodes.filters.excludeTagsPlaceholder') : ''}
+            sx={fieldControlSx}
+          />
+        )}
+      />
       <Box sx={{ width: '100%', minWidth: 320 }}>
         <Accordion
           expanded={unlockExpanded}
@@ -570,6 +854,8 @@ NodeFilters.propTypes = {
   setCountryFilter: PropTypes.func.isRequired,
   tagFilter: PropTypes.array.isRequired,
   setTagFilter: PropTypes.func.isRequired,
+  excludeTagFilter: PropTypes.array.isRequired,
+  setExcludeTagFilter: PropTypes.func.isRequired,
   protocolFilter: PropTypes.string.isRequired,
   setProtocolFilter: PropTypes.func.isRequired,
   groupOptions: PropTypes.array.isRequired,

@@ -14,7 +14,18 @@ import { getNodeThemeTokens } from '../nodeTheme';
 /**
  * 移动端节点卡片列表
  */
-export default function NodeMobileList({ nodes, page, rowsPerPage, selectedNodes, tagColorMap, protocolMeta, onSelect, onViewDetails }) {
+export default function NodeMobileList({
+  nodes,
+  page,
+  rowsPerPage,
+  selectedNodes,
+  tagColorMap,
+  protocolMeta,
+  onSelect,
+  onQuickIncludeTag,
+  onQuickExcludeTag,
+  onViewDetails
+}) {
   const theme = useTheme();
   const { t } = useTranslation();
   const { isDark } = useResolvedColorScheme();
@@ -37,6 +48,8 @@ export default function NodeMobileList({ nodes, page, rowsPerPage, selectedNodes
           tagColorMap={tagColorMap}
           protocolMeta={protocolMeta}
           onSelect={onSelect}
+          onQuickIncludeTag={onQuickIncludeTag}
+          onQuickExcludeTag={onQuickExcludeTag}
           onViewDetails={onViewDetails}
         />
       ))}
@@ -52,5 +65,7 @@ NodeMobileList.propTypes = {
   tagColorMap: PropTypes.object,
   protocolMeta: PropTypes.array,
   onSelect: PropTypes.func.isRequired,
+  onQuickIncludeTag: PropTypes.func,
+  onQuickExcludeTag: PropTypes.func,
   onViewDetails: PropTypes.func.isRequired
 };

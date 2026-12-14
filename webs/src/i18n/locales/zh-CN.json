@@ -2353,7 +2353,8 @@
       "editProtocol": "协议参数",
       "edit": "编辑",
       "delete": "删除",
-      "puritySortTooltip": "点击按多源 IP 纯净度评分排序（越低越纯净）"
+      "puritySortTooltip": "点击按多源 IP 纯净度评分排序（越低越纯净）",
+      "tagQuickActionTooltip": "点击只看「{{tag}}」 · 点击 × 一键排除「{{tag}}」"
     },
     "profileSelect": {
       "title": "选择检测策略",
@@ -2391,8 +2392,8 @@
       "ipType": "IP类型",
       "countryCode": "国家代码",
       "countryPlaceholder": "选择国家",
-      "tags": "标签",
-      "tagsPlaceholder": "选择标签",
+      "tags": "包含标签",
+      "tagsPlaceholder": "选择包含标签或无标签",
       "unlock": {
         "title": "解锁筛选",
         "summary": "{{count}} 条规则 · {{mode}}",
@@ -2409,7 +2410,19 @@
         "addRule": "新增解锁规则"
       },
       "purityTiers": "纯净度档位",
-      "purityTiersPlaceholder": "选择 S / A / B / C / D / 未检测"
+      "purityTiersPlaceholder": "选择 S / A / B / C / D / 未检测",
+      "excludeTags": "排除标签",
+      "excludeTagsPlaceholder": "选择要排除的标签",
+      "untaggedOption": "无标签 (-)",
+      "quickPresets": {
+        "title": "快捷筛选",
+        "delayOk": "延迟达标 (<1000ms)",
+        "fastNodes": "极速节点 (≤300ms)",
+        "excludeFailed": "排除超时/失败",
+        "excludeTag": "排除「{{tag}}」",
+        "highPurity": "高纯净 (S / A)",
+        "nativeResidential": "原生 + 住宅"
+      }
     },
     "purity": {
       "tiers": {
@@ -3865,7 +3878,9 @@
       "success": "成功",
       "timeout": "超时",
       "error": "失败",
-      "all": "全部"
+      "all": "全部",
+      "notFailed": "排除超时/失败",
+      "failedOrTimeout": "超时或失败"
     },
     "ipType": {
       "native": "原生IP",

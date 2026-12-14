@@ -292,6 +292,7 @@ export default function NodeList() {
 
   // 标签相关状态
   const [tagFilter, setTagFilter] = useState([]);
+  const [excludeTagFilter, setExcludeTagFilter] = useState([]);
   const [tagOptions, setTagOptions] = useState([]);
   const [tagColorMap, setTagColorMap] = useState({});
   const [batchTagDialogOpen, setBatchTagDialogOpen] = useState(false);
@@ -350,6 +351,9 @@ export default function NodeList() {
         }
         if (filterParams.tags && filterParams.tags.length > 0) {
           params['tags[]'] = filterParams.tags.map((t) => t.name || t);
+        }
+        if (filterParams.excludeTags && filterParams.excludeTags.length > 0) {
+          params['excludeTags[]'] = filterParams.excludeTags.map((t) => t.name || t);
         }
         if (filterParams.sortBy) params.sortBy = filterParams.sortBy;
         if (filterParams.sortOrder) params.sortOrder = filterParams.sortOrder;
@@ -482,6 +486,7 @@ export default function NodeList() {
         unlockRuleMode: unlockRuleMode,
         countries: countryFilter,
         tags: tagFilter,
+        excludeTags: excludeTagFilter,
         sortBy: sortBy,
         sortOrder: sortOrder,
         page: 0, // 筛选条件变化时重置到第一页
@@ -515,6 +520,7 @@ export default function NodeList() {
     unlockRuleMode,
     countryFilter,
     tagFilter,
+    excludeTagFilter,
     sortBy,
     sortOrder,
     fetchNodes,
@@ -541,6 +547,7 @@ export default function NodeList() {
     setDelayStatusFilter('');
     setCountryFilter([]);
     setTagFilter([]);
+    setExcludeTagFilter([]);
     setProtocolFilter('');
     setResidentialType('');
     setIpType('');
@@ -570,6 +577,7 @@ export default function NodeList() {
     unlockRuleMode: unlockRuleMode,
     countries: countryFilter,
     tags: tagFilter,
+    excludeTags: excludeTagFilter,
     sortBy: sortBy,
     sortOrder: sortOrder,
     page: page,
@@ -602,6 +610,9 @@ export default function NodeList() {
     }
     if (filters.tags && filters.tags.length > 0) {
       params['tags[]'] = filters.tags.map((tag) => tag.name || tag);
+    }
+    if (filters.excludeTags && filters.excludeTags.length > 0) {
+      params['excludeTags[]'] = filters.excludeTags.map((tag) => tag.name || tag);
     }
     if (filters.sortBy) params.sortBy = filters.sortBy;
     if (filters.sortOrder) params.sortOrder = filters.sortOrder;
@@ -668,6 +679,7 @@ export default function NodeList() {
     protocolFilter,
     countryFilter,
     tagFilter,
+    excludeTagFilter,
     residentialType,
     ipType,
     qualityStatus,
@@ -1198,6 +1210,9 @@ export default function NodeList() {
         if (filters.tags && filters.tags.length > 0) {
           params['tags[]'] = filters.tags.map((t) => t.name || t);
         }
+        if (filters.excludeTags && filters.excludeTags.length > 0) {
+          params['excludeTags[]'] = filters.excludeTags.map((t) => t.name || t);
+        }
 
         const response = await getNodeIds(params);
         const allIds = response.data || [];
@@ -1224,6 +1239,47 @@ export default function NodeList() {
       setSelectedNodes([...selectedNodes, node]);
     }
   };
+
+  const resolveTagFilterOption = useCallback(
+    (tagName) => {
+      const matched = tagOptions.find((item) => item.name === tagName);
+      if (matched) return matched;
+      return { name: tagName, color: tagColorMap?.[tagName] };
+    },
+    [tagColorMap, tagOptions]
+  );
+
+  // 列表标签快捷包含切换（互斥清理排除标签）
+  const handleQuickIncludeTag = useCallback(
+    (tagName) => {
+      if (!tagName) return;
+      setTagFilter((prev) => {
+        const exists = prev.some((item) => (item.name || item) === tagName);
+        if (exists) {
+          return prev.filter((item) => (item.name || item) !== tagName);
+        }
+        return [...prev, resolveTagFilterOption(tagName)];
+      });
+      setExcludeTagFilter((prev) => prev.filter((item) => (item.name || item) !== tagName));
+    },
+    [resolveTagFilterOption]
+  );
+
+  // 列表标签快捷排除切换（互斥清理包含标签）
+  const handleQuickExcludeTag = useCallback(
+    (tagName) => {
+      if (!tagName) return;
+      setExcludeTagFilter((prev) => {
+        const exists = prev.some((item) => (item.name || item) === tagName);
+        if (exists) {
+          return prev.filter((item) => (item.name || item) !== tagName);
+        }
+        return [...prev, resolveTagFilterOption(tagName)];
+      });
+      setTagFilter((prev) => prev.filter((item) => (item.name || item) !== tagName));
+    },
+    [resolveTagFilterOption]
+  );
 
   // 排序处理
   const handleSort = (field) => {
@@ -1384,6 +1440,8 @@ export default function NodeList() {
         setCountryFilter={setCountryFilter}
         tagFilter={tagFilter}
         setTagFilter={setTagFilter}
+        excludeTagFilter={excludeTagFilter}
+        setExcludeTagFilter={setExcludeTagFilter}
         protocolFilter={protocolFilter}
         setProtocolFilter={setProtocolFilter}
         groupOptions={groupOptions}
@@ -1432,6 +1490,8 @@ export default function NodeList() {
           tagColorMap={tagColorMap}
           protocolMeta={protocolMeta}
           onSelect={handleSelectNode}
+          onQuickIncludeTag={handleQuickIncludeTag}
+          onQuickExcludeTag={handleQuickExcludeTag}
           onViewDetails={(node) => {
             setDetailsNode(node);
             setDetailsPanelOpen(true);
@@ -1456,6 +1516,8 @@ export default function NodeList() {
           onCopy={copyToClipboard}
           onEdit={handleEditNode}
           onDelete={handleDeleteNode}
+          onQuickIncludeTag={handleQuickIncludeTag}
+          onQuickExcludeTag={handleQuickExcludeTag}
           onViewDetails={(node) => {
             setDetailsNode(node);
             setDetailsPanelOpen(true);

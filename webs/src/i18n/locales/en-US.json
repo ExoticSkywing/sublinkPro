@@ -2355,7 +2355,8 @@
       "editProtocol": "Protocol",
       "edit": "Edit",
       "delete": "Delete",
-      "puritySortTooltip": "Click to sort by multi-source IP purity score (lower is cleaner)"
+      "puritySortTooltip": "Click to sort by multi-source IP purity score (lower is cleaner)",
+      "tagQuickActionTooltip": "Click to filter \"{{tag}}\" · Click × to exclude \"{{tag}}\""
     },
     "profileSelect": {
       "title": "Select Check Strategy",
@@ -2393,8 +2394,8 @@
       "ipType": "IP type",
       "countryCode": "Country code",
       "countryPlaceholder": "Select country",
-      "tags": "Tags",
-      "tagsPlaceholder": "Select tags",
+      "tags": "Include Tags",
+      "tagsPlaceholder": "Select included tags or untagged",
       "unlock": {
         "title": "Unlock filter",
         "summary": "{{count}} rules · {{mode}}",
@@ -2411,7 +2412,19 @@
         "addRule": "Add unlock rule"
       },
       "purityTiers": "Purity tier",
-      "purityTiersPlaceholder": "Select S / A / B / C / D / Untested"
+      "purityTiersPlaceholder": "Select S / A / B / C / D / Untested",
+      "excludeTags": "Exclude Tags",
+      "excludeTagsPlaceholder": "Select tags to exclude",
+      "untaggedOption": "Untagged (-)",
+      "quickPresets": {
+        "title": "Quick Filters",
+        "delayOk": "Delay OK (<1000ms)",
+        "fastNodes": "Fast (≤300ms)",
+        "excludeFailed": "Exclude Timeout/Failed",
+        "excludeTag": "Exclude \"{{tag}}\"",
+        "highPurity": "High Purity (S / A)",
+        "nativeResidential": "Native + Residential"
+      }
     },
     "purity": {
       "tiers": {
@@ -3867,7 +3880,9 @@
       "success": "Success",
       "timeout": "Timeout",
       "error": "Failed",
-      "all": "All"
+      "all": "All",
+      "notFailed": "Exclude Timeout/Failed",
+      "failedOrTimeout": "Timeout or Failed"
     },
     "ipType": {
       "native": "Native IP",

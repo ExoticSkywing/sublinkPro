@@ -68,6 +68,8 @@ export default function NodeTable({
   onCopy,
   onEdit,
   onDelete,
+  onQuickIncludeTag,
+  onQuickExcludeTag,
   onViewDetails,
   onColumnResize,
   onOpenRawProtocol
@@ -512,8 +514,14 @@ export default function NodeTable({
                   selected={isSelected(node)}
                   sx={getTableRowSx(isSelected(node))}
                   onClick={(e) => {
-                    // 点击复选框或操作按钮时不触发详情
-                    if (e.target.closest('button') || e.target.closest('input[type="checkbox"]')) return;
+                    // 点击复选框、操作按钮或直点标签时不触发详情
+                    if (
+                      e.target.closest('button') ||
+                      e.target.closest('input[type="checkbox"]') ||
+                      e.target.closest('[data-stop-row-click="true"]')
+                    ) {
+                      return;
+                    }
                     onViewDetails(node);
                   }}
                 >
@@ -598,19 +606,57 @@ export default function NodeTable({
                   </TableCell>
                   <TableCell>
                     {node.Tags ? (
-                      <Box sx={{ display: 'flex', gap: 0.375, flexWrap: 'wrap', width: '100%' }}>
+                      <Box data-stop-row-click="true" sx={{ display: 'flex', gap: 0.375, flexWrap: 'wrap', width: '100%' }}>
                         {node.Tags.split(',')
-                          .filter((t) => t.trim())
+                          .filter((tag) => tag.trim())
                           .map((tag, idx) => {
                             const tagName = tag.trim();
                             const tagColor = tagColorMap?.[tagName] || tokens.palette.primary.main;
-                            return (
+                            const hasQuickActions = Boolean(onQuickIncludeTag || onQuickExcludeTag);
+                            const chip = (
                               <Chip
                                 key={idx}
                                 label={tagName}
                                 size="small"
-                                sx={{ fontSize: '10px', height: 18, ...getNodeTagChipSx(theme, tokens, tagColor) }}
+                                onClick={
+                                  onQuickIncludeTag
+                                    ? (e) => {
+                                        e.stopPropagation();
+                                        onQuickIncludeTag(tagName);
+                                      }
+                                    : undefined
+                                }
+                                onDelete={
+                                  onQuickExcludeTag
+                                    ? (e) => {
+                                        e.stopPropagation();
+                                        onQuickExcludeTag(tagName);
+                                      }
+                                    : undefined
+                                }
+                                sx={{
+                                  fontSize: '10px',
+                                  height: 20,
+                                  cursor: hasQuickActions ? 'pointer' : 'default',
+                                  ...getNodeTagChipSx(theme, tokens, tagColor, { deletable: Boolean(onQuickExcludeTag) }),
+                                  '& .MuiChip-deleteIcon': {
+                                    fontSize: 13,
+                                    mr: 0.35
+                                  }
+                                }}
                               />
+                            );
+                            return hasQuickActions ? (
+                              <Tooltip
+                                key={`tag-tip-${idx}`}
+                                title={t('nodes.table.tagQuickActionTooltip', { tag: tagName })}
+                                arrow
+                                enterDelay={250}
+                              >
+                                {chip}
+                              </Tooltip>
+                            ) : (
+                              chip
                             );
                           })}
                       </Box>
@@ -852,6 +898,8 @@ NodeTable.propTypes = {
   onCopy: PropTypes.func.isRequired,
   onEdit: PropTypes.func.isRequired,
   onDelete: PropTypes.func.isRequired,
+  onQuickIncludeTag: PropTypes.func,
+  onQuickExcludeTag: PropTypes.func,
   onViewDetails: PropTypes.func.isRequired,
   onColumnResize: PropTypes.func.isRequired
 };

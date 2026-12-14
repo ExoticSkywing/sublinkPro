@@ -1067,6 +1067,9 @@ func (node *Node) List() ([]Node, error) {
 	return nodes, nil
 }
 
+// UntaggedNodeFilterValue 无标签虚拟过滤值，可用于 NodeFilter.Tags（仅看无标签）与 NodeFilter.ExcludeTags（排除无标签）。
+const UntaggedNodeFilterValue = "__untagged__"
+
 type NodeFilter struct {
 	Search          string   // 搜索关键词（匹配节点名称或链接）
 	Group           string   // 分组过滤
@@ -1074,10 +1077,11 @@ type NodeFilter struct {
 	Protocol        string   // 协议类型过滤（如 vmess, vless, trojan 等）
 	MaxDelay        int      // 最大延迟(ms)，只显示延迟在此值以下的节点
 	MinSpeed        float64  // 最低速度(MB/s)，只显示速度在此值以上的节点
-	SpeedStatus     string   // 速度状态过滤: untested, success, timeout, error
-	DelayStatus     string   // 延迟状态过滤: untested, success, timeout, error
+	SpeedStatus     string   // 速度状态过滤: untested, success, timeout, error, not_failed, failed_or_timeout
+	DelayStatus     string   // 延迟状态过滤: untested, success, timeout, error, not_failed, failed_or_timeout
 	Countries       []string // 国家代码过滤
-	Tags            []string // 标签过滤（匹配任一标签的节点）
+	Tags            []string // 包含标签过滤（OR：匹配任一标签，支持 "__untagged__" 表示无标签）
+	ExcludeTags     []string // 排除标签过滤（NOR：命中任一标签即排除，支持 "__untagged__" 表示排除无标签）
 	SortBy          string   // 排序字段: "delay"、"speed" 或 "purity"
 	SortOrder       string   // 排序顺序: "asc" 或 "desc"
 	MaxFraudScore   int      // 最大欺诈评分（0=不限制）
@@ -1242,6 +1246,85 @@ func matchNodeQualityStatus(n Node, qualityStatus string) bool {
 	}
 }
 
+func parseNodeTagSet(raw string) map[string]bool {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	tagSet := make(map[string]bool, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			tagSet[trimmed] = true
+		}
+	}
+	if len(tagSet) == 0 {
+		return nil
+	}
+	return tagSet
+}
+
+func getNodeDelayStatusValue(n Node) string {
+	if status := strings.TrimSpace(n.DelayStatus); status != "" {
+		return status
+	}
+	if n.DelayTime == -1 {
+		return "timeout"
+	}
+	if n.DelayTime > 0 {
+		return "success"
+	}
+	return "untested"
+}
+
+func getNodeSpeedStatusValue(n Node) string {
+	if status := strings.TrimSpace(n.SpeedStatus); status != "" {
+		return status
+	}
+	if n.Speed == -1 {
+		return "error"
+	}
+	if n.Speed > 0 {
+		return "success"
+	}
+	return "untested"
+}
+
+func matchNodeDelayStatus(n Node, delayStatus string) bool {
+	filterStatus := strings.TrimSpace(delayStatus)
+	if filterStatus == "" || filterStatus == "all" {
+		return true
+	}
+	status := getNodeDelayStatusValue(n)
+	switch filterStatus {
+	case "success":
+		return status == "success" && n.DelayTime > 0
+	case "not_failed":
+		return status != "timeout" && status != "error"
+	case "failed_or_timeout":
+		return status == "timeout" || status == "error"
+	default:
+		return status == filterStatus
+	}
+}
+
+func matchNodeSpeedStatus(n Node, speedStatus string) bool {
+	filterStatus := strings.TrimSpace(speedStatus)
+	if filterStatus == "" || filterStatus == "all" {
+		return true
+	}
+	status := getNodeSpeedStatusValue(n)
+	switch filterStatus {
+	case "success":
+		return status == "success"
+	case "not_failed":
+		return status != "timeout" && status != "error"
+	case "failed_or_timeout":
+		return status == "timeout" || status == "error"
+	default:
+		return status == filterStatus
+	}
+}
+
 // ListWithFilters 根据过滤条件获取节点列表
 func (node *Node) ListWithFilters(filter NodeFilter) ([]Node, error) {
 	// 预处理搜索关键词
@@ -1253,10 +1336,18 @@ func (node *Node) ListWithFilters(filter NodeFilter) ([]Node, error) {
 		countryMap[c] = true
 	}
 
-	// 创建标签映射，加速查找
-	tagMap := make(map[string]bool)
+	// 创建包含/排除标签映射，加速查找
+	tagMap := make(map[string]bool, len(filter.Tags))
 	for _, t := range filter.Tags {
-		tagMap[t] = true
+		if trimmed := strings.TrimSpace(t); trimmed != "" {
+			tagMap[trimmed] = true
+		}
+	}
+	excludeTagMap := make(map[string]bool, len(filter.ExcludeTags))
+	for _, t := range filter.ExcludeTags {
+		if trimmed := strings.TrimSpace(t); trimmed != "" {
+			excludeTagMap[trimmed] = true
+		}
 	}
 	excludeMap := make(map[int]bool)
 	for _, id := range filter.ExcludeIDs {
@@ -1349,34 +1440,46 @@ func (node *Node) ListWithFilters(filter NodeFilter) ([]Node, error) {
 			}
 		}
 
-		// 标签过滤：节点需要包含至少一个所选标签
-		if len(tagMap) > 0 {
-			nodeTags := strings.Split(n.Tags, ",")
-			hasMatchingTag := false
-			for _, tag := range nodeTags {
-				tag = strings.TrimSpace(tag)
-				if tag != "" && tagMap[tag] {
-					hasMatchingTag = true
-					break
+		// 标签过滤：包含标签（OR，支持 __untagged__）与排除标签（NOR，支持 __untagged__）
+		if len(tagMap) > 0 || len(excludeTagMap) > 0 {
+			nodeTagSet := parseNodeTagSet(n.Tags)
+			hasAnyTag := len(nodeTagSet) > 0
+
+			if len(tagMap) > 0 {
+				hasMatchingTag := tagMap[UntaggedNodeFilterValue] && !hasAnyTag
+				if !hasMatchingTag {
+					for tag := range nodeTagSet {
+						if tagMap[tag] {
+							hasMatchingTag = true
+							break
+						}
+					}
+				}
+				if !hasMatchingTag {
+					return false
 				}
 			}
-			if !hasMatchingTag {
-				return false
+
+			if len(excludeTagMap) > 0 {
+				if excludeTagMap[UntaggedNodeFilterValue] && !hasAnyTag {
+					return false
+				}
+				for tag := range nodeTagSet {
+					if excludeTagMap[tag] {
+						return false
+					}
+				}
 			}
 		}
 
-		// 速度状态过滤
-		if filter.SpeedStatus != "" {
-			if n.SpeedStatus != filter.SpeedStatus {
-				return false
-			}
+		// 速度状态过滤（支持基础状态与 not_failed / failed_or_timeout 复合状态）
+		if !matchNodeSpeedStatus(n, filter.SpeedStatus) {
+			return false
 		}
 
-		// 延迟状态过滤
-		if filter.DelayStatus != "" {
-			if n.DelayStatus != filter.DelayStatus {
-				return false
-			}
+		// 延迟状态过滤（支持基础状态与 not_failed / failed_or_timeout 复合状态）
+		if !matchNodeDelayStatus(n, filter.DelayStatus) {
+			return false
 		}
 
 		// 协议类型过滤

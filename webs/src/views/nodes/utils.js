@@ -808,8 +808,13 @@ export const NODE_STATUS = {
   UNTESTED: 'untested', // 未测试
   SUCCESS: 'success', // 成功
   TIMEOUT: 'timeout', // 超时
-  ERROR: 'error' // 错误
+  ERROR: 'error', // 错误
+  NOT_FAILED: 'not_failed', // 排除超时/失败
+  FAILED_OR_TIMEOUT: 'failed_or_timeout' // 超时或失败
 };
+
+// 无标签虚拟筛选项常量（与后端 models.UntaggedNodeFilterValue 对齐）
+export const UNTAGGED_NODE_FILTER_VALUE = '__untagged__';
 
 export { QUALITY_STATUS_OPTIONS };
 
@@ -819,7 +824,9 @@ export const STATUS_OPTIONS = [
   { value: NODE_STATUS.UNTESTED, label: 'Untested', labelKey: 'nodeConditions.status.untested', color: 'default' },
   { value: NODE_STATUS.SUCCESS, label: 'Success', labelKey: 'nodeConditions.status.success', color: 'success' },
   { value: NODE_STATUS.TIMEOUT, label: 'Timeout', labelKey: 'nodeConditions.status.timeout', color: 'warning' },
-  { value: NODE_STATUS.ERROR, label: 'Failed', labelKey: 'nodeConditions.status.error', color: 'error' }
+  { value: NODE_STATUS.ERROR, label: 'Failed', labelKey: 'nodeConditions.status.error', color: 'error' },
+  { value: NODE_STATUS.NOT_FAILED, label: 'Exclude Timeout/Failed', labelKey: 'nodeConditions.status.notFailed', color: 'info' },
+  { value: NODE_STATUS.FAILED_OR_TIMEOUT, label: 'Timeout or Failed', labelKey: 'nodeConditions.status.failedOrTimeout', color: 'error' }
 ];
 
 // 速度颜色 (基于数值)

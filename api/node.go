@@ -173,14 +173,44 @@ func parseIntList(c *gin.Context, keys []string) []int {
 	return ids
 }
 
+func parseStringListQuery(c *gin.Context, arrayKey, csvKey string) []string {
+	normalize := func(items []string) []string {
+		if len(items) == 0 {
+			return nil
+		}
+		seen := make(map[string]bool, len(items))
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			trimmed := strings.TrimSpace(item)
+			if trimmed == "" || seen[trimmed] {
+				continue
+			}
+			seen[trimmed] = true
+			out = append(out, trimmed)
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+
+	if parsed := normalize(c.QueryArray(arrayKey)); len(parsed) > 0 {
+		return parsed
+	}
+	if csv := strings.TrimSpace(c.Query(csvKey)); csv != "" {
+		return normalize(strings.Split(csv, ","))
+	}
+	return nil
+}
+
 func buildNodeFilterFromQuery(c *gin.Context) models.NodeFilter {
 	filter := models.NodeFilter{
 		Search:      c.Query("search"),
 		Group:       c.Query("group"),
 		Source:      c.Query("source"),
 		Protocol:    c.Query("protocol"),
-		SpeedStatus: c.Query("speedStatus"),
-		DelayStatus: c.Query("delayStatus"),
+		SpeedStatus: strings.TrimSpace(c.Query("speedStatus")),
+		DelayStatus: strings.TrimSpace(c.Query("delayStatus")),
 		SortBy:      c.Query("sortBy"),
 		SortOrder:   c.Query("sortOrder"),
 	}
@@ -204,7 +234,8 @@ func buildNodeFilterFromQuery(c *gin.Context) models.NodeFilter {
 	}
 
 	filter.Countries = c.QueryArray("countries[]")
-	filter.Tags = c.QueryArray("tags[]")
+	filter.Tags = parseStringListQuery(c, "tags[]", "tags")
+	filter.ExcludeTags = parseStringListQuery(c, "excludeTags[]", "excludeTags")
 	filter.PurityTier = normalizePurityTiersCSV(c.Query("purityTier"))
 	filter.PurityTiers = parsePurityTiersFromQuery(c)
 	filter.ResidentialType = normalizeResidentialType(c.Query("residentialType"))

@@ -34,7 +34,16 @@ import { getNodePanelSx, getNodeTagChipSx, getNodeThemeTokens } from '../nodeThe
  * 移动端节点卡片组件（精简版）
  * 只显示核心信息，点击卡片打开详情面板
  */
-export default function NodeCard({ node, isSelected, tagColorMap, protocolMeta, onSelect, onViewDetails }) {
+export default function NodeCard({
+  node,
+  isSelected,
+  tagColorMap,
+  protocolMeta,
+  onSelect,
+  onQuickIncludeTag,
+  onQuickExcludeTag,
+  onViewDetails
+}) {
   const { t } = useTranslation();
   const theme = useTheme();
   const { isDark } = useResolvedColorScheme();
@@ -60,8 +69,8 @@ export default function NodeCard({ node, isSelected, tagColorMap, protocolMeta, 
         cursor: 'pointer'
       }}
       onClick={(e) => {
-        // 点击复选框时不触发详情
-        if (e.target.closest('input[type="checkbox"]')) return;
+        // 点击复选框或快捷标签时不触发详情
+        if (e.target.closest('input[type="checkbox"]') || e.target.closest('[data-stop-row-click="true"]')) return;
         onViewDetails(node);
       }}
     >
@@ -258,19 +267,52 @@ export default function NodeCard({ node, isSelected, tagColorMap, protocolMeta, 
 
         {/* 标签区 */}
         {node.Tags && (
-          <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
+          <Stack data-stop-row-click="true" direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
             {node.Tags.split(',')
-              .filter((t) => t.trim())
+              .filter((tag) => tag.trim())
               .map((tag, idx) => {
                 const tagName = tag.trim();
                 const tagColor = tagColorMap?.[tagName] || tokens.palette.primary.main;
-                return (
+                const hasQuickActions = Boolean(onQuickIncludeTag || onQuickExcludeTag);
+                const chip = (
                   <Chip
                     key={`tag-${idx}`}
                     label={tagName}
                     size="small"
-                    sx={{ fontSize: '10px', height: 20, ...getNodeTagChipSx(theme, tokens, tagColor) }}
+                    onClick={
+                      onQuickIncludeTag
+                        ? (e) => {
+                            e.stopPropagation();
+                            onQuickIncludeTag(tagName);
+                          }
+                        : undefined
+                    }
+                    onDelete={
+                      onQuickExcludeTag
+                        ? (e) => {
+                            e.stopPropagation();
+                            onQuickExcludeTag(tagName);
+                          }
+                        : undefined
+                    }
+                    sx={{
+                      fontSize: '10px',
+                      height: 20,
+                      cursor: hasQuickActions ? 'pointer' : 'default',
+                      ...getNodeTagChipSx(theme, tokens, tagColor, { deletable: Boolean(onQuickExcludeTag) }),
+                      '& .MuiChip-deleteIcon': {
+                        fontSize: 13,
+                        mr: 0.35
+                      }
+                    }}
                   />
+                );
+                return hasQuickActions ? (
+                  <Tooltip key={`tag-tip-${idx}`} title={t('nodes.table.tagQuickActionTooltip', { tag: tagName })} arrow enterDelay={250}>
+                    {chip}
+                  </Tooltip>
+                ) : (
+                  chip
                 );
               })}
           </Stack>
@@ -326,5 +368,7 @@ NodeCard.propTypes = {
   tagColorMap: PropTypes.object,
   protocolMeta: PropTypes.array,
   onSelect: PropTypes.func.isRequired,
+  onQuickIncludeTag: PropTypes.func,
+  onQuickExcludeTag: PropTypes.func,
   onViewDetails: PropTypes.func.isRequired
 };
