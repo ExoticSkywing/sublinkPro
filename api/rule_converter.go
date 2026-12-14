@@ -593,7 +593,11 @@ func generateClashProxyGroups(groups []ACLProxyGroup, enableIncludeAll bool) str
 
 func isClashProxyPlaceholder(val string) bool {
 	switch val {
-	case "__ALL_PROXIES__", protocol.PuritySANonHKPlaceholder, protocol.PuritySAPlaceholder:
+	case "__ALL_PROXIES__",
+		protocol.PuritySANonHKPlaceholder,
+		protocol.PuritySAPlaceholder,
+		protocol.PurityUnder30NonHKPlaceholder,
+		protocol.PurityUnder30Placeholder:
 		return true
 	default:
 		return false

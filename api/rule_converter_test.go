@@ -278,18 +278,23 @@ func TestRuleConverterPreservesPurityPlaceholders(t *testing.T) {
 	inlineACL := strings.Join([]string{
 		"[custom]",
 		"custom_proxy_group=🚩 节点选择`select`[]👋 手动切换",
+		"custom_proxy_group=⚡ 非港自动`url-test`^(?!.*(?:🇭🇰|香港)).*$``http://www.gstatic.com/generate_204`300,,50",
 		"custom_proxy_group=👋 手动切换`select`.*",
 		"custom_proxy_group=💬 AI&谷歌 (建议手动固定)`select`" + protocol.PuritySANonHKPlaceholder,
+		"custom_proxy_group=💬 AI&谷歌 (务必固定节点)`select`[]⚡ 非港自动`" + protocol.PurityUnder30NonHKPlaceholder + "`[]🇹🇼 台湾手动 🕹`[]🚩 节点选择",
 		"custom_proxy_group=TikTok`select`" + protocol.PuritySANonHKPlaceholder,
 		"custom_proxy_group=全区纯净`select`" + protocol.PuritySAPlaceholder,
+		"custom_proxy_group=全区30分高纯`select`" + protocol.PurityUnder30Placeholder,
 		"custom_proxy_group=显式纯净`select`[]" + protocol.PuritySANonHKPlaceholder,
 		"custom_proxy_group=🇭🇰 香港手动 🕹`select`(^(?=.*(?:🇭🇰|香港)).*$)",
 	}, "\n")
 
 	wantInline := map[string][]string{
 		"💬 AI&谷歌 (建议手动固定)": {protocol.PuritySANonHKPlaceholder},
+		"💬 AI&谷歌 (务必固定节点)": {"⚡ 非港自动", protocol.PurityUnder30NonHKPlaceholder, "🇹🇼 台湾手动 🕹", "🚩 节点选择"},
 		"TikTok":           {protocol.PuritySANonHKPlaceholder},
 		"全区纯净":             {protocol.PuritySAPlaceholder},
+		"全区30分高纯":          {protocol.PurityUnder30Placeholder},
 		"显式纯净":             {protocol.PuritySANonHKPlaceholder},
 	}
 

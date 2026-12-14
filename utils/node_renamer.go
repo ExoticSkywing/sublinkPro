@@ -514,19 +514,98 @@ func ISOToFlag(isoCode string) string {
 	return flag
 }
 
-// FormatPurityLabel 根据纯净度档位与住宅属性返回可读优质标签（仅 S/A 档输出“家宽”或“原生”，其余留空）。
-func FormatPurityLabel(purityTier string, isResidential bool, qualityStatus string) string {
-	if qualityStatus != qualityStatusSuccess {
+var (
+	residentialNameKeywords = []string{"家宽", "家寬", "家庭宽带", "家庭寬帶", "住宅"}
+	nativeNameKeywords      = []string{"原生"}
+)
+
+func hasResidentialNameKeyword(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, kw := range residentialNameKeywords {
+		if strings.Contains(name, kw) {
+			return true
+		}
+	}
+	return strings.Contains(strings.ToLower(name), "residential")
+}
+
+func hasNativeNameKeyword(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, kw := range nativeNameKeywords {
+		if strings.Contains(name, kw) {
+			return true
+		}
+	}
+	return strings.Contains(strings.ToLower(name), "native")
+}
+
+// ResolvePurityLabel 根据 <30 分三层互斥规则返回可读优质属性标签：
+// 准入门槛：qualityStatus=="success" && 0<=purityScore<30 && purityTier!="D"；
+// 第1层（家宽优先）：isResidential -> "家宽"（即使同时原生也仅输出"家宽"）；
+// 第2层（纯原生）：!isBroadcast -> "原生"；
+// 第3层（其余 <30 分广播机房）：返回 ""。
+func ResolvePurityLabel(purityScore int, purityTier string, isResidential, isBroadcast bool, qualityStatus string) string {
+	if !strings.EqualFold(strings.TrimSpace(qualityStatus), qualityStatusSuccess) {
 		return ""
 	}
+	if purityScore < 0 || purityScore >= 30 {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(purityTier), "D") {
+		return ""
+	}
+	if isResidential {
+		return "家宽"
+	}
+	if !isBroadcast {
+		return "原生"
+	}
+	return ""
+}
+
+// ResolvePurityLabelForName 在 ResolvePurityLabel 基础上结合上游节点原名做智能复用去重：
+// - label=="家宽" 且原名已含 家宽/家寬/家庭宽带/家庭寬帶/住宅/residential 时返回 ""；
+// - label=="原生" 且原名已含 原生/native 或任何家宽/住宅关键词时返回 ""（避免向“家庭宽带”节点冲突追加“原生”）。
+func ResolvePurityLabelForName(baseName string, purityScore int, purityTier string, isResidential, isBroadcast bool, qualityStatus string) string {
+	label := ResolvePurityLabel(purityScore, purityTier, isResidential, isBroadcast, qualityStatus)
+	if label == "" || strings.TrimSpace(baseName) == "" {
+		return label
+	}
+	switch label {
+	case "家宽":
+		if hasResidentialNameKeyword(baseName) {
+			return ""
+		}
+	case "原生":
+		if hasNativeNameKeyword(baseName) || hasResidentialNameKeyword(baseName) {
+			return ""
+		}
+	}
+	return label
+}
+
+// ResolvePurityBaseNameForRule 根据命名规则是否包含 $Name / $LinkName，确定用于 $PurityLabel 去重的基准原名。
+func ResolvePurityBaseNameForRule(rule string, info NodeInfo) string {
+	if strings.Contains(rule, "$Name") {
+		return info.Name
+	}
+	if strings.Contains(rule, "$LinkName") {
+		return info.LinkName
+	}
+	return ""
+}
+
+// FormatPurityLabel 保留向后兼容签名（基于档位与住宅属性委托至 ResolvePurityLabel）。
+func FormatPurityLabel(purityTier string, isResidential bool, qualityStatus string) string {
 	switch strings.ToUpper(strings.TrimSpace(purityTier)) {
 	case "S":
-		return "家宽"
+		return ResolvePurityLabel(0, "S", true, false, qualityStatus)
 	case "A":
-		if isResidential {
-			return "家宽"
-		}
-		return "原生"
+		return ResolvePurityLabel(15, "A", isResidential, false, qualityStatus)
 	default:
 		return ""
 	}
@@ -563,7 +642,7 @@ func RenameNode(rule string, info NodeInfo) string {
 	if rule == "" {
 		return info.Name
 	}
-	result := CollapseSpaces(NewNodeNameReplacer(info)(rule))
+	result := CollapseSpaces(NewNodeNameReplacerForRule(rule, info)(rule))
 	if result == "" {
 		return info.Name
 	}
@@ -572,6 +651,15 @@ func RenameNode(rule string, info NodeInfo) string {
 
 // NewNodeNameReplacer prepares variable values that can be applied to each plain-text part of a rule.
 func NewNodeNameReplacer(info NodeInfo) func(string) string {
+	return newNodeNameReplacer(info, "")
+}
+
+// NewNodeNameReplacerForRule 按给定规则感知 $Name / $LinkName 以支持 $PurityLabel 原名智能去重。
+func NewNodeNameReplacerForRule(rule string, info NodeInfo) func(string) string {
+	return newNodeNameReplacer(info, ResolvePurityBaseNameForRule(rule, info))
+}
+
+func newNodeNameReplacer(info NodeInfo, purityBaseName string) func(string) string {
 	// 如果国家代码为空，使用"未知"
 	linkCountry := info.LinkCountry
 	if linkCountry == "" {
@@ -626,7 +714,7 @@ func NewNodeNameReplacer(info NodeInfo) func(string) string {
 		{"$SpeedIcon", FormatSpeedIcon(info.Speed, info.SpeedStatus)},
 		{"$DelayIcon", FormatDelayIcon(info.DelayTime, info.DelayStatus)},
 		{"$FraudScoreIcon", FormatFraudScoreIcon(info.FraudScore, info.QualityStatus)},
-		{"$PurityLabel", FormatPurityLabel(info.PurityTier, info.IsResidential, info.QualityStatus)},
+		{"$PurityLabel", ResolvePurityLabelForName(purityBaseName, info.PurityScore, info.PurityTier, info.IsResidential, info.IsBroadcast, info.QualityStatus)},
 		{"$PurityScore", func() string {
 			if info.QualityStatus == qualityStatusSuccess && info.PurityScore >= 0 {
 				return fmt.Sprintf("%d", info.PurityScore)

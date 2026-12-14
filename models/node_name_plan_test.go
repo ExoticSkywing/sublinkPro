@@ -155,12 +155,12 @@ func TestNodeNamePlanPurityLabelAndDuplicateIndexSpaceCollapse(t *testing.T) {
 	})
 
 	nodes := []Node{
-		{ID: 1, LinkName: "tw-s", Link: "ss://1", LinkCountry: "TW", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierS, IsResidential: true},
-		{ID: 2, LinkName: "tw-a-res", Link: "ss://2", LinkCountry: "TW", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierA, IsResidential: true},
-		{ID: 3, LinkName: "us-a-dc", Link: "ss://3", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierA, IsResidential: false},
-		{ID: 4, LinkName: "us-b", Link: "ss://4", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierB, IsResidential: false},
-		{ID: 5, LinkName: "us-c", Link: "ss://5", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierC, IsResidential: false},
-		{ID: 6, LinkName: "us-u", Link: "ss://6", LinkCountry: "US", QualityStatus: QualityStatusUntested, PurityTier: ""},
+		{ID: 1, LinkName: "tw-s", Link: "ss://1", LinkCountry: "TW", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierS, PurityScore: 6, IsResidential: true},
+		{ID: 2, LinkName: "tw-a-res", Link: "ss://2", LinkCountry: "TW", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierA, PurityScore: 18, IsResidential: true},
+		{ID: 3, LinkName: "us-a-dc", Link: "ss://3", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierA, PurityScore: 14, IsResidential: false, IsBroadcast: false},
+		{ID: 4, LinkName: "us-b", Link: "ss://4", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierB, PurityScore: 36, IsResidential: false},
+		{ID: 5, LinkName: "us-c", Link: "ss://5", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierC, PurityScore: 55, IsResidential: false},
+		{ID: 6, LinkName: "us-u", Link: "ss://6", LinkCountry: "US", QualityStatus: QualityStatusUntested, PurityTier: "", PurityScore: -1},
 	}
 
 	const rule = "$Flag$LinkCountryName $PurityLabel $DuplicateIndex"
@@ -177,11 +177,11 @@ func TestNodeNamePlanPurityLabelAndDuplicateIndexSpaceCollapse(t *testing.T) {
 		t.Fatalf("planned purity names = %#v, want %#v", plan.NodeNames, want)
 	}
 
-	// 验证含 $ServiceMarks 的复合规则同样折叠多余双空格
+	// 验证含 $ServiceMarks 的复合规则同样折叠多余双空格，并支持 $Name 原名智能去重
 	marksRule := `$Flag$LinkCountryName $PurityLabel $DuplicateIndex$ServiceMarks({"prefix":" · ","services":[{"provider":"openai","label":"GPT","acceptedStatuses":["available"]}]})`
 	marksNodes := []Node{
-		{ID: 10, LinkName: "us-b1", Link: "ss://10", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierB, UnlockSummary: `{"providers":[{"provider":"openai","status":"available"}]}`},
-		{ID: 11, LinkName: "us-b2", Link: "ss://11", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierB, UnlockSummary: `{"providers":[{"provider":"openai","status":"available"}]}`},
+		{ID: 10, LinkName: "us-b1", Link: "ss://10", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierB, PurityScore: 36, UnlockSummary: `{"providers":[{"provider":"openai","status":"available"}]}`},
+		{ID: 11, LinkName: "us-b2", Link: "ss://11", LinkCountry: "US", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierB, PurityScore: 42, UnlockSummary: `{"providers":[{"provider":"openai","status":"available"}]}`},
 	}
 	marksPlan := BuildNodeNamePlan(marksNodes, "", marksRule, nil)
 	wantMarks := []string{
@@ -190,6 +190,24 @@ func TestNodeNamePlanPurityLabelAndDuplicateIndexSpaceCollapse(t *testing.T) {
 	}
 	if !reflect.DeepEqual(marksPlan.NodeNames, wantMarks) {
 		t.Fatalf("marks+purity names = %#v, want %#v", marksPlan.NodeNames, wantMarks)
+	}
+
+	dedupMarksRule := `$Name $PurityLabel $DuplicateIndex$ServiceMarks({"prefix":" · ","services":[{"provider":"openai","label":"GPT","acceptedStatuses":["available"]}]})`
+	dedupNodes := []Node{
+		{ID: 20, Name: "pro-家庭宽带-美国Wave-10X", LinkName: "pro-家庭宽带-美国Wave-10X", Link: "ss://20", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierS, PurityScore: 8, IsResidential: true, UnlockSummary: `{"providers":[{"provider":"openai","status":"available"}]}`},
+		{ID: 21, Name: "pro-家庭宽带-日本Rakuten-2x", LinkName: "pro-家庭宽带-日本Rakuten-2x", Link: "ss://21", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierA, PurityScore: 16, IsResidential: false, IsBroadcast: false},
+		{ID: 22, Name: "lite-新加坡02", LinkName: "lite-新加坡02", Link: "ss://22", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierS, PurityScore: 10, IsResidential: true},
+		{ID: 23, Name: "pro-台湾01", LinkName: "pro-台湾01", Link: "ss://23", QualityStatus: QualityStatusSuccess, PurityTier: PurityTierA, PurityScore: 14, IsResidential: false, IsBroadcast: false},
+	}
+	dedupPlan := BuildNodeNamePlan(dedupNodes, "", dedupMarksRule, nil)
+	wantDedup := []string{
+		"pro-家庭宽带-美国Wave-10X · GPT",
+		"pro-家庭宽带-日本Rakuten-2x",
+		"lite-新加坡02 家宽",
+		"pro-台湾01 原生",
+	}
+	if !reflect.DeepEqual(dedupPlan.NodeNames, wantDedup) {
+		t.Fatalf("dedup marks+purity names = %#v, want %#v", dedupPlan.NodeNames, wantDedup)
 	}
 }
 

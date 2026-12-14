@@ -218,6 +218,7 @@ func TestFormatPurityLabelAndSpaceCollapse(t *testing.T) {
 		LinkCountryName: "美国",
 		QualityStatus:   "success",
 		PurityTier:      "B",
+		PurityScore:     36,
 		DuplicateIndex:  1,
 	}); got != "🇺🇸美国 1" {
 		t.Fatalf("B-tier duplicate collapsed rename = %q, want %q", got, "🇺🇸美国 1")
@@ -229,9 +230,132 @@ func TestFormatPurityLabelAndSpaceCollapse(t *testing.T) {
 		LinkCountryName: "美国",
 		QualityStatus:   "success",
 		PurityTier:      "A",
+		PurityScore:     14,
 		IsResidential:   false,
+		IsBroadcast:     false,
 		DuplicateIndex:  0,
 	}); got != "🇺🇸美国 原生" {
 		t.Fatalf("A-tier native rename = %q, want %q", got, "🇺🇸美国 原生")
+	}
+}
+
+func TestResolvePurityLabelUnder30AndSmartNameDedup(t *testing.T) {
+	labelCases := []struct {
+		name          string
+		score         int
+		tier          string
+		isResidential bool
+		isBroadcast   bool
+		status        string
+		want          string
+	}{
+		{"tier1 native residential <30 -> only 家宽", 8, "S", true, false, "success", "家宽"},
+		{"tier1 broadcast residential <30 -> 家宽", 24, "B", true, true, "success", "家宽"},
+		{"tier2 pure native datacenter <30 -> 原生", 14, "A", false, false, "success", "原生"},
+		{"tier2 pure native B <30 -> 原生", 29, "B", false, false, "success", "原生"},
+		{"tier3 broadcast datacenter <30 -> empty", 22, "B", false, true, "success", ""},
+		{"score == 30 residential -> empty", 30, "A", true, false, "success", ""},
+		{"score > 30 native -> empty", 45, "B", false, false, "success", ""},
+		{"tier D even if score <30 -> empty", 15, "D", true, false, "success", ""},
+		{"negative score -> empty", -1, "S", true, false, "success", ""},
+		{"untested status -> empty", 5, "S", true, false, "untested", ""},
+		{"failed status -> empty", 5, "S", true, false, "failed", ""},
+	}
+	for _, tc := range labelCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResolvePurityLabel(tc.score, tc.tier, tc.isResidential, tc.isBroadcast, tc.status); got != tc.want {
+				t.Fatalf("ResolvePurityLabel(%d, %q, res=%v, bc=%v, %q) = %q, want %q",
+					tc.score, tc.tier, tc.isResidential, tc.isBroadcast, tc.status, got, tc.want)
+			}
+		})
+	}
+
+	const nameRule = "$Name $PurityLabel $DuplicateIndex"
+	renameCases := []struct {
+		name string
+		info NodeInfo
+		want string
+	}{
+		{
+			name: "upstream 家庭宽带 skips duplicate 家宽",
+			info: NodeInfo{Name: "pro-家庭宽带-美国Wave-10X", QualityStatus: "success", PurityScore: 8, PurityTier: "S", IsResidential: true},
+			want: "pro-家庭宽带-美国Wave-10X",
+		},
+		{
+			name: "upstream 家宽 skips duplicate 家宽",
+			info: NodeInfo{Name: "pxsn-🇹🇼台湾动态三网|家宽3", QualityStatus: "success", PurityScore: 5, PurityTier: "S", IsResidential: true},
+			want: "pxsn-🇹🇼台湾动态三网|家宽3",
+		},
+		{
+			name: "upstream Residential skips duplicate 家宽",
+			info: NodeInfo{Name: "US-Residential-01", QualityStatus: "success", PurityScore: 10, PurityTier: "S", IsResidential: true},
+			want: "US-Residential-01",
+		},
+		{
+			name: "plain name appends 家宽",
+			info: NodeInfo{Name: "lite-新加坡02", QualityStatus: "success", PurityScore: 12, PurityTier: "S", IsResidential: true},
+			want: "lite-新加坡02 家宽",
+		},
+		{
+			name: "upstream 家庭宽带 skips conflicting 原生",
+			info: NodeInfo{Name: "pro-家庭宽带-日本Rakuten-2x", QualityStatus: "success", PurityScore: 18, PurityTier: "A", IsResidential: false, IsBroadcast: false},
+			want: "pro-家庭宽带-日本Rakuten-2x",
+		},
+		{
+			name: "upstream 原生 skips duplicate 原生",
+			info: NodeInfo{Name: "pxsn-🇺🇸美国|原生-1", QualityStatus: "success", PurityScore: 14, PurityTier: "A", IsResidential: false, IsBroadcast: false},
+			want: "pxsn-🇺🇸美国|原生-1",
+		},
+		{
+			name: "upstream Native skips duplicate 原生",
+			info: NodeInfo{Name: "JP-Native-01", QualityStatus: "success", PurityScore: 16, PurityTier: "A", IsResidential: false, IsBroadcast: false},
+			want: "JP-Native-01",
+		},
+		{
+			name: "plain name appends 原生",
+			info: NodeInfo{Name: "pro-台湾01", QualityStatus: "success", PurityScore: 15, PurityTier: "A", IsResidential: false, IsBroadcast: false},
+			want: "pro-台湾01 原生",
+		},
+		{
+			name: "clean broadcast <30 stays clean without suffix",
+			info: NodeInfo{Name: "pro-日本02", QualityStatus: "success", PurityScore: 25, PurityTier: "B", IsResidential: false, IsBroadcast: true, DuplicateIndex: 1},
+			want: "pro-日本02 1",
+		},
+		{
+			name: "score >=30 gets no suffix",
+			info: NodeInfo{Name: "pro-美国03", QualityStatus: "success", PurityScore: 30, PurityTier: "A", IsResidential: true},
+			want: "pro-美国03",
+		},
+	}
+	for _, tc := range renameCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RenameNode(nameRule, tc.info); got != tc.want {
+				t.Fatalf("RenameNode(%q, %q) = %q, want %q", nameRule, tc.info.Name, got, tc.want)
+			}
+		})
+	}
+
+	// 验证 $LinkName 规则按 info.LinkName 去重，且不含 $Name/$LinkName 的国家规则不做抑制
+	if got := RenameNode("$LinkName $PurityLabel", NodeInfo{
+		Name:          "custom-alias",
+		LinkName:      "台湾住宅专线",
+		QualityStatus: "success",
+		PurityScore:   6,
+		PurityTier:    "S",
+		IsResidential: true,
+	}); got != "台湾住宅专线" {
+		t.Fatalf("$LinkName dedup = %q, want %q", got, "台湾住宅专线")
+	}
+	if got := RenameNode("$Flag$LinkCountryName $PurityLabel", NodeInfo{
+		Name:            "pro-家庭宽带-美国Wave-10X",
+		LinkName:        "pro-家庭宽带-美国Wave-10X",
+		LinkCountry:     "US",
+		LinkCountryName: "美国",
+		QualityStatus:   "success",
+		PurityScore:     6,
+		PurityTier:      "S",
+		IsResidential:   true,
+	}); got != "🇺🇸美国 家宽" {
+		t.Fatalf("non-$Name rule should NOT suppress $PurityLabel, got %q", got)
 	}
 }

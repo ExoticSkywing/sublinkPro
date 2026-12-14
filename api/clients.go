@@ -1020,6 +1020,8 @@ func buildPreparedMihomoYAML(c *gin.Context, prepared preparedClientResponse) (m
 					PurityScore:     v.PurityScore,
 					LinkCountry:     v.LinkCountry,
 					QualityStatus:   v.QualityStatus,
+					IsResidential:   v.IsResidential,
+					IsBroadcast:     v.IsBroadcast,
 				})
 			}
 			continue
@@ -1055,6 +1057,8 @@ func buildPreparedMihomoYAML(c *gin.Context, prepared preparedClientResponse) (m
 				PurityScore:     v.PurityScore,
 				LinkCountry:     v.LinkCountry,
 				QualityStatus:   v.QualityStatus,
+				IsResidential:   v.IsResidential,
+				IsBroadcast:     v.IsBroadcast,
 			})
 		}
 	}

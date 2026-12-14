@@ -888,3 +888,267 @@ func TestClashSubscriptionPurityPlaceholderEndToEnd(t *testing.T) {
 		}
 	})
 }
+
+func TestClashSubscriptionUnder30NonHKEndToEnd(t *testing.T) {
+	setupPurityAPITestDB(t)
+	utils.SetProtocolLinkFuncs(protocol.GetProtocolLabelFromLink, protocol.RenameNodeLink)
+	t.Cleanup(func() {
+		utils.SetProtocolLinkFuncs(nil, nil)
+	})
+
+	tplDir := filepath.Join("..", ".agents", ".tmp", "clash-under30-e2e")
+	if err := os.MkdirAll(tplDir, 0o755); err != nil {
+		t.Fatalf("mkdir temp template dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tplDir) })
+
+	aclContent := strings.Join([]string{
+		"[custom]",
+		"custom_proxy_group=🚩 节点选择`select`[]👋 手动切换",
+		"custom_proxy_group=⚡ 非港自动`url-test`^(?!.*(?:🇭🇰|香港)).*$`http://www.gstatic.com/generate_204`300,,50",
+		"custom_proxy_group=💬 AI&谷歌 (务必固定节点)`select`[]⚡ 非港自动`" + protocol.PurityUnder30NonHKPlaceholder + "`[]🇹🇼 台湾手动 🕹`[]👋 手动切换`[]🚩 节点选择",
+		"custom_proxy_group=🇹🇼 台湾手动 🕹`select`(^(?=.*(?:🇹🇼|台湾|TW)).*$)",
+		"custom_proxy_group=👋 手动切换`select`.*",
+	}, "\n")
+	_, parsedGroups := parseACLConfig(aclContent)
+	proxyGroupsYAML := generateClashProxyGroups(parsedGroups, true)
+	tplContent := "mode: rule\nproxies: []\n" + proxyGroupsYAML + "\nrules:\n  - MATCH,🚩 节点选择\n"
+	tplPath := filepath.Join(tplDir, "under30_e2e.yaml")
+	if err := os.WriteFile(tplPath, []byte(tplContent), 0o600); err != nil {
+		t.Fatalf("write template: %v", err)
+	}
+
+	nodes := []*models.Node{
+		{
+			Name:          "直连-香港",
+			LinkName:      "直连-香港",
+			Link:          "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@203.0.113.201:8388#hk-whois-gb",
+			Source:        "manual",
+			LinkCountry:   "GB",
+			QualityStatus: models.QualityStatusSuccess,
+			IsResidential: true,
+			PurityScore:   4,
+			PurityTier:    models.PurityTierS,
+		},
+		{
+			Name:          "pro-家庭宽带-美国Wave-10X",
+			LinkName:      "pro-家庭宽带-美国Wave-10X",
+			Link:          "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@203.0.113.202:8388#us-res",
+			Source:        "manual",
+			LinkCountry:   "US",
+			QualityStatus: models.QualityStatusSuccess,
+			IsResidential: true,
+			IsBroadcast:   false,
+			PurityScore:   8,
+			PurityTier:    models.PurityTierS,
+		},
+		{
+			Name:          "lite-新加坡02",
+			LinkName:      "lite-新加坡02",
+			Link:          "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@203.0.113.203:8388#sg-res",
+			Source:        "manual",
+			LinkCountry:   "SG",
+			QualityStatus: models.QualityStatusSuccess,
+			IsResidential: true,
+			IsBroadcast:   false,
+			PurityScore:   12,
+			PurityTier:    models.PurityTierS,
+		},
+		{
+			Name:          "pro-台湾01",
+			LinkName:      "pro-台湾01",
+			Link:          "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@203.0.113.204:8388#tw-native",
+			Source:        "manual",
+			LinkCountry:   "TW",
+			QualityStatus: models.QualityStatusSuccess,
+			IsResidential: false,
+			IsBroadcast:   false,
+			PurityScore:   15,
+			PurityTier:    models.PurityTierA,
+		},
+		{
+			Name:          "pro-日本02",
+			LinkName:      "pro-日本02",
+			Link:          "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@203.0.113.205:8388#jp-broadcast-clean",
+			Source:        "manual",
+			LinkCountry:   "JP",
+			QualityStatus: models.QualityStatusSuccess,
+			IsResidential: false,
+			IsBroadcast:   true,
+			PurityScore:   24,
+			PurityTier:    models.PurityTierB,
+		},
+		{
+			Name:          "pro-德国35",
+			LinkName:      "pro-德国35",
+			Link:          "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@203.0.113.206:8388#de-35",
+			Source:        "manual",
+			LinkCountry:   "DE",
+			QualityStatus: models.QualityStatusSuccess,
+			IsResidential: false,
+			IsBroadcast:   false,
+			PurityScore:   35,
+			PurityTier:    models.PurityTierB,
+		},
+	}
+	subNodes := make([]models.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if err := n.Add(); err != nil {
+			t.Fatalf("add node %s: %v", n.Name, err)
+		}
+		subNodes = append(subNodes, *n)
+	}
+
+	subCfg, err := json.Marshal(map[string]any{"clash": tplPath, "udp": true, "cert": true})
+	if err != nil {
+		t.Fatalf("marshal sub config: %v", err)
+	}
+	sub := &models.Subcription{
+		Name:                  "clash-under30-e2e",
+		Config:                string(subCfg),
+		RefreshUsageOnRequest: false,
+		NodeNameRule:          "$Name $PurityLabel $DuplicateIndex",
+		Nodes:                 subNodes,
+	}
+	if err := sub.Add(); err != nil {
+		t.Fatalf("sub.Add: %v", err)
+	}
+	if err := sub.AddNode(); err != nil {
+		t.Fatalf("sub.AddNode: %v", err)
+	}
+
+	share := &models.SubscriptionShare{
+		SubscriptionID: sub.ID,
+		Token:          "token-under30-e2e",
+		Name:           "e2e",
+		Enabled:        true,
+		ExpireType:     models.ExpireTypeNever,
+	}
+	if err := share.Add(); err != nil {
+		t.Fatalf("share.Add: %v", err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/c/", GetClient)
+	req := httptest.NewRequest(http.MethodGet, "/c/?token=token-under30-e2e", nil)
+	req.Header.Set("User-Agent", "Clash/1.0")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /c/ status=%d body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.Bytes()
+	if _, err := mihomoconfig.Parse(body); err != nil {
+		t.Fatalf("mihomo rejected under30 Clash YAML: %v\n%s", err, string(body))
+	}
+
+	var parsed struct {
+		Proxies     []map[string]any `yaml:"proxies"`
+		ProxyGroups []struct {
+			Name    string   `yaml:"name"`
+			Proxies []string `yaml:"proxies"`
+		} `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal(body, &parsed); err != nil {
+		t.Fatalf("unmarshal YAML: %v", err)
+	}
+	for _, p := range parsed.Proxies {
+		for _, forbidden := range []string{"is_residential", "is_broadcast", "purity_score", "purity_tier", "quality_status", "link_country"} {
+			if _, leaked := p[forbidden]; leaked {
+				t.Fatalf("proxy %v leaked internal field %q", p["name"], forbidden)
+			}
+		}
+	}
+	var gotAI []string
+	for _, g := range parsed.ProxyGroups {
+		if g.Name == "💬 AI&谷歌 (务必固定节点)" {
+			gotAI = g.Proxies
+			break
+		}
+	}
+	wantAI := []string{
+		"⚡ 非港自动",
+		"pro-家庭宽带-美国Wave-10X", // 原名已含“家庭宽带”智能去重，Bucket 0 (8分)
+		"lite-新加坡02 家宽",       // Bucket 0 (12分)
+		"pro-台湾01 原生",         // Bucket 1 (15分)
+		"pro-日本02",            // Bucket 2 (24分广播机房无后缀)
+		"🇹🇼 台湾手动 🕹",
+		"👋 手动切换",
+		"🚩 节点选择",
+	}
+	if strings.Join(gotAI, ",") != strings.Join(wantAI, ",") {
+		t.Fatalf("AI&谷歌 (务必固定节点) proxies =\n  %#v\nwant:\n  %#v", gotAI, wantAI)
+	}
+
+	// Zero-match case: only HK (<30, blocked by name) + TW (score=35 >= 30) -> placeholder removed, escape hatches intact.
+	tw35 := &models.Node{
+		Name:          "pro-台湾35",
+		LinkName:      "pro-台湾35",
+		Link:          "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@203.0.113.207:8388#tw-35",
+		Source:        "manual",
+		LinkCountry:   "TW",
+		QualityStatus: models.QualityStatusSuccess,
+		IsResidential: false,
+		IsBroadcast:   false,
+		PurityScore:   35,
+		PurityTier:    models.PurityTierB,
+	}
+	if err := tw35.Add(); err != nil {
+		t.Fatalf("add tw35: %v", err)
+	}
+	subEmpty := &models.Subcription{
+		Name:                  "clash-under30-empty",
+		Config:                string(subCfg),
+		RefreshUsageOnRequest: false,
+		NodeNameRule:          "$Name $PurityLabel $DuplicateIndex",
+		Nodes:                 []models.Node{subNodes[0], *tw35},
+	}
+	if err := subEmpty.Add(); err != nil {
+		t.Fatalf("subEmpty.Add: %v", err)
+	}
+	if err := subEmpty.AddNode(); err != nil {
+		t.Fatalf("subEmpty.AddNode: %v", err)
+	}
+	shareEmpty := &models.SubscriptionShare{
+		SubscriptionID: subEmpty.ID,
+		Token:          "token-under30-empty",
+		Name:           "e2e-empty",
+		Enabled:        true,
+		ExpireType:     models.ExpireTypeNever,
+	}
+	if err := shareEmpty.Add(); err != nil {
+		t.Fatalf("shareEmpty.Add: %v", err)
+	}
+	reqEmpty := httptest.NewRequest(http.MethodGet, "/c/?token=token-under30-empty", nil)
+	reqEmpty.Header.Set("User-Agent", "Clash/1.0")
+	wEmpty := httptest.NewRecorder()
+	r.ServeHTTP(wEmpty, reqEmpty)
+	if wEmpty.Code != http.StatusOK {
+		t.Fatalf("GET /c/ empty status=%d body=%s", wEmpty.Code, wEmpty.Body.String())
+	}
+	bodyEmpty := wEmpty.Body.Bytes()
+	if _, err := mihomoconfig.Parse(bodyEmpty); err != nil {
+		t.Fatalf("mihomo rejected empty under30 Clash YAML: %v\n%s", err, string(bodyEmpty))
+	}
+	var parsedEmpty struct {
+		ProxyGroups []struct {
+			Name    string   `yaml:"name"`
+			Proxies []string `yaml:"proxies"`
+		} `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal(bodyEmpty, &parsedEmpty); err != nil {
+		t.Fatalf("unmarshal empty YAML: %v", err)
+	}
+	var gotEmptyAI []string
+	for _, g := range parsedEmpty.ProxyGroups {
+		if g.Name == "💬 AI&谷歌 (务必固定节点)" {
+			gotEmptyAI = g.Proxies
+			break
+		}
+	}
+	wantEmptyAI := []string{"⚡ 非港自动", "🇹🇼 台湾手动 🕹", "👋 手动切换", "🚩 节点选择"}
+	if strings.Join(gotEmptyAI, ",") != strings.Join(wantEmptyAI, ",") {
+		t.Fatalf("zero-match AI&谷歌 proxies = %#v, want %#v", gotEmptyAI, wantEmptyAI)
+	}
+}

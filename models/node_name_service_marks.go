@@ -19,6 +19,7 @@ type nodeNameRule struct {
 	legacy         string
 	parts          []nodeNamePart
 	duplicateIndex bool
+	purityBaseRule string
 }
 
 func (rule nodeNameRule) empty() bool {
@@ -88,6 +89,7 @@ func compileNodeNameRule(rule string) (nodeNameRule, *InvalidServiceMarks) {
 		if before != "" {
 			compiled.parts = append(compiled.parts, nodeNamePart{text: before})
 			compiled.duplicateIndex = compiled.duplicateIndex || strings.Contains(before, duplicateIndexVariable)
+			compiled.purityBaseRule += before
 		}
 		if start < 0 {
 			return compiled, nil
@@ -167,7 +169,7 @@ func (rule nodeNameRule) render(info utils.NodeInfo) string {
 	if len(rule.parts) == 0 {
 		return utils.RenameNode(rule.legacy, info)
 	}
-	replace := utils.NewNodeNameReplacer(info)
+	replace := utils.NewNodeNameReplacerForRule(rule.purityBaseRule, info)
 	var name strings.Builder
 	for _, part := range rule.parts {
 		if part.marks == nil {

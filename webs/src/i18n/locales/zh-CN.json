@@ -2633,7 +2633,7 @@
         "tagGroup": "标签组",
         "tagGroupDesc": "指定标签组中的标签(点击选择标签组)",
         "purityLabel": "家宽/原生",
-        "purityLabelDesc": "仅对 S/A 档优质节点输出“家宽”或“原生”，其余档位自动留空",
+        "purityLabelDesc": "<30分高纯标识：家宽优先，其次原生，原名已含时自动去重",
         "purityTier": "纯净度档位",
         "purityTierDesc": "多源 IP 纯净度五档评级（S/A/B/C/D）",
         "purityScore": "纯净度评分",
@@ -3406,7 +3406,7 @@
         "varTags": "所有标签(竖线分隔)",
         "varTagGroup": "指定标签组中的标签",
         "preview": "预览：",
-        "varPurityLabel": "优质属性标签（仅 S/A 档输出“家宽”或“原生”，其余档位留空）",
+        "varPurityLabel": "<30分高纯标识：家宽优先，其次原生，原名已含时自动去重（其余留空）",
         "varPurityTier": "多源 IP 纯净度档位（S / A / B / C / D）",
         "varPurityScore": "多源 IP 纯净度综合分（0-100，越低越纯净）"
       },

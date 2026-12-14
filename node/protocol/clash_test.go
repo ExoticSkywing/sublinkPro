@@ -1423,9 +1423,9 @@ func TestEncodeClashPurityPlaceholdersOrderGeoAndFallback(t *testing.T) {
 			// S 档（8 分、2 分，测试按分升序）
 			{Url: ssLink("1.1.1.6", "TW-S-8"), PurityTier: "S", PurityScore: 8, LinkCountry: "TW", QualityStatus: "success"},
 			{Url: ssLink("1.1.1.7", "US-S-2"), PurityTier: "S", PurityScore: 2, LinkCountry: "US", QualityStatus: "success"},
-			// 原始名字叫“直连-香港01”，但实测落地国家为 US，必须信任 LinkCountry 放行！
-			{Url: ssLink("1.1.1.8", "直连-香港01"), PurityTier: "A", PurityScore: 14, LinkCountry: "US", QualityStatus: "success"},
-			// LinkCountry 为空时的兜底名称判断：香港名排除，DEMO-JP 放行（不误伤 MO 子串）
+			// 原始名字叫“直连-香港01”，即便 WHOIS 落地国家标成 GB/US，名称命中香港也必须排除在 NON_HK 之外！
+			{Url: ssLink("1.1.1.8", "直连-香港01"), PurityTier: "A", PurityScore: 14, LinkCountry: "GB", QualityStatus: "success"},
+			// LinkCountry 为空时的名称判断：香港名排除，DEMO-JP 放行（不误伤 MO 子串）
 			{Url: ssLink("1.1.1.9", "香港-无国家代码"), PurityTier: "S", PurityScore: 4, LinkCountry: "", QualityStatus: "success"},
 			{Url: ssLink("1.1.1.10", "DEMO-JP-01"), PurityTier: "A", PurityScore: 11, LinkCountry: "", QualityStatus: "success"},
 			// B/C/D/未测节点（均不可入选）
@@ -1450,13 +1450,13 @@ func TestEncodeClashPurityPlaceholdersOrderGeoAndFallback(t *testing.T) {
 		output := string(data)
 
 		// 确认内部运行时字段绝未泄漏到 YAML
-		for _, forbidden := range []string{"puritytier:", "purityscore:", "linkcountry:", "qualitystatus:", "US-S-BadSNI"} {
+		for _, forbidden := range []string{"puritytier:", "purityscore:", "linkcountry:", "qualitystatus:", "isresidential:", "isbroadcast:", "US-S-BadSNI"} {
 			if strings.Contains(strings.ToLower(output), strings.ToLower(forbidden)) {
 				t.Fatalf("输出 YAML 不应包含 %q:\n%s", forbidden, output)
 			}
 		}
 
-		wantNonHK := []string{"US-S-2", "TW-S-8", "DEMO-JP-01", "直连-香港01", "US-A-18"}
+		wantNonHK := []string{"US-S-2", "TW-S-8", "DEMO-JP-01", "US-A-18"}
 		gotAI := extractGroupProxies(t, data, "💬 AI&谷歌 (建议手动固定)")
 		gotTT := extractGroupProxies(t, data, "TikTok")
 		if strings.Join(gotAI, ",") != strings.Join(wantNonHK, ",") {
@@ -1552,5 +1552,161 @@ func TestEncodeClashPurityPlaceholdersOrderGeoAndFallback(t *testing.T) {
 			t.Fatalf("fallback when all skipped = %v, want [REJECT]", gotReject)
 		}
 		loadClashWithMihomo(t, dataReject)
+	})
+}
+
+func TestEncodeClashUnder30PlaceholdersBucketsGeoAndEscapeHatches(t *testing.T) {
+	dir, err := os.MkdirTemp(".", "clash-under30-test-*")
+	if err != nil {
+		t.Fatalf("创建本地测试目录失败: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dir)
+	})
+
+	ssLink := func(host, name string) string {
+		return "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNzd29yZA@" + host + ":8388#" + name
+	}
+
+	extractGroupProxies := func(t *testing.T, yamlData []byte, groupName string) []string {
+		t.Helper()
+		var parsed struct {
+			ProxyGroups []struct {
+				Name    string   `yaml:"name"`
+				Proxies []string `yaml:"proxies"`
+			} `yaml:"proxy-groups"`
+		}
+		if err := yaml.Unmarshal(yamlData, &parsed); err != nil {
+			t.Fatalf("解析输出 YAML 失败: %v", err)
+		}
+		for _, g := range parsed.ProxyGroups {
+			if g.Name == groupName {
+				return g.Proxies
+			}
+		}
+		t.Fatalf("未找到策略组 %q", groupName)
+		return nil
+	}
+
+	templatePath := filepath.Join(dir, "under30_escape_hatch.yaml")
+	template := `proxy-groups:
+  - name: 🚩 节点选择
+    type: select
+    proxies:
+      - __ALL_PROXIES__
+  - name: ⚡ 非港自动
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - __ALL_PROXIES__
+  - name: 🇹🇼 台湾手动 🕹
+    type: select
+    proxies:
+      - __ALL_PROXIES__
+  - name: 👋 手动切换
+    type: select
+    proxies:
+      - __ALL_PROXIES__
+  - name: 💬 AI&谷歌 (务必固定节点)
+    type: select
+    proxies:
+      - ⚡ 非港自动
+      - __PURITY_UNDER30_NON_HK__
+      - 🇹🇼 台湾手动 🕹
+      - 👋 手动切换
+      - 🚩 节点选择
+  - name: 全区30分高纯
+    type: select
+    proxies:
+      - __PURITY_UNDER30__
+`
+	if err := os.WriteFile(templatePath, []byte(template), 0o600); err != nil {
+		t.Fatalf("写入模板失败: %v", err)
+	}
+
+	t.Run("three-bucket sorting, strict geo block on name+country, and no false positives on CN2/TW/深台", func(t *testing.T) {
+		urls := []Urls{
+			// Bucket 2: 广播机房 <30
+			{Url: ssLink("10.1.0.1", "沪日-01"), PurityTier: "B", PurityScore: 26, LinkCountry: "JP", QualityStatus: "success", IsResidential: false, IsBroadcast: true},
+			{Url: ssLink("10.1.0.2", "广新-01"), PurityTier: "B", PurityScore: 22, LinkCountry: "SG", QualityStatus: "success", IsResidential: false, IsBroadcast: true},
+			// Bucket 1: 纯原生非家宽 <30（含 CN2 / 深台 必须放行！）
+			{Url: ssLink("10.1.0.3", "CN2-US-01"), PurityTier: "A", PurityScore: 18, LinkCountry: "US", QualityStatus: "success", IsResidential: false, IsBroadcast: false},
+			{Url: ssLink("10.1.0.4", "深台-01"), PurityTier: "A", PurityScore: 12, LinkCountry: "TW", QualityStatus: "success", IsResidential: false, IsBroadcast: false},
+			// Bucket 0: 家宽 <30（同分时原生家宽排在广播家宽之前；含 🇨🇳TW / CN TW 必须放行！）
+			{Url: ssLink("10.1.0.5", "CN TW 广播家宽"), PurityTier: "A", PurityScore: 10, LinkCountry: "TW", QualityStatus: "success", IsResidential: true, IsBroadcast: true},
+			{Url: ssLink("10.1.0.6", "🇨🇳TW-原生家宽"), PurityTier: "S", PurityScore: 10, LinkCountry: "TW", QualityStatus: "success", IsResidential: true, IsBroadcast: false},
+			{Url: ssLink("10.1.0.7", "US-家宽-5"), PurityTier: "S", PurityScore: 5, LinkCountry: "US", QualityStatus: "success", IsResidential: true, IsBroadcast: false},
+			// 锁区拦截测试：WHOIS 归属 GB 但名称含“香港”必须拦截！深港、HKT、HK/MO/CN/RU 国家均必须拦截！
+			{Url: ssLink("10.1.0.8", "直连-香港"), PurityTier: "S", PurityScore: 3, LinkCountry: "GB", QualityStatus: "success", IsResidential: true, IsBroadcast: false},
+			{Url: ssLink("10.1.0.9", "深港-IEPL-01"), PurityTier: "S", PurityScore: 4, LinkCountry: "SG", QualityStatus: "success", IsResidential: true, IsBroadcast: false},
+			{Url: ssLink("10.1.0.10", "lite-HKT-01"), PurityTier: "S", PurityScore: 2, LinkCountry: "US", QualityStatus: "success", IsResidential: true, IsBroadcast: false},
+			{Url: ssLink("10.1.0.11", "US-real-HK"), PurityTier: "S", PurityScore: 1, LinkCountry: "HK", QualityStatus: "success", IsResidential: true, IsBroadcast: false},
+			{Url: ssLink("10.1.0.12", "TW-actually-CN"), PurityTier: "S", PurityScore: 2, LinkCountry: "CN", QualityStatus: "success", IsResidential: true, IsBroadcast: false},
+			{Url: ssLink("10.1.0.13", "EU-actually-RU"), PurityTier: "S", PurityScore: 2, LinkCountry: "RU", QualityStatus: "success", IsResidential: true, IsBroadcast: false},
+			// 不满足 <30 或 D 档或未测，均不得入选
+			{Url: ssLink("10.1.0.14", "US-30-Excluded"), PurityTier: "A", PurityScore: 30, LinkCountry: "US", QualityStatus: "success", IsResidential: true, IsBroadcast: false},
+			{Url: ssLink("10.1.0.15", "US-D-Excluded"), PurityTier: "D", PurityScore: 15, LinkCountry: "US", QualityStatus: "success", IsResidential: true, IsBroadcast: false},
+			{Url: ssLink("10.1.0.16", "US-Untested"), PurityTier: "", PurityScore: -1, LinkCountry: "US", QualityStatus: "untested", IsResidential: true, IsBroadcast: false},
+		}
+
+		data, err := EncodeClash(urls, OutputConfig{Clash: templatePath, Udp: true, Cert: true})
+		if err != nil {
+			t.Fatalf("EncodeClash failed: %v", err)
+		}
+		output := string(data)
+		for _, forbidden := range []string{"isresidential:", "isbroadcast:", "puritytier:", "purityscore:"} {
+			if strings.Contains(strings.ToLower(output), forbidden) {
+				t.Fatalf("internal field %q leaked to YAML", forbidden)
+			}
+		}
+
+		wantAI := []string{
+			"⚡ 非港自动",
+			// Bucket 0 (Residential): 5 -> 10(native) -> 10(broadcast)
+			"US-家宽-5",
+			"🇨🇳TW-原生家宽",
+			"CN TW 广播家宽",
+			// Bucket 1 (Pure Native): 12 -> 18
+			"深台-01",
+			"CN2-US-01",
+			// Bucket 2 (Clean Broadcast <30): 22 -> 26
+			"广新-01",
+			"沪日-01",
+			// Escape hatches preserved in exact order
+			"🇹🇼 台湾手动 🕹",
+			"👋 手动切换",
+			"🚩 节点选择",
+		}
+		gotAI := extractGroupProxies(t, data, "💬 AI&谷歌 (务必固定节点)")
+		if strings.Join(gotAI, ",") != strings.Join(wantAI, ",") {
+			t.Fatalf("AI&谷歌 proxies =\n  %v\nwant:\n  %v", gotAI, wantAI)
+		}
+
+		// 全区 __PURITY_UNDER30__ 应包含被 NON_HK 排除的香港/大陆/俄罗斯 <30 节点
+		gotAll := extractGroupProxies(t, data, "全区30分高纯")
+		if len(gotAll) != 13 || gotAll[0] != "US-real-HK" {
+			t.Fatalf("全区30分高纯 proxies (len=%d) = %v, want 13 nodes starting with US-real-HK", len(gotAll), gotAll)
+		}
+
+		loadClashWithMihomo(t, data)
+	})
+
+	t.Run("0 matching <30 non-HK nodes preserves leading auto and trailing escape hatches", func(t *testing.T) {
+		urls := []Urls{
+			{Url: ssLink("10.2.0.1", "US-Normal-45"), PurityTier: "B", PurityScore: 45, LinkCountry: "US", QualityStatus: "success", IsResidential: false, IsBroadcast: false},
+			{Url: ssLink("10.2.0.2", "直连-香港"), PurityTier: "S", PurityScore: 5, LinkCountry: "GB", QualityStatus: "success", IsResidential: true, IsBroadcast: false},
+		}
+		data, err := EncodeClash(urls, OutputConfig{Clash: templatePath, Udp: true, Cert: true})
+		if err != nil {
+			t.Fatalf("EncodeClash empty under30 failed: %v", err)
+		}
+
+		wantAI := []string{"⚡ 非港自动", "🇹🇼 台湾手动 🕹", "👋 手动切换", "🚩 节点选择"}
+		gotAI := extractGroupProxies(t, data, "💬 AI&谷歌 (务必固定节点)")
+		if strings.Join(gotAI, ",") != strings.Join(wantAI, ",") {
+			t.Fatalf("AI&谷歌 with 0 high-purity nodes = %v, want %v", gotAI, wantAI)
+		}
+		loadClashWithMihomo(t, data)
 	})
 }

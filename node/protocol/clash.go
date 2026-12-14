@@ -205,6 +205,8 @@ type Proxy struct {
 	PurityScore     int            `yaml:"-" json:"-"` // 运行时综合纯净度分（仅服务端策略组展开，不输出到 YAML）
 	LinkCountry     string         `yaml:"-" json:"-"` // 运行时落地国家代码（仅服务端策略组展开，不输出到 YAML）
 	QualityStatus   string         `yaml:"-" json:"-"` // 运行时质量检测状态（仅服务端策略组展开，不输出到 YAML）
+	IsResidential   bool           `yaml:"-" json:"-"` // 运行时住宅属性（仅服务端策略组展开，不输出到 YAML）
+	IsBroadcast     bool           `yaml:"-" json:"-"` // 运行时广播属性（仅服务端策略组展开，不输出到 YAML）
 }
 
 func sanitizeCertificateFingerprint(fingerprint string) string {
@@ -236,13 +238,23 @@ const (
 	PuritySANonHKPlaceholder = "__PURITY_SA_NON_HK__"
 	// PuritySAPlaceholder 服务端策略组占位符：展开为不限地区的 S -> A 档纯节点列表。
 	PuritySAPlaceholder = "__PURITY_SA__"
+	// PurityUnder30NonHKPlaceholder 服务端策略组占位符：展开为非锁区（排除 HK/MO/CN/RU）的 <30 分高纯节点（家宽 -> 原生 -> 其余<30分 升序）。
+	PurityUnder30NonHKPlaceholder = "__PURITY_UNDER30_NON_HK__"
+	// PurityUnder30Placeholder 服务端策略组占位符：展开为不限地区的 <30 分高纯节点（家宽 -> 原生 -> 其余<30分 升序）。
+	PurityUnder30Placeholder = "__PURITY_UNDER30__"
 
 	defaultPurityFallbackSelectGroup = "🚩 节点选择"
 )
 
 var (
-	geoBlockedFallbackWordPattern   = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:hk|mo|ru)(?:[^a-z]|$)`)
-	geoBlockedFallbackNameFragments = []string{"香港", "🇭🇰", "澳门", "澳門", "🇲🇴", "中国大陆", "中國大陸", "俄罗斯", "俄羅斯", "🇷🇺"}
+	geoBlockedWordPattern   = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:hk|hkg|hkt|hkbn|hgc|cmhk|mo|mac|ru|rus)(?:[^a-z]|$)`)
+	geoBlockedNameFragments = []string{
+		"香港", "🇭🇰",
+		"深港", "广港", "廣港", "沪港", "滬港", "莞港", "京港", "穗港", "粤港", "粵港", "中港",
+		"澳门", "澳門", "🇲🇴",
+		"中国大陆", "中國大陸", "中国内地", "中國內地",
+		"俄罗斯", "俄羅斯", "🇷🇺",
+	}
 )
 
 // 代理链接的结构体
@@ -254,6 +266,8 @@ type Urls struct {
 	PurityScore     int
 	LinkCountry     string
 	QualityStatus   string
+	IsResidential   bool
+	IsBroadcast     bool
 }
 
 // 删除opts中的空值
@@ -383,6 +397,8 @@ func LinkToProxy(link Urls, config OutputConfig) (Proxy, error) {
 	proxy.PurityScore = link.PurityScore
 	proxy.LinkCountry = link.LinkCountry
 	proxy.QualityStatus = link.QualityStatus
+	proxy.IsResidential = link.IsResidential
+	proxy.IsBroadcast = link.IsBroadcast
 	return proxy, nil
 }
 
@@ -561,6 +577,7 @@ func decodeClash(proxys []Proxy, yamlfile string, removed map[string]bool, custo
 		}
 	}
 	puritySANames, puritySANonHKNames := buildPurityProxyLists(outbounds)
+	purityUnder30Names, purityUnder30NonHKNames := buildUnder30PurityProxyLists(outbounds)
 	// proxies = append(proxies, newProxy)
 	config["proxies"] = proxies
 	// 往ProxyGroup中插入代理列表
@@ -705,7 +722,7 @@ func decodeClash(proxys []Proxy, yamlfile string, removed map[string]bool, custo
 			existingProxies, _ = proxyGroup["proxies"].([]any)
 		}
 
-		// 检查是否包含占位符（__ALL_PROXIES__ / __PURITY_SA_NON_HK__ / __PURITY_SA__）
+		// 检查是否包含占位符（__ALL_PROXIES__ / __PURITY_SA_* / __PURITY_UNDER30_*）
 		hasAllPlaceholder := false
 		hasPurityPlaceholder := false
 		for _, proxy := range existingProxies {
@@ -716,7 +733,7 @@ func decodeClash(proxys []Proxy, yamlfile string, removed map[string]bool, custo
 			switch proxyStr {
 			case "__ALL_PROXIES__":
 				hasAllPlaceholder = true
-			case PuritySANonHKPlaceholder, PuritySAPlaceholder:
+			case PuritySANonHKPlaceholder, PuritySAPlaceholder, PurityUnder30NonHKPlaceholder, PurityUnder30Placeholder:
 				hasPurityPlaceholder = true
 			}
 		}
@@ -745,6 +762,12 @@ func decodeClash(proxys []Proxy, yamlfile string, removed map[string]bool, custo
 						isPlaceholder = true
 					case PuritySAPlaceholder:
 						expandList = puritySANames
+						isPlaceholder = true
+					case PurityUnder30NonHKPlaceholder:
+						expandList = purityUnder30NonHKNames
+						isPlaceholder = true
+					case PurityUnder30Placeholder:
+						expandList = purityUnder30Names
 						isPlaceholder = true
 					}
 				}
@@ -932,22 +955,95 @@ func clashMemberNodes(names []string) []*yaml.Node {
 	return nodes
 }
 
-func isGeoBlockedForPuritySA(country, name string) bool {
-	c := strings.ToUpper(strings.TrimSpace(country))
-	if c != "" {
-		switch c {
-		case "HK", "MO", "CN", "RU":
-			return true
-		default:
-			return false
-		}
+// isGeoBlockedForPurity 判断节点是否属于 AI/TikTok 锁区（HK/MO/CN/RU）：
+// 国家代码命中 HK/MO/CN/RU 或 节点名称命中港澳中俄关键词，任一命中即排除（防止 WHOIS 归属 GB/US 的香港节点混入）；
+// 注意不把裸 "CN" / "🇨🇳" 列入名称黑名单，避免误杀 CN2 / 🇨🇳TW / 深台 / 沪日 / 广新 等非港节点。
+func isGeoBlockedForPurity(country, name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(country)) {
+	case "HK", "MO", "CN", "RU":
+		return true
 	}
-	for _, fragment := range geoBlockedFallbackNameFragments {
+	for _, fragment := range geoBlockedNameFragments {
 		if strings.Contains(name, fragment) {
 			return true
 		}
 	}
-	return geoBlockedFallbackWordPattern.MatchString(name)
+	return geoBlockedWordPattern.MatchString(name)
+}
+
+func buildUnder30PurityProxyLists(outbounds []Proxy) (under30Names []string, under30NonHKNames []string) {
+	type under30Candidate struct {
+		name        string
+		bucket      int // 0=家宽, 1=纯原生, 2=其余<30分
+		score       int
+		isBroadcast bool
+		nonBlocked  bool
+	}
+
+	candidates := make([]under30Candidate, 0, len(outbounds))
+	for _, p := range outbounds {
+		if p.Name == "" {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(p.QualityStatus), "success") {
+			continue
+		}
+		if p.PurityScore < 0 || p.PurityScore >= 30 {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(p.PurityTier), "D") {
+			continue
+		}
+		bucket := 2
+		if p.IsResidential {
+			bucket = 0
+		} else if !p.IsBroadcast {
+			bucket = 1
+		}
+		candidates = append(candidates, under30Candidate{
+			name:        p.Name,
+			bucket:      bucket,
+			score:       p.PurityScore,
+			isBroadcast: p.IsBroadcast,
+			nonBlocked:  !isGeoBlockedForPurity(p.LinkCountry, p.Name),
+		})
+	}
+
+	slices.SortStableFunc(candidates, func(a, b under30Candidate) int {
+		if a.bucket != b.bucket {
+			if a.bucket < b.bucket {
+				return -1
+			}
+			return 1
+		}
+		if a.score != b.score {
+			if a.score < b.score {
+				return -1
+			}
+			return 1
+		}
+		if a.isBroadcast != b.isBroadcast {
+			if !a.isBroadcast {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+
+	seenAll := make(map[string]bool, len(candidates))
+	seenNonHK := make(map[string]bool, len(candidates))
+	for _, cand := range candidates {
+		if !seenAll[cand.name] {
+			seenAll[cand.name] = true
+			under30Names = append(under30Names, cand.name)
+		}
+		if cand.nonBlocked && !seenNonHK[cand.name] {
+			seenNonHK[cand.name] = true
+			under30NonHKNames = append(under30NonHKNames, cand.name)
+		}
+	}
+	return under30Names, under30NonHKNames
 }
 
 func buildPurityProxyLists(outbounds []Proxy) (puritySANames []string, puritySANonHKNames []string) {
@@ -981,7 +1077,7 @@ func buildPurityProxyLists(outbounds []Proxy) (puritySANames []string, puritySAN
 			tierRank:   tierRank,
 			score:      p.PurityScore,
 			hasScore:   p.PurityScore >= 0,
-			nonBlocked: !isGeoBlockedForPuritySA(p.LinkCountry, p.Name),
+			nonBlocked: !isGeoBlockedForPurity(p.LinkCountry, p.Name),
 		})
 	}
 
