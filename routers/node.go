@@ -33,6 +33,12 @@ func Nodes(r *gin.Engine) {
 		NodesGroup.DELETE("/ip-cache", api.ClearIPCache)
 		NodesGroup.GET("/protocols", api.GetNodeProtocols)
 		NodesGroup.POST("/purity-check", middlewares.DemoModeRestrict, api.NodePurityCheck)
+		NodesGroup.POST("/ip-observatory", middlewares.DemoModeRestrict, api.IPObservatoryInspect)
+		NodesGroup.GET("/purity-settings", api.GetPurityEngineSettings)
+		NodesGroup.POST("/purity-settings", middlewares.DemoModeRestrict, api.SavePurityEngineSettings)
+		NodesGroup.POST("/purity-settings/test-key", middlewares.DemoModeRestrict, api.TestPurityProviderKeyAPI)
+		NodesGroup.POST("/purity-settings/refresh-radar", middlewares.DemoModeRestrict, api.RefreshPurityCIDRRadar)
+		NodesGroup.POST("/purity-recheck-poisoned", middlewares.DemoModeRestrict, api.RecheckPoisonedPurityNodes)
 		// 节点原始信息相关
 		NodesGroup.GET("/protocol-ui-meta", api.GetProtocolUIMeta)
 		NodesGroup.GET("/parse-link", api.ParseNodeLinkAPI)

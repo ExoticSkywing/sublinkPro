@@ -1,0 +1,482 @@
+package purity
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sublink/models"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/metacubex/mihomo/constant"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func jsonResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func factorKeys(factors []models.PurityFactor) map[string]models.PurityFactor {
+	out := make(map[string]models.PurityFactor, len(factors))
+	for _, f := range factors {
+		out[f.Key] = f
+	}
+	return out
+}
+
+func TestOVH1671142081NoA15SelfPoisoningAndV2Scoring(t *testing.T) {
+	setupPurityServiceTestDB(t)
+	ResetASNCacheForTest()
+	ResetV2SourceCacheForTest()
+
+	// 构造离线内存 CIDR 雷达（命中 X4BNet Datacenter + 高密度威胁表使 AS16276 触发 >15x ASN 滥用密度）
+	radar := NewCIDRRadar(t.TempDir(), nil)
+	radar.LoadListFromText("x4bdc", "167.114.0.0/16\n")
+	radar.LoadListFromText("x4bvpn", "198.51.100.0/24\n")
+	// 4 份地址级威胁表：在 167.114.20.0/24 内无邻居（测试 +2 邻居干净），但在 AS16276 的 /22 空间内命中 2 个地址，
+	// 使得每万 IP 上榜数远超全网平均 15x！
+	radar.LoadListFromText("blocklistde", "167.114.21.10\n167.114.21.11\n")
+	radar.LoadListFromText("greensnow", "167.114.21.12\n")
+	radar.LoadListFromText("cybercrime", "167.114.22.10\n")
+	radar.LoadListFromText("ciarmy", "167.114.22.11\n")
+	t.Cleanup(SetDefaultRadarForTest(radar))
+
+	mockTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		host := strings.ToLower(r.URL.Host)
+		path := r.URL.Path
+		switch {
+		case strings.Contains(host, "ipquery.io"):
+			return jsonResponse(http.StatusOK, `{
+				"ip":"167.114.20.81",
+				"location":{"country_code":"CA"},
+				"isp":{"asn":"AS16276","org":"OVH SAS","isp":"OVH Hosting"},
+				"risk":{"is_mobile":false,"is_vpn":false,"is_tor":false,"is_proxy":false,"is_datacenter":true,"risk_score":0}
+			}`), nil
+		case strings.Contains(host, "proxycheck.io"):
+			return jsonResponse(http.StatusOK, `{
+				"status":"ok",
+				"167.114.20.81":{"proxy":"no","type":"Hosting","risk":33,"provider":"OVH SAS","isocode":"CA","asn":"AS16276","devices":{"address":1,"subnet":12}}
+			}`), nil
+		case strings.Contains(host, "api.ipapi.is"):
+			return jsonResponse(http.StatusOK, `{
+				"ip":"167.114.20.81",
+				"is_datacenter":true,"is_proxy":false,"is_vpn":false,"is_tor":false,"is_abuser":false,
+				"company":{"name":"OVH SAS","type":"hosting","abuser_score":"0.0061 (Elevated)"},
+				"asn":{"asn":16276,"org":"OVH SAS","type":"hosting"},
+				"location":{"country_code":"CA"}
+			}`), nil
+		case strings.Contains(host, "blackbox.ipinfo.app"):
+			return jsonResponse(http.StatusOK, `{
+				"ip":"167.114.20.81","classification":"hosting",
+				"asn":{"number":16276,"name":"OVH SAS"},
+				"signals":{"hosting":true,"cloud":true,"proxy":false,"tor":false,"vpnasn":false,"mobileasn":false}
+			}`), nil
+		case strings.Contains(host, "iplocate.io"):
+			return jsonResponse(http.StatusOK, `{
+				"ip":"167.114.20.81","country_code":"CA",
+				"asn":{"asn":"AS16276","name":"OVH SAS","type":"hosting"},
+				"company":{"name":"OVH SAS","type":"hosting"},
+				"privacy":{"is_vpn":false,"is_proxy":true,"is_tor":false,"is_hosting":true,"is_abuser":false}
+			}`), nil
+		case strings.Contains(host, "ip-api.com"):
+			return jsonResponse(http.StatusOK, `{
+				"status":"success","query":"167.114.20.81","countryCode":"CA",
+				"as":"AS16276 OVH SAS","org":"OVH Hosting","isp":"OVH SAS",
+				"reverse":"vps-167-114-20-81.ovh.net","mobile":false,"proxy":false,"hosting":true
+			}`), nil
+		case strings.Contains(host, "stat.ripe.net"):
+			return jsonResponse(http.StatusOK, `{"data":{"located_resources":[{"location":"CA","resource":"167.114.0.0/16"}]}}`), nil
+		case strings.Contains(host, "rdap.org"):
+			return jsonResponse(http.StatusOK, `{"country":"CA","name":"OVH-NET"}`), nil
+		case strings.Contains(host, "ipwho.is"):
+			return jsonResponse(http.StatusOK, `{"success":true,"country_code":"SG","connection":{"asn":16276,"org":"OVH SAS"}}`), nil
+		case strings.Contains(host, "api.ip.sb"):
+			return jsonResponse(http.StatusOK, `{"country_code":"CA","asn":16276,"isp":"OVH SAS"}`), nil
+		case strings.Contains(host, "get.geojs.io"):
+			return jsonResponse(http.StatusOK, `{"country_code":"CA","asn":16276,"organization_name":"OVH SAS"}`), nil
+		case strings.Contains(host, "internetdb.shodan.io"):
+			return jsonResponse(http.StatusNotFound, `{"detail":"No information available"}`), nil
+		case strings.Contains(host, "ip.guide") && strings.Contains(path, "/AS16276"):
+			return jsonResponse(http.StatusOK, `{"name":"OVH","organization":"OVH SAS","routes":{"v4":["167.114.20.0/22"]}}`), nil
+		case strings.Contains(host, "cloudflare-dns.com") || strings.Contains(host, "dns.google"):
+			return jsonResponse(http.StatusOK, `{"Status":3}`), nil
+		default:
+			return jsonResponse(http.StatusNotFound, `{}`), nil
+		}
+	})
+
+	t.Cleanup(SetDefaultClientForTest(NewClient(ClientConfig{
+		DirectTransport: mockTransport,
+		V2Transport:     mockTransport,
+	})))
+	// 模拟无代理可达（IPPure 彻底缺失，复现线上魔戒节点场景！）
+	t.Cleanup(SetAdapterFactoryForTest(func(node models.Node) (constant.Proxy, error) {
+		return nil, errors.New("proxy unavailable")
+	}))
+
+	// 1. 插入被旧算法污染过的 A·15 节点（FraudScore=15, IsBroadcast=false）
+	node := &models.Node{
+		Name:          "魔戒-加拿大01",
+		LinkName:      "魔戒-加拿大01",
+		Link:          "ss://YWVzLTEyOC1nY206cGFzcw==@167.114.20.81:8388#ovh",
+		LandingIP:     "167.114.20.81",
+		QualityStatus: models.QualityStatusSuccess,
+		FraudScore:    15,
+		PurityScore:   15,
+		PurityTier:    models.PurityTierA,
+		IsResidential: false,
+		IsBroadcast:   false,
+	}
+	if err := node.Add(); err != nil {
+		t.Fatalf("add node: %v", err)
+	}
+
+	// 2. 强制按节点体检（缺 IPPure，绝不能用 node.FraudScore=15 反向伪造 IPPure！）
+	resp1, err := InspectNodePurity(context.Background(), node.ID, false, true)
+	if err != nil {
+		t.Fatalf("InspectNodePurity failed: %v", err)
+	}
+	rep := resp1.Report
+	if rep.Version != 2 {
+		t.Fatalf("report.Version = %d, want 2", rep.Version)
+	}
+	if rep.IPPure != nil {
+		t.Fatalf("must NEVER fabricate IPPure from node.FraudScore, got %+v", rep.IPPure)
+	}
+	if rep.Score < 45 || rep.Score+rep.CleanScore != 100 {
+		t.Fatalf("OVH 167.114.20.81 score=%d cleanScore=%d, want score >= 45 and score+cleanScore==100", rep.Score, rep.CleanScore)
+	}
+	if rep.Tier != models.PurityTierB && rep.Tier != models.PurityTierC {
+		t.Fatalf("OVH 167.114.20.81 tier=%q (score=%d), must be B or C (NEVER A/S!)", rep.Tier, rep.Score)
+	}
+	if rep.IsResidential || rep.NetworkType != "datacenter" {
+		t.Fatalf("expected datacenter non-residential, got res=%v netType=%q", rep.IsResidential, rep.NetworkType)
+	}
+	if rep.HostingVotes.Hit < 5 || rep.HostingVotes.Total < 5 {
+		t.Fatalf("expected strong multi-source hosting votes, got %+v", rep.HostingVotes)
+	}
+	fk := factorKeys(rep.Factors)
+	for _, wantKey := range []string{"hosting", "asn_abuse", "fraud_risk"} {
+		if _, ok := fk[wantKey]; !ok {
+			t.Fatalf("missing required factor %q in %+v", wantKey, rep.Factors)
+		}
+	}
+	if _, ok := fk["clean_neighbors"]; !ok {
+		t.Fatalf("expected +2 clean_neighbors bonus factor, got %+v", rep.Factors)
+	}
+	if rep.GeoConsistency == nil || rep.GeoConsistency.PrimaryCountry != "CA" || rep.GeoConsistency.RegCountry != "CA" || len(rep.GeoConsistency.Breakdown) < 2 {
+		t.Fatalf("unexpected geoConsistency: %+v", rep.GeoConsistency)
+	}
+	if rep.ASNProfile == nil || rep.ASNProfile.ASN != "AS16276" || rep.ASNProfile.AbuseMultiplier < 15 {
+		t.Fatalf("unexpected asnProfile: %+v", rep.ASNProfile)
+	}
+
+	// 3. 二次缓存复用（force=false）与强制重测（force=true）：绝不反向伪造 ippure，分数稳定不漂移回 A·15！
+	resp2, err := InspectNodePurity(context.Background(), node.ID, false, false)
+	if err != nil {
+		t.Fatalf("cached InspectNodePurity failed: %v", err)
+	}
+	if !resp2.Report.FromCache || resp2.Report.IPPure != nil || resp2.Report.Score != rep.Score || resp2.Report.Tier != rep.Tier {
+		t.Fatalf("cached re-read drifted or fabricated IPPure: %+v", resp2.Report)
+	}
+
+	// 核实持久化缓存 JSON 内无 "ippure" 伪造字段
+	cachedRow, err := models.GetValidLandingIPPurityCache("167.114.20.81", models.DefaultLandingIPPurityCacheTTL)
+	if err != nil || cachedRow == nil {
+		t.Fatalf("expected cached row, got %+v err=%v", cachedRow, err)
+	}
+	if strings.Contains(cachedRow.ReportJSON, `"ippure"`) {
+		t.Fatalf("cached ReportJSON must NOT contain fabricated ippure: %s", cachedRow.ReportJSON)
+	}
+
+	// 4. 最小双源场景专项回归（仅 ipquery=0 + ProxyCheck=33 Hosting + AS16276 高滥用密度，无 IPPure）
+	minimal := FusePurityReport(PurityInput{
+		IP:            "167.114.20.81",
+		HasIPQuery:    true,
+		IPQuery:       IPQueryDetail{RiskScore: 0, IsDatacenter: true, ASN: "AS16276", Org: "OVH SAS"},
+		HasProxyCheck: true,
+		ProxyCheck:    ProxyCheckDetail{Risk: 33, IsProxy: false, Type: "Hosting", Provider: "OVH SAS"},
+		ASN: &models.PurityASNInput{
+			ASN:             "AS16276",
+			Name:            "OVH SAS",
+			Type:            "hosting",
+			KnownHosting:    true,
+			AbusePer10k:     45.0,
+			AbuseMultiplier: 16.5,
+		},
+		CheckedAt: time.Now().UTC(),
+	})
+	if minimal.Score < 45 || minimal.Tier == models.PurityTierA || minimal.Tier == models.PurityTierS {
+		t.Fatalf("minimal OVH 167.114.20.81 regression failed: score=%d tier=%q factors=%+v", minimal.Score, minimal.Tier, minimal.Factors)
+	}
+	minFK := factorKeys(minimal.Factors)
+	for _, wantKey := range []string{"hosting", "asn_abuse", "fraud_risk"} {
+		if _, ok := minFK[wantKey]; !ok {
+			t.Fatalf("minimal OVH missing factor %q in %+v", wantKey, minimal.Factors)
+		}
+	}
+}
+
+func TestCIDRRadarLookupNeighborsAndAbuseDensity(t *testing.T) {
+	cacheDir := t.TempDir()
+	radar := NewCIDRRadar(cacheDir, nil)
+
+	radar.LoadListFromText("firehol1", "# comment\n198.51.100.0/24\n")
+	radar.LoadListFromText("blocklistde", "203.0.113.10\n203.0.113.11\n203.0.113.12\n")
+	radar.LoadListFromText("greensnow", "203.0.113.12\n203.0.113.99\n")
+	radar.LoadListFromText("cybercrime", "192.0.2.5\n")
+	radar.LoadListFromText("ciarmy", "192.0.2.6\n")
+	radar.LoadListFromText("x4bdc", "203.0.113.0/24\n")
+	radar.LoadListFromText("x4bvpn", "198.51.100.55\n")
+	radar.LoadListFromText("torexits", "198.51.100.77\n")
+
+	status := radar.Status()
+	if !status.Ready || status.ListCount != 8 || status.TotalRanges < 8 {
+		t.Fatalf("unexpected radar status: %+v", status)
+	}
+
+	// 同 /24 邻居去重统计（203.0.113.20 自身不在威胁表，但同 /24 有 .10 .11 .12 .99 共 4 个唯一邻居）
+	res := radar.LookupIP("203.0.113.20")
+	if res == nil || res.NeighborsIn24 != 4 || res.ThreatListHits != 0 || res.X4BDatacenter == nil || !*res.X4BDatacenter {
+		t.Fatalf("unexpected LookupIP(203.0.113.20): %+v", res)
+	}
+
+	// 整段 /24 上榜 + Tor 出口命中
+	torRes := radar.LookupIP("198.51.100.77")
+	if torRes == nil || !torRes.Whole24Listed || !torRes.TorExitHit || torRes.ThreatListHits != 1 || torRes.WorstThreatPenalty != 15 {
+		t.Fatalf("unexpected LookupIP(198.51.100.77): %+v", torRes)
+	}
+
+	// 干净网段（4 张地址级表均已加载，0 邻居）
+	cleanRes := radar.LookupIP("8.8.8.8")
+	if cleanRes == nil || cleanRes.LoadedAddressLists != 4 || cleanRes.NeighborsIn24 != 0 || cleanRes.Whole24Listed {
+		t.Fatalf("unexpected LookupIP(8.8.8.8): %+v", cleanRes)
+	}
+
+	// ASN 滥用密度双指针计算：203.0.113.0/24（256 IP）在 4 张密度表中累计交集 3+2=5（blocklistde 3 + greensnow 2）
+	per10k, mult, space := radar.ComputePrefixesAbuseDensity([]string{"203.0.113.0/24"})
+	if space != 256 || per10k <= 100 || mult <= 100 {
+		t.Fatalf("unexpected ComputePrefixesAbuseDensity: per10k=%.2f mult=%.2f space=%d", per10k, mult, space)
+	}
+
+	// 测试 RefreshAll 离线快照落盘 + LoadFromDisk 恢复
+	mockGitHub := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "datacenter/ipv4.txt") {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("167.114.0.0/16\n")),
+			}, nil
+		}
+		return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})
+	r2 := NewCIDRRadar(cacheDir, mockGitHub)
+	if updated := r2.RefreshAll(context.Background()); updated != 1 {
+		t.Fatalf("RefreshAll updated = %d, want 1", updated)
+	}
+	r3 := NewCIDRRadar(cacheDir, nil)
+	if loaded := r3.LoadFromDisk(); loaded != 1 {
+		t.Fatalf("LoadFromDisk = %d, want 1", loaded)
+	}
+	if hit := r3.LookupIP("167.114.20.81"); hit == nil || hit.X4BDatacenter == nil || !*hit.X4BDatacenter {
+		t.Fatalf("reloaded snapshot should hit X4BNet Datacenter, got %+v", hit)
+	}
+}
+
+func TestQueryDNSBLConcurrentOverMockDoH(t *testing.T) {
+	mockDoH := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		qname := strings.ToLower(r.URL.Query().Get("name"))
+		switch {
+		case strings.HasSuffix(qname, ".bl.blocklist.de"):
+			return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.0.0.2"}]}`), nil
+		case strings.HasSuffix(qname, ".dnsbl.dronebl.org"):
+			return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.0.0.14"}]}`), nil
+		case strings.HasSuffix(qname, ".dnsbl.spfbl.net"):
+			// 127.0.0.4 在 SPFBL ignore 列表内，应忽略
+			return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.0.0.4"}]}`), nil
+		case strings.HasSuffix(qname, ".bl.spamcop.net"):
+			// 127.255.255.254 拒绝标记，绝不计为命中
+			return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.255.255.254"}]}`), nil
+		case strings.HasSuffix(qname, ".tor.dan.me.uk"):
+			return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.0.0.100"}]}`), nil
+		default:
+			return jsonResponse(http.StatusOK, `{"Status":3}`), nil
+		}
+	})
+
+	c := NewClient(ClientConfig{V2Transport: mockDoH})
+	res := c.QueryDNSBL(context.Background(), "203.0.113.55")
+	if res == nil || res.Checked != len(defaultDNSBLZones) {
+		t.Fatalf("QueryDNSBL checked=%+v, want %d", res, len(defaultDNSBLZones))
+	}
+	if res.AbuseHits != 2 || res.MailHits != 0 || !res.ProxyCodeHit || !res.TorHit || len(res.Hits) != 3 {
+		t.Fatalf("unexpected DNSBL hits: %+v", res)
+	}
+}
+
+func TestPuritySettingsAndOptionalKeyHotPlug(t *testing.T) {
+	setupPurityServiceTestDB(t)
+	ResetV2SourceCacheForTest()
+
+	var paidCalls atomic.Int32
+	mockTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		host := strings.ToLower(r.URL.Host)
+		switch {
+		case strings.Contains(host, "abuseipdb.com"):
+			paidCalls.Add(1)
+			if r.Header.Get("Key") != "ab-key-123456" {
+				return jsonResponse(http.StatusUnauthorized, `{"errors":[{"detail":"invalid"}]}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"data":{"countryCode":"US","usageType":"Data Center/Web Hosting/Transit","isp":"Google LLC","abuseConfidenceScore":0,"totalReports":0,"isTor":false}}`), nil
+		case strings.Contains(host, "ipinfo.io"):
+			paidCalls.Add(1)
+			return jsonResponse(http.StatusOK, `{"ip":"8.8.8.8","country":"US","org":"AS15169 Google LLC","company":{"name":"Google LLC","type":"hosting"}}`), nil
+		case strings.Contains(host, "proxycheck.io"):
+			return jsonResponse(http.StatusOK, `{"status":"ok","8.8.8.8":{"proxy":"no","type":"Business","risk":0,"provider":"Google","isocode":"US"}}`), nil
+		default:
+			return jsonResponse(http.StatusNotFound, `{}`), nil
+		}
+	})
+	t.Cleanup(SetDefaultClientForTest(NewClient(ClientConfig{
+		DirectTransport: mockTransport,
+		V2Transport:     mockTransport,
+	})))
+
+	// 1. 默认全部未配置：activeKeyCount == 0，FetchV2Observations 绝不请求需要 Key 的源
+	st0 := GetPuritySettingsStatus()
+	if st0.EngineVersion != 2 || st0.ActiveKeyCount != 0 || len(st0.Providers) != 6 {
+		t.Fatalf("unexpected initial settings status: %+v", st0)
+	}
+	obs0 := getDefaultClient().FetchV2Observations(context.Background(), "8.8.8.8", true)
+	if paidCalls.Load() != 0 {
+		t.Fatalf("unconfigured optional providers must trigger 0 HTTP calls, got %d", paidCalls.Load())
+	}
+	skippedOptional := 0
+	for _, o := range obs0 {
+		if o.ID == "abuseipdb" && o.Status == "skipped" {
+			skippedOptional++
+		}
+	}
+	if skippedOptional != 1 {
+		t.Fatalf("expected unconfigured abuseipdb to appear as skipped, got %+v", obs0)
+	}
+
+	// 2. 热保存 AbuseIPDB + ProxyCheck 密钥（双向兼容 proxycheck_api_key）
+	st1, err := SavePuritySettings(map[string]string{
+		"abuseipdb":  "ab-key-123456",
+		"proxycheck": "pc-key-abcdef",
+	})
+	if err != nil || st1.ActiveKeyCount != 2 {
+		t.Fatalf("SavePuritySettings failed: st=%+v err=%v", st1, err)
+	}
+	legacyVal, err := models.GetSetting("proxycheck_api_key")
+	if err != nil || legacyVal != "pc-key-abcdef" {
+		t.Fatalf("proxycheck_api_key bidirectional sync failed: %q err=%v", legacyVal, err)
+	}
+
+	// 3. __KEEP__ 保留已有密钥、空串清空禁用
+	st2, err := SavePuritySettings(map[string]string{
+		"abuseipdb":  PuritySettingsKeepSentinel,
+		"proxycheck": "",
+	})
+	if err != nil || st2.ActiveKeyCount != 1 {
+		t.Fatalf("SavePuritySettings keep/clear failed: st=%+v err=%v", st2, err)
+	}
+	if legacyAfter, _ := models.GetSetting("proxycheck_api_key"); legacyAfter != "" {
+		t.Fatalf("clearing proxycheck should also clear proxycheck_api_key, got %q", legacyAfter)
+	}
+
+	// 4. TestPurityProviderKey 实测 8.8.8.8（支持传入 __KEEP__ 使用已存密钥）
+	testRes := TestPurityProviderKey(context.Background(), "abuseipdb", PuritySettingsKeepSentinel)
+	if !testRes.Valid || testRes.Provider != "abuseipdb" || !strings.Contains(testRes.Summary, "8.8.8.8") {
+		t.Fatalf("TestPurityProviderKey failed: %+v", testRes)
+	}
+
+	// 5. 配置后 FetchV2Observations 立即热生效调用 AbuseIPDB
+	beforeCalls := paidCalls.Load()
+	obs1 := getDefaultClient().FetchV2Observations(context.Background(), "8.8.8.8", true)
+	if paidCalls.Load() <= beforeCalls {
+		t.Fatalf("expected configured abuseipdb to be queried")
+	}
+	foundAbuseOK := false
+	for _, o := range obs1 {
+		if o.ID == "abuseipdb" && o.Status == "ok" && o.Country == "US" {
+			foundAbuseOK = true
+		}
+	}
+	if !foundAbuseOK {
+		t.Fatalf("expected abuseipdb ok observation, got %+v", obs1)
+	}
+	// 确认序列化后的 PurityReport JSON 字段完整
+	b, _ := json.Marshal(FusePurityReport(PurityInput{IP: "8.8.8.8", Observations: obs1}))
+	if !strings.Contains(string(b), `"version":2`) || !strings.Contains(string(b), `"cleanScore"`) {
+		t.Fatalf("unexpected v2 report json: %s", string(b))
+	}
+}
+
+func TestHiNetResidentialMinorityHostingNoiseAndIPApiIsStringFields(t *testing.T) {
+	// 1. ipapi.is 真实线网返回字符串型 company 与 asn 时必须正常解析而非 unmarshal 失败跳过
+	mockRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(strings.ToLower(r.URL.Host), "api.ipapi.is") {
+			return jsonResponse(http.StatusOK, `{
+				"ip":"211.20.18.215",
+				"is_datacenter":false,"is_proxy":false,"is_vpn":false,"is_tor":false,"is_abuser":false,
+				"company":"Chunghwa Telecom Co., Ltd.",
+				"asn":"AS3462",
+				"location":{"country_code":"TW"}
+			}`), nil
+		}
+		return jsonResponse(http.StatusNotFound, `{}`), nil
+	})
+	c := NewClient(ClientConfig{V2Transport: mockRT})
+	httpClient, cleanup := c.newV2HTTPClient(2 * time.Second)
+	defer cleanup()
+	obs, err := c.fetchIPApiIs(context.Background(), httpClient, "211.20.18.215")
+	if err != nil || obs.Status != "ok" || obs.ASN != "AS3462" || obs.Org != "Chunghwa Telecom Co., Ltd." || obs.Country != "TW" {
+		t.Fatalf("fetchIPApiIs string company/asn failed: obs=%+v err=%v", obs, err)
+	}
+
+	// 2. 真实台湾 HiNet 家宽 211.20.18.215（AS3462 ISP + IPPure=5 家宽 + TW×4 + RIR=TW）即使被 1 个弱源误报 hosting（1/3），
+	// 也绝不能被硬封顶压到 B·34 误杀出 S/A 档！
+	bTrue := true
+	bFalse := false
+	rep := FusePurityReport(PurityInput{
+		IP:            "211.20.18.215",
+		HasIPPure:     true,
+		IPPure:        IPPureDetail{FraudScore: 5, IsResidential: true, IsBroadcast: false},
+		HasIPQuery:    true,
+		IPQuery:       IPQueryDetail{RiskScore: 6, IsDatacenter: false, Country: "TW", ASN: "AS3462", Org: "HINET"},
+		HasProxyCheck: true,
+		ProxyCheck:    ProxyCheckDetail{Risk: 4, IsProxy: false, Type: "Residential", Provider: "Chunghwa Telecom", Country: "TW", ASN: "AS3462"},
+		Observations: []models.PurityProviderObservation{
+			{ID: "blackbox", Label: "Blackbox v3", Status: "ok", Weight: 0.5, IsDatacenter: &bTrue, NetType: "datacenter"},
+			{ID: "riperir", Label: "RIPEstat RIR", Status: "ok", RegCountry: "TW", RegWeight: 0.9},
+			{ID: "ipsb", Label: "IP.SB", Status: "ok", GeoFamily: "maxmind", GeoVote: true, Country: "TW"},
+			{ID: "ipwhois", Label: "ipwho.is", Status: "ok", GeoFamily: "ipwhois", GeoVote: true, Country: "TW"},
+			{ID: "ipapiis", Label: "ipapi.is", Status: "ok", Weight: 0.9, IsDatacenter: &bFalse, GeoFamily: "ipapiis", GeoVote: true, Country: "TW"},
+		},
+		ASN: &models.PurityASNInput{
+			ASN:      "AS3462",
+			Name:     "Data Communication Business Group (HiNet)",
+			Type:     "isp",
+			KnownISP: true,
+		},
+		CheckedAt: time.Now().UTC(),
+	})
+	if !rep.IsResidential || !rep.IsNative || rep.Tier != models.PurityTierS || rep.Score > 15 {
+		t.Fatalf("real HiNet residential with 1/4 minority hosting noise should stay S (<=15), got res=%v native=%v tier=%q score=%d factors=%+v",
+			rep.IsResidential, rep.IsNative, rep.Tier, rep.Score, rep.Factors)
+	}
+}

@@ -246,12 +246,58 @@ export function getNodeProtocols() {
   });
 }
 
-// 按需单节点深度 IP 纯净度检测（四源聚合：IPPure + ipquery + ProxyCheck + Scamalytics）
+// 按需单节点深度 IP 纯净度检测（Purity Engine v2 多源聚合）
 export function checkNodePurity(data) {
   return request({
     url: '/v1/nodes/purity-check',
     method: 'post',
     data,
     timeout: 30000
+  });
+}
+
+// 独立 IP 纯净度观测台：对任意公网 IPv4/IPv6 执行深度体检，并同步刷新同落地 IP 节点
+export function inspectTargetIpPurity(data) {
+  return request({
+    url: '/v1/nodes/ip-observatory',
+    method: 'post',
+    data,
+    timeout: 30000
+  });
+}
+
+// 获取纯净度引擎状态、本地 CIDR 雷达状态及 6 个可选 API Key 槽位状态
+export function getPurityEngineSettings() {
+  return request({
+    url: '/v1/nodes/purity-settings',
+    method: 'get'
+  });
+}
+
+// 热更新纯净度引擎可选 API Key 配置（空字符串清空，'__KEEP__' 或省略保持不变）
+export function savePurityEngineSettings(data) {
+  return request({
+    url: '/v1/nodes/purity-settings',
+    method: 'post',
+    data
+  });
+}
+
+// 实时测试单个扩展情报源 API Key 连通性（对 8.8.8.8 发起探针）
+export function testPurityProviderKey(data) {
+  return request({
+    url: '/v1/nodes/purity-settings/test-key',
+    method: 'post',
+    data,
+    timeout: 20000
+  });
+}
+
+// 立即手动同步本地 17 份 CIDR 威胁与机房雷达列表
+export function refreshPurityCidrRadar() {
+  return request({
+    url: '/v1/nodes/purity-settings/refresh-radar',
+    method: 'post',
+    timeout: 60000
   });
 }

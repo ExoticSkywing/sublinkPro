@@ -499,6 +499,13 @@ func RunMigrations() error {
 		utils.Error("执行迁移 0048_add_incremental_quality_check_fields 失败: %v", err)
 	}
 
+	// 0049_purge_poisoned_a15_purity_cache - 清理旧版 A·15 自中毒缓存与缺真实 IPPure 的非 v2 节点免测时间戳
+	if err := database.RunCustomMigration("0049_purge_poisoned_a15_purity_cache", func() error {
+		return migratePurgePoisonedA15PurityCache(db)
+	}); err != nil {
+		utils.Error("执行迁移 0049_purge_poisoned_a15_purity_cache 失败: %v", err)
+	}
+
 	if err := database.RunCustomMigration("0024_migrate_legacy_webhook_settings", func() error {
 		legacyURL, _ := GetSetting("webhook_url")
 		legacyMethod, _ := GetSetting("webhook_method")
@@ -1729,5 +1736,36 @@ func seedDefaultCountryRules(db *gorm.DB) error {
 		utils.Info("默认国家规则已存在，无需添加")
 	}
 
+	return nil
+}
+
+// migratePurgePoisonedA15PurityCache 清理旧版算法污染的 A·15 及无真实 IPPure 的缓存记录，并重置对应节点免测时间戳以触发 v2 重测。
+func migratePurgePoisonedA15PurityCache(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	var deletedCaches int64
+	if db.Migrator().HasTable(&LandingIPPurityCache{}) {
+		res := db.Table("landing_ip_purity_caches").
+			Where(`COALESCE(report_json, '') NOT LIKE '%"version":2%' AND ((purity_tier = 'A' AND purity_score = 15) OR COALESCE(report_json, '') NOT LIKE '%"ippure":%')`).
+			Delete(&LandingIPPurityCache{})
+		if res.Error != nil {
+			return fmt.Errorf("清理被污染的 landing_ip_purity_caches 失败: %w", res.Error)
+		}
+		deletedCaches = res.RowsAffected
+	}
+
+	var resetNodes int64
+	if db.Migrator().HasTable(&Node{}) && db.Migrator().HasColumn(&Node{}, "quality_check_at") {
+		res := db.Table("nodes").
+			Where(`(purity_tier = 'A' AND purity_score = 15 AND COALESCE(purity_detail, '') NOT LIKE '%"version":2%') OR (COALESCE(purity_detail, '') != '' AND COALESCE(purity_detail, '') NOT LIKE '%"version":2%' AND COALESCE(purity_detail, '') NOT LIKE '%"ippure":%')`).
+			UpdateColumn("quality_check_at", "")
+		if res.Error != nil {
+			return fmt.Errorf("重置受污染节点 quality_check_at 失败: %w", res.Error)
+		}
+		resetNodes = res.RowsAffected
+	}
+
+	utils.Info("迁移 0049 完成：清理受污染纯净度缓存 %d 条，重置待 v2 重测节点 %d 个", deletedCaches, resetNodes)
 	return nil
 }

@@ -815,8 +815,8 @@ func TestRemoteProbeIncrementalSkipAndDynamicIPChangeRecheck(t *testing.T) {
 	if gotTimeout.DelayStatus != constants.StatusTimeout || gotTimeout.QualityStatus != models.QualityStatusSuccess || gotTimeout.PurityTier != models.PurityTierS || gotTimeout.FraudScore != 6 || gotTimeout.QualityCheckAt != oldCheckedAt {
 		t.Fatalf("timeout old node must keep DelayStatus=timeout AND preserve S quality: %+v", gotTimeout)
 	}
-	if gotNew.QualityStatus != models.QualityStatusSuccess || gotNew.PurityTier != models.PurityTierA || gotNew.QualityCheckAt == "" {
-		t.Fatalf("new node should be rated A tier with QualityCheckAt: %+v", gotNew)
+	if gotNew.QualityStatus != models.QualityStatusSuccess || gotNew.PurityTier != models.PurityTierB || gotNew.PurityScore < 34 || gotNew.QualityCheckAt == "" {
+		t.Fatalf("new datacenter node should be rated B tier (>=34) with QualityCheckAt under Purity v2: %+v", gotNew)
 	}
 
 	deadline := time.Now().Add(2 * time.Second)

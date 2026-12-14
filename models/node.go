@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"sort"
 	"strconv"
@@ -1203,6 +1204,178 @@ func PropagateLandingIPPurity(landingIP string, score int, tier string, detailJS
 	}
 	cache.BumpSubscriptionRenderVersion()
 	return len(matchedIDs), nil
+}
+
+// PropagateLandingIPPurityReport 将完整 v2 PurityReport 同步回写至所有共享同一 landing_ip 的节点（含 is_residential / is_broadcast / fraud_score 与缓存刷新）。
+func PropagateLandingIPPurityReport(landingIP string, report PurityReport, detailJSON string) (int, error) {
+	ip := strings.TrimSpace(landingIP)
+	if ip == "" || database.DB == nil {
+		return 0, nil
+	}
+	normTier := NormalizePurityTier(report.Tier)
+	if normTier == PurityTierUntested {
+		normTier = ""
+	}
+	if normTier == "" {
+		return 0, nil
+	}
+
+	var matchedNodes []Node
+	if err := database.DB.Where("landing_ip = ?", ip).Find(&matchedNodes).Error; err != nil {
+		return 0, err
+	}
+	if len(matchedNodes) == 0 {
+		return 0, nil
+	}
+
+	fam := ""
+	if parsed := net.ParseIP(ip); parsed != nil {
+		if parsed.To4() != nil {
+			fam = QualityFamilyIPv4
+		} else {
+			fam = QualityFamilyIPv6
+		}
+	}
+
+	checkedAtStr := FormatQualityCheckTime(time.Now())
+	if parsedTime, ok := parseQualityTimestampString(report.CheckedAt); ok {
+		checkedAtStr = FormatQualityCheckTime(parsedTime)
+	}
+
+	fraudVal := report.Score
+	if report.IPPure != nil {
+		fraudVal = report.IPPure.FraudScore
+	}
+
+	matchedIDs := make([]int, 0, len(matchedNodes))
+	for _, n := range matchedNodes {
+		matchedIDs = append(matchedIDs, n.ID)
+	}
+
+	updates := map[string]any{
+		"purity_score":     report.Score,
+		"purity_tier":      normTier,
+		"purity_detail":    detailJSON,
+		"quality_status":   QualityStatusSuccess,
+		"quality_check_at": checkedAtStr,
+		"is_residential":   report.IsResidential,
+		"is_broadcast":     report.IsBroadcast,
+		"fraud_score":      fraudVal,
+	}
+	if fam != "" {
+		updates["quality_family"] = fam
+	}
+	if err := database.DB.Model(&Node{}).Where("id IN ?", matchedIDs).Updates(updates).Error; err != nil {
+		return 0, err
+	}
+
+	for _, id := range matchedIDs {
+		if cachedNode, ok := nodeCache.Get(id); ok {
+			cachedNode.PurityScore = report.Score
+			cachedNode.PurityTier = normTier
+			cachedNode.PurityDetail = detailJSON
+			cachedNode.QualityStatus = QualityStatusSuccess
+			cachedNode.QualityCheckAt = checkedAtStr
+			cachedNode.IsResidential = report.IsResidential
+			cachedNode.IsBroadcast = report.IsBroadcast
+			cachedNode.FraudScore = fraudVal
+			if fam != "" {
+				cachedNode.QualityFamily = fam
+			}
+			nodeCache.Set(id, cachedNode)
+		}
+	}
+	cache.BumpSubscriptionRenderVersion()
+	return len(matchedIDs), nil
+}
+
+// ListLandingIPsNeedingV2Recheck 返回所有拥有非空公网 landing_ip 但尚未生成 v2 报告或 quality_check_at 为空的去重落地 IP 列表。
+// 优先级：quality_check_at 为空（即刚被 0049 清洗的假 A·15 脏 IP）排在最前，再排其余旧版非 v2 IP。
+func ListLandingIPsNeedingV2Recheck() ([]string, error) {
+	if database.DB == nil {
+		return nil, nil
+	}
+	type row struct {
+		LandingIP      string
+		QualityCheckAt string
+	}
+	var rows []row
+	err := database.DB.Model(&Node{}).
+		Select("landing_ip, quality_check_at").
+		Where(`COALESCE(landing_ip, '') != '' AND (COALESCE(quality_check_at, '') = '' OR COALESCE(purity_detail, '') NOT LIKE '%"version":2%')`).
+		Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	prioritySet := make(map[string]bool)
+	restSet := make(map[string]bool)
+	for _, r := range rows {
+		ip := strings.TrimSpace(r.LandingIP)
+		if ip == "" {
+			continue
+		}
+		parsed := net.ParseIP(ip)
+		if parsed == nil || !IsPublicUnicastIP(parsed) {
+			continue
+		}
+		canon := parsed.String()
+		if strings.TrimSpace(r.QualityCheckAt) == "" {
+			prioritySet[canon] = true
+			delete(restSet, canon)
+		} else if !prioritySet[canon] {
+			restSet[canon] = true
+		}
+	}
+	priority := make([]string, 0, len(prioritySet))
+	for ip := range prioritySet {
+		priority = append(priority, ip)
+	}
+	sort.Strings(priority)
+	rest := make([]string, 0, len(restSet))
+	for ip := range restSet {
+		rest = append(rest, ip)
+	}
+	sort.Strings(rest)
+	return append(priority, rest...), nil
+}
+
+// IsPublicUnicastIP 判断 IP 是否为合法公网单播地址（严格拦截回环/私网/链路本地/CGNAT/保留地址，防 SSRF）。
+func IsPublicUnicastIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		a, b, c := ip4[0], ip4[1], ip4[2]
+		if a == 0 || a == 10 || a == 127 || a >= 224 {
+			return false
+		}
+		// 100.64.0.0/10 CGNAT, 169.254.0.0/16 Link-Local, 172.16.0.0/12, 192.168.0.0/16
+		if (a == 100 && b >= 64 && b <= 127) ||
+			(a == 169 && b == 254) ||
+			(a == 172 && b >= 16 && b <= 31) ||
+			(a == 192 && b == 168) {
+			return false
+		}
+		// 192.0.0.0/24, 198.18.0.0/15 benchmark
+		if (a == 192 && b == 0 && c == 0) || (a == 198 && (b == 18 || b == 19)) {
+			return false
+		}
+		return true
+	}
+	// IPv6: 仅允许全球单播 2000::/3，排除 2001:db8::/32 文档与 2002::/16 6to4
+	if (ip[0] & 0xe0) != 0x20 {
+		return false
+	}
+	if ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8 {
+		return false
+	}
+	if ip[0] == 0x20 && ip[1] == 0x02 {
+		return false
+	}
+	return true
 }
 
 func matchNodeResidentialType(n Node, residentialType string) bool {

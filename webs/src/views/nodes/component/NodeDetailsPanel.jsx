@@ -5,14 +5,11 @@ import { useTranslation } from 'react-i18next';
 // material-ui
 import { useTheme, alpha } from '@mui/material/styles';
 import useMediaQuery from '@mui/material/useMediaQuery';
-import Alert from '@mui/material/Alert';
 import Avatar from '@mui/material/Avatar';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Chip from '@mui/material/Chip';
-import CircularProgress from '@mui/material/CircularProgress';
 import Dialog from '@mui/material/Dialog';
-import Divider from '@mui/material/Divider';
 import Drawer from '@mui/material/Drawer';
 import IconButton from '@mui/material/IconButton';
 import Stack from '@mui/material/Stack';
@@ -33,10 +30,6 @@ import FilterVintageIcon from '@mui/icons-material/FilterVintage';
 import VpnLockIcon from '@mui/icons-material/VpnLock';
 import PlayArrowIcon from '@mui/icons-material/PlayArrow';
 import LockOpenIcon from '@mui/icons-material/LockOpen';
-import VerifiedUserIcon from '@mui/icons-material/VerifiedUser';
-import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
-import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline';
-import TravelExploreIcon from '@mui/icons-material/TravelExplore';
 
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 
@@ -46,7 +39,6 @@ import { checkNodePurity } from 'api/nodes';
 // utils
 import {
   formatDateTime,
-  formatPuritySourceLabel,
   getCountryDisplay,
   getDelayDisplay,
   getFraudScoreDisplay,
@@ -54,17 +46,15 @@ import {
   getNodeUnlockSummaryDisplay,
   getQualityStatusDisplay,
   getResidentialDisplay,
-  getRiskScoreChipSx,
   getSpeedDisplay,
-  parsePurityDetail,
-  SCAMALYTICS_BLACKLIST_KEYS,
-  SCAMALYTICS_PROXY_KEYS
+  parsePurityDetail
 } from '../utils';
 import { resolveProtocolPresentationFromLink } from 'utils/protocolPresentation';
 import { withAlpha } from 'utils/colorUtils';
 
 // components
 import PurityTierChip from './PurityTierChip';
+import PurityReportCard from './PurityReportCard';
 import IpAttributeChip from './IpAttributeChip';
 import LandingIpInline from './LandingIpInline';
 import {
@@ -143,7 +133,8 @@ export default function NodeDetailsPanel({
   onIPClick,
   onNodeUpdate,
   showMessage,
-  onOpenRawProtocol
+  onOpenRawProtocol,
+  onOpenPuritySettings
 }) {
   const { t } = useTranslation();
   const theme = useTheme();
@@ -237,50 +228,6 @@ export default function NodeDetailsPanel({
     }
   };
 
-  const puritySources = Array.isArray(purityDetail?.sources) ? purityDetail.sources.filter(Boolean) : [];
-  const scamalyticsData = purityDetail?.scamalytics || null;
-  const hasScamalyticsMetrics =
-    Boolean(scamalyticsData) &&
-    (typeof scamalyticsData.score === 'number' ||
-      Boolean(scamalyticsData.blacklists && Object.keys(scamalyticsData.blacklists).length > 0) ||
-      Boolean(scamalyticsData.proxies && Object.keys(scamalyticsData.proxies).length > 0));
-
-  const blacklistEntries = (() => {
-    const rawMap = scamalyticsData?.blacklists && typeof scamalyticsData.blacklists === 'object' ? scamalyticsData.blacklists : null;
-    if (!rawMap) return [];
-    const extraKeys = Object.keys(rawMap).filter((k) => !SCAMALYTICS_BLACKLIST_KEYS.includes(k));
-    return [...SCAMALYTICS_BLACKLIST_KEYS, ...extraKeys].map((name) => ({
-      name,
-      listed: Boolean(rawMap[name])
-    }));
-  })();
-
-  const proxyEntries = (() => {
-    const rawMap = scamalyticsData?.proxies && typeof scamalyticsData.proxies === 'object' ? scamalyticsData.proxies : null;
-    if (!rawMap) return [];
-    const extraKeys = Object.keys(rawMap).filter((k) => !SCAMALYTICS_PROXY_KEYS.includes(k));
-    return [...SCAMALYTICS_PROXY_KEYS, ...extraKeys].map((name) => ({
-      name,
-      flagged: Boolean(rawMap[name])
-    }));
-  })();
-
-  const ipqueryRiskFlags = (() => {
-    const ipq = purityDetail?.ipquery;
-    if (!ipq) return [];
-    const flags = [];
-    if (ipq.isDatacenter) flags.push({ key: 'datacenter', label: t('nodes.purity.sources.flags.datacenter'), severity: 'warning' });
-    if (ipq.isVpn) flags.push({ key: 'vpn', label: t('nodes.purity.sources.flags.vpn'), severity: 'error' });
-    if (ipq.isProxy) flags.push({ key: 'proxy', label: t('nodes.purity.sources.flags.proxy'), severity: 'error' });
-    if (ipq.isTor) flags.push({ key: 'tor', label: t('nodes.purity.sources.flags.tor'), severity: 'error' });
-    if (ipq.isMobile) flags.push({ key: 'mobile', label: t('nodes.purity.sources.flags.mobile'), severity: 'info' });
-    return flags;
-  })();
-
-  const successTint = isDark ? '#4ade80' : '#15803d';
-  const dangerTint = isDark ? '#f87171' : '#dc2626';
-  const warningTint = isDark ? '#fbbf24' : '#d97706';
-
   const delayDisplay = getDelayDisplay(node.DelayTime, node.DelayStatus);
   const speedDisplay = getSpeedDisplay(node.Speed, node.SpeedStatus);
   const countryDisplay = getCountryDisplay(node.LinkCountry, { unknownLabel: t('common.unknown') });
@@ -346,185 +293,6 @@ export default function NodeDetailsPanel({
       borderColor: isDark ? 'rgba(251, 191, 36, 0.34)' : 'rgba(217, 119, 6, 0.26)'
     };
   })();
-
-  // L1 / L2 多源分卡列表（用于在桌面端自适应 1/2/3 列并排展示）
-  const baseSourceCards = [];
-  if (purityDetail?.ippure) {
-    baseSourceCards.push({
-      key: 'ippure',
-      content: (
-        <Box
-          sx={{
-            p: 1.1,
-            borderRadius: 1.75,
-            bgcolor: tokens.nestedPanelSurface,
-            border: '1px solid',
-            borderColor: tokens.softBorder,
-            height: '100%'
-          }}
-        >
-          <Stack spacing={0.7}>
-            <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={0.5}>
-              <Typography variant="caption" fontWeight={700} color="text.primary">
-                IPPure
-              </Typography>
-              {typeof purityDetail.ippure.fraudScore === 'number' && (
-                <Chip
-                  size="small"
-                  variant="outlined"
-                  label={t('nodes.purity.sources.fraudScore', { score: purityDetail.ippure.fraudScore })}
-                  sx={[getFraudScoreDisplay(purityDetail.ippure.fraudScore, 'success').sx, { height: 20, fontSize: 10.5 }]}
-                />
-              )}
-            </Stack>
-            <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
-              <IpAttributeChip
-                kind={purityDetail.ippure.isResidential ? 'residential' : 'datacenter'}
-                label={
-                  purityDetail.ippure.isResidential
-                    ? t('nodeConditions.residential.residential')
-                    : t('nodeConditions.residential.datacenter')
-                }
-                compact
-              />
-              <IpAttributeChip
-                kind={purityDetail.ippure.isBroadcast ? 'broadcast' : 'native'}
-                label={purityDetail.ippure.isBroadcast ? t('nodeConditions.ipType.broadcast') : t('nodeConditions.ipType.native')}
-                compact
-              />
-            </Stack>
-          </Stack>
-        </Box>
-      )
-    });
-  }
-
-  if (purityDetail?.ipquery) {
-    const ipqOrgText = [purityDetail.ipquery.isp, purityDetail.ipquery.org, purityDetail.ipquery.asn].filter(Boolean).join(' · ');
-    baseSourceCards.push({
-      key: 'ipquery',
-      content: (
-        <Box
-          sx={{
-            p: 1.1,
-            borderRadius: 1.75,
-            bgcolor: tokens.nestedPanelSurface,
-            border: '1px solid',
-            borderColor: tokens.softBorder,
-            height: '100%'
-          }}
-        >
-          <Stack spacing={0.7}>
-            <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={0.5}>
-              <Typography variant="caption" fontWeight={700} color="text.primary">
-                ipquery.io
-              </Typography>
-              {typeof purityDetail.ipquery.riskScore === 'number' && (
-                <Chip
-                  size="small"
-                  variant="outlined"
-                  label={t('nodes.purity.sources.riskScore', { score: purityDetail.ipquery.riskScore })}
-                  sx={[getRiskScoreChipSx(purityDetail.ipquery.riskScore), { height: 20, fontSize: 10.5 }]}
-                />
-              )}
-            </Stack>
-            <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
-              {ipqueryRiskFlags.length > 0 ? (
-                ipqueryRiskFlags.map((flag) => (
-                  <Chip
-                    key={`ipq-${flag.key}`}
-                    size="small"
-                    variant="outlined"
-                    color={flag.severity}
-                    label={flag.label}
-                    sx={{ height: 20, fontSize: 10.5 }}
-                  />
-                ))
-              ) : (
-                <Chip
-                  size="small"
-                  variant="outlined"
-                  color="success"
-                  label={t('nodes.purity.sources.noRiskFlags')}
-                  sx={{ height: 20, fontSize: 10.5 }}
-                />
-              )}
-            </Stack>
-            {ipqOrgText && (
-              <Tooltip title={ipqOrgText} arrow enterDelay={250}>
-                <Typography
-                  variant="caption"
-                  color="text.secondary"
-                  sx={{
-                    fontSize: 10.5,
-                    lineHeight: 1.35,
-                    display: '-webkit-box',
-                    WebkitLineClamp: 2,
-                    WebkitBoxOrient: 'vertical',
-                    overflow: 'hidden',
-                    wordBreak: 'break-word'
-                  }}
-                >
-                  {ipqOrgText}
-                </Typography>
-              </Tooltip>
-            )}
-          </Stack>
-        </Box>
-      )
-    });
-  }
-
-  if (purityDetail?.proxycheck) {
-    baseSourceCards.push({
-      key: 'proxycheck',
-      content: (
-        <Box
-          sx={{
-            p: 1.1,
-            borderRadius: 1.75,
-            bgcolor: tokens.nestedPanelSurface,
-            border: '1px solid',
-            borderColor: tokens.softBorder,
-            height: '100%'
-          }}
-        >
-          <Stack spacing={0.7}>
-            <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={0.5}>
-              <Typography variant="caption" fontWeight={700} color="text.primary">
-                ProxyCheck.io
-              </Typography>
-              {typeof purityDetail.proxycheck.risk === 'number' && (
-                <Chip
-                  size="small"
-                  variant="outlined"
-                  label={t('nodes.purity.sources.riskScore', { score: purityDetail.proxycheck.risk })}
-                  sx={[getRiskScoreChipSx(purityDetail.proxycheck.risk), { height: 20, fontSize: 10.5 }]}
-                />
-              )}
-            </Stack>
-            <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
-              <Chip
-                size="small"
-                variant="outlined"
-                color={purityDetail.proxycheck.isProxy ? 'error' : 'success'}
-                label={purityDetail.proxycheck.isProxy ? t('nodes.purity.sources.proxyDetected') : t('nodes.purity.sources.proxyClean')}
-                sx={{ height: 20, fontSize: 10.5 }}
-              />
-              {purityDetail.proxycheck.type && (
-                <Chip size="small" variant="outlined" label={purityDetail.proxycheck.type} sx={{ height: 20, fontSize: 10.5 }} />
-              )}
-            </Stack>
-            {purityDetail.proxycheck.provider && (
-              <Typography variant="caption" color="text.secondary" sx={{ fontSize: 10.5, lineHeight: 1.35, wordBreak: 'break-word' }}>
-                {t('nodes.purity.sources.provider', { provider: purityDetail.proxycheck.provider })}
-              </Typography>
-            )}
-          </Stack>
-        </Box>
-      )
-    });
-  }
 
   // Common content to be reused in both Dialog and Drawer
   const NodeContent = (
@@ -867,309 +635,16 @@ export default function NodeDetailsPanel({
 
       {/* 滚动详情主体区：纯净度卡片置顶 + 双列紧凑网格 */}
       <Box sx={{ flex: 1, overflowY: 'auto', px: isMobile ? 2 : 2.5, py: 1.75, bgcolor: tokens.dialogSurface }}>
-        {/* 第一区块：多源 IP 纯净度深度诊断与按需体检卡片（首屏立即可见） */}
-        <Box
-          sx={{
-            p: 1.5,
-            borderRadius: 2.5,
-            bgcolor: tokens.mutedPanelSurface,
-            border: '1px solid',
-            borderColor: tokens.panelBorder
-          }}
-        >
-          <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1} flexWrap="wrap" useFlexGap>
-            <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0 }}>
-              <Box
-                sx={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: 1.5,
-                  bgcolor: alpha(theme.palette.success.main, isDark ? 0.16 : 0.1),
-                  color: 'success.main',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  flexShrink: 0
-                }}
-              >
-                <VerifiedUserIcon sx={{ fontSize: 16 }} />
-              </Box>
-              <Box sx={{ minWidth: 0 }}>
-                <Typography variant="subtitle2" fontWeight={700} sx={{ fontSize: 13.5, lineHeight: 1.2 }}>
-                  {t('nodes.purity.panel.title')}
-                </Typography>
-                <Typography variant="caption" color="text.secondary" sx={{ fontSize: 11 }}>
-                  {t('nodes.purity.panel.subtitle')}
-                </Typography>
-              </Box>
-            </Stack>
-
-            <Stack direction="row" alignItems="center" spacing={0.75}>
-              <PurityTierChip node={node} size="small" />
-              <Button
-                size="small"
-                variant="contained"
-                color="primary"
-                disabled={purityChecking}
-                onClick={handleDeepPurityCheck}
-                startIcon={purityChecking ? <CircularProgress size={13} color="inherit" /> : <TravelExploreIcon sx={{ fontSize: 15 }} />}
-                sx={{
-                  height: 30,
-                  px: 1.25,
-                  borderRadius: 1.75,
-                  fontSize: 12,
-                  textTransform: 'none',
-                  fontWeight: 600,
-                  whiteSpace: 'nowrap'
-                }}
-              >
-                {purityChecking ? t('nodes.purity.deepCheck.checking') : t('nodes.purity.deepCheck.button')}
-              </Button>
-            </Stack>
-          </Stack>
-
-          {purityDetail ? (
-            <Stack spacing={1.25} sx={{ mt: 1.25 }}>
-              {/* 综合评分、聚合源与缓存状态条 */}
-              <Stack direction="row" spacing={0.6} flexWrap="wrap" useFlexGap alignItems="center">
-                {typeof purityDetail.score === 'number' && purityDetail.score >= 0 && (
-                  <Chip
-                    size="small"
-                    variant="outlined"
-                    label={t('nodes.purity.panel.compositeScore', { score: Math.round(purityDetail.score) })}
-                    sx={{ fontWeight: 600, height: 21, fontSize: 11 }}
-                  />
-                )}
-                {typeof purityDetail.rawScore === 'number' &&
-                  typeof purityDetail.score === 'number' &&
-                  Math.round(purityDetail.rawScore) !== Math.round(purityDetail.score) && (
-                    <Chip
-                      size="small"
-                      variant="outlined"
-                      label={t('nodes.purity.panel.rawScore', { score: Math.round(purityDetail.rawScore) })}
-                      sx={{ height: 21, fontSize: 11, opacity: 0.85 }}
-                    />
-                  )}
-                {puritySources.map((src) => (
-                  <Chip
-                    key={`purity-src-${src}`}
-                    size="small"
-                    label={formatPuritySourceLabel(src)}
-                    color="primary"
-                    variant="outlined"
-                    sx={{ height: 21, fontSize: 11 }}
-                  />
-                ))}
-                {purityDetail.fromCache && (
-                  <Chip
-                    size="small"
-                    label={t('nodes.purity.panel.fromCacheBadge')}
-                    color="info"
-                    variant="outlined"
-                    sx={{ height: 21, fontSize: 11 }}
-                  />
-                )}
-                {purityDetail.checkedAt && (
-                  <Typography variant="caption" color="text.secondary" sx={{ ml: 'auto', fontSize: 11 }}>
-                    {t('nodes.purity.panel.checkedAt', { time: formatDateTime(purityDetail.checkedAt) })}
-                  </Typography>
-                )}
-              </Stack>
-
-              {purityDetail.scamalyticsSkipped && (
-                <Alert severity="info" variant="outlined" sx={{ py: 0.25, borderRadius: 1.75, '& .MuiAlert-message': { fontSize: 11.5 } }}>
-                  {t('nodes.purity.panel.scamalyticsSkipped')}
-                  {purityDetail.scamalyticsReason ? ` (${purityDetail.scamalyticsReason})` : ''}
-                </Alert>
-              )}
-
-              {(baseSourceCards.length > 0 || hasScamalyticsMetrics) && <Divider sx={{ borderStyle: 'dashed' }} />}
-
-              {/* L1/L2 多源紧凑并排网格（桌面端最多 3 列，移动端单列） */}
-              {baseSourceCards.length > 0 && (
-                <Box
-                  sx={{
-                    display: 'grid',
-                    gridTemplateColumns: {
-                      xs: '1fr',
-                      sm:
-                        baseSourceCards.length >= 3
-                          ? 'repeat(3, minmax(0, 1fr))'
-                          : baseSourceCards.length === 2
-                            ? 'repeat(2, minmax(0, 1fr))'
-                            : '1fr'
-                    },
-                    gap: 1
-                  }}
-                >
-                  {baseSourceCards.map((card) => (
-                    <Box key={card.key} sx={{ minWidth: 0 }}>
-                      {card.content}
-                    </Box>
-                  ))}
-                </Box>
-              )}
-
-              {/* Scamalytics 四源深度报告（全宽紧凑，黑名单与代理风险桌面端双列） */}
-              {hasScamalyticsMetrics && (
-                <Box
-                  sx={{
-                    p: 1.15,
-                    borderRadius: 1.75,
-                    bgcolor: tokens.nestedPanelSurface,
-                    border: '1px solid',
-                    borderColor: tokens.softBorder
-                  }}
-                >
-                  <Stack spacing={0.9}>
-                    <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={0.75} flexWrap="wrap" useFlexGap>
-                      <Typography variant="caption" fontWeight={700} color="text.primary">
-                        Scamalytics
-                      </Typography>
-                      <Stack direction="row" spacing={0.6} flexWrap="wrap" useFlexGap>
-                        {typeof scamalyticsData.score === 'number' && (
-                          <Chip
-                            size="small"
-                            variant="outlined"
-                            label={t('nodes.purity.sources.fraudScore', { score: scamalyticsData.score })}
-                            sx={[getFraudScoreDisplay(scamalyticsData.score, 'success').sx, { height: 20, fontSize: 10.5 }]}
-                          />
-                        )}
-                        {typeof scamalyticsData.residentialProxyScore === 'number' && scamalyticsData.residentialProxyScore > 0 && (
-                          <Chip
-                            size="small"
-                            variant="outlined"
-                            color="warning"
-                            label={t('nodes.purity.sources.residentialProxyScore', { score: scamalyticsData.residentialProxyScore })}
-                            sx={{ height: 20, fontSize: 10.5 }}
-                          />
-                        )}
-                        {scamalyticsData.lastProxyProvider && (
-                          <Chip
-                            size="small"
-                            variant="outlined"
-                            color="warning"
-                            label={t('nodes.purity.sources.lastProxyProvider', { provider: scamalyticsData.lastProxyProvider })}
-                            sx={{ height: 20, fontSize: 10.5 }}
-                          />
-                        )}
-                      </Stack>
-                    </Stack>
-
-                    {(blacklistEntries.length > 0 || proxyEntries.length > 0) && (
-                      <Box
-                        sx={{
-                          display: 'grid',
-                          gridTemplateColumns: {
-                            xs: '1fr',
-                            sm: blacklistEntries.length > 0 && proxyEntries.length > 0 ? 'repeat(2, minmax(0, 1fr))' : '1fr'
-                          },
-                          gap: 1
-                        }}
-                      >
-                        {blacklistEntries.length > 0 && (
-                          <Box sx={{ minWidth: 0 }}>
-                            <Typography
-                              variant="caption"
-                              color="text.secondary"
-                              display="block"
-                              sx={{ mb: 0.5, fontWeight: 600, fontSize: 10.5 }}
-                            >
-                              {t('nodes.purity.sources.externalBlacklists')}
-                            </Typography>
-                            <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
-                              {blacklistEntries.map((item) => {
-                                const tint = item.listed ? dangerTint : successTint;
-                                return (
-                                  <Tooltip
-                                    key={`bl-${item.name}`}
-                                    title={`${item.name}: ${item.listed ? t('nodes.purity.sources.listed') : t('nodes.purity.sources.clean')}`}
-                                    arrow
-                                  >
-                                    <Chip
-                                      size="small"
-                                      icon={
-                                        item.listed ? (
-                                          <ErrorOutlineIcon sx={{ fontSize: '13px !important', color: `${tint} !important` }} />
-                                        ) : (
-                                          <CheckCircleOutlineIcon sx={{ fontSize: '13px !important', color: `${tint} !important` }} />
-                                        )
-                                      }
-                                      label={item.name}
-                                      variant="outlined"
-                                      sx={{
-                                        height: 20,
-                                        fontSize: 10.5,
-                                        fontWeight: item.listed ? 700 : 500,
-                                        color: tint,
-                                        bgcolor: withAlpha(tint, isDark ? 0.14 : 0.08),
-                                        borderColor: withAlpha(tint, isDark ? 0.4 : 0.3)
-                                      }}
-                                    />
-                                  </Tooltip>
-                                );
-                              })}
-                            </Stack>
-                          </Box>
-                        )}
-
-                        {proxyEntries.length > 0 && (
-                          <Box sx={{ minWidth: 0 }}>
-                            <Typography
-                              variant="caption"
-                              color="text.secondary"
-                              display="block"
-                              sx={{ mb: 0.5, fontWeight: 600, fontSize: 10.5 }}
-                            >
-                              {t('nodes.purity.sources.proxyRisks')}
-                            </Typography>
-                            <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
-                              {proxyEntries.map((item) => {
-                                const tint = item.flagged ? warningTint : successTint;
-                                return (
-                                  <Tooltip
-                                    key={`proxy-${item.name}`}
-                                    title={`${item.name}: ${item.flagged ? t('nodes.purity.sources.flagged') : t('nodes.purity.sources.clean')}`}
-                                    arrow
-                                  >
-                                    <Chip
-                                      size="small"
-                                      icon={
-                                        item.flagged ? (
-                                          <ErrorOutlineIcon sx={{ fontSize: '13px !important', color: `${tint} !important` }} />
-                                        ) : (
-                                          <CheckCircleOutlineIcon sx={{ fontSize: '13px !important', color: `${tint} !important` }} />
-                                        )
-                                      }
-                                      label={item.name}
-                                      variant="outlined"
-                                      sx={{
-                                        height: 20,
-                                        fontSize: 10.5,
-                                        fontWeight: item.flagged ? 700 : 500,
-                                        color: item.flagged ? tint : 'text.secondary',
-                                        bgcolor: withAlpha(tint, isDark ? (item.flagged ? 0.16 : 0.08) : item.flagged ? 0.1 : 0.05),
-                                        borderColor: withAlpha(tint, isDark ? (item.flagged ? 0.42 : 0.25) : item.flagged ? 0.32 : 0.22)
-                                      }}
-                                    />
-                                  </Tooltip>
-                                );
-                              })}
-                            </Stack>
-                          </Box>
-                        )}
-                      </Box>
-                    )}
-                  </Stack>
-                </Box>
-              )}
-            </Stack>
-          ) : (
-            <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1, lineHeight: 1.55 }}>
-              {t('nodes.purity.panel.emptyHint')}
-            </Typography>
-          )}
-        </Box>
+        {/* 第一区块：多源 IP 纯净度深度诊断与按需体检卡片（三层渐进式，默认折叠明细） */}
+        <PurityReportCard
+          node={node}
+          report={purityDetail}
+          defaultExpanded={false}
+          checking={purityChecking}
+          onDeepCheck={handleDeepPurityCheck}
+          onOpenSettings={onOpenPuritySettings}
+          onCopy={onCopy}
+        />
 
         {/* 第二区块：双列紧凑信息网格（名称对照 + 归属与链路） */}
         <Box
@@ -1538,5 +1013,6 @@ NodeDetailsPanel.propTypes = {
   onIPClick: PropTypes.func,
   onNodeUpdate: PropTypes.func, // 节点更新后的回调
   showMessage: PropTypes.func, // 消息提示函数
-  onOpenRawProtocol: PropTypes.func // 打开原始协议对话框
+  onOpenRawProtocol: PropTypes.func, // 打开原始协议对话框
+  onOpenPuritySettings: PropTypes.func // 打开 IP 纯净度引擎与 API Key 设置抽屉
 };

@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"net"
 	"testing"
 	"time"
 
@@ -571,5 +572,102 @@ func TestMigration0048IncrementalQualityCheckFieldsIdempotent(t *testing.T) {
 	}
 	if prof.SkipTestedQuality || prof.QualityCacheDays != 14 {
 		t.Fatalf("idempotent 0048 must NOT clobber user preference (false, 14), got %+v", prof)
+	}
+}
+
+func TestMigration0049PurgesPoisonedA15AndNonIPPureLegacyCaches(t *testing.T) {
+	oldDB := database.DB
+	oldDialect := database.Dialect
+	oldInitialized := database.IsInitialized
+
+	db, err := gorm.Open(sqlite.Open(testutil.UniqueMemoryDSN(t, "migration_0049_test")), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	if err := db.AutoMigrate(&Node{}, &LandingIPPurityCache{}); err != nil {
+		t.Fatalf("auto migrate: %v", err)
+	}
+	database.DB = db
+	database.Dialect = database.DialectSQLite
+	database.IsInitialized = false
+	t.Cleanup(func() {
+		database.DB = oldDB
+		database.Dialect = oldDialect
+		database.IsInitialized = oldInitialized
+		testutil.CloseDB(t, db)
+	})
+
+	now := time.Now().UTC()
+	seedCaches := []LandingIPPurityCache{
+		{LandingIP: "167.114.20.81", HasL2: true, PurityScore: 15, PurityTier: "A", ReportJSON: `{"version":1,"score":15,"tier":"A","ippure":{"fraudScore":15}}`, CheckedAt: now},
+		{LandingIP: "13.214.195.95", HasL2: true, PurityScore: 33, PurityTier: "B", ReportJSON: `{"version":1,"score":33,"tier":"B","sources":["ipquery","proxycheck"]}`, CheckedAt: now},
+		{LandingIP: "211.20.18.215", HasL2: true, PurityScore: 6, PurityTier: "S", ReportJSON: `{"version":1,"score":6,"tier":"S","ippure":{"fraudScore":6}}`, CheckedAt: now},
+		{LandingIP: "51.195.241.196", HasL2: true, PurityScore: 58, PurityTier: "C", ReportJSON: `{"version":2,"score":58,"cleanScore":42,"tier":"C"}`, CheckedAt: now},
+	}
+	for _, c := range seedCaches {
+		if err := db.Create(&c).Error; err != nil {
+			t.Fatalf("seed cache %s: %v", c.LandingIP, err)
+		}
+	}
+
+	seedNodes := []Node{
+		{Name: "poisoned-a15", LinkHash: "h1", Link: "ss://a", LandingIP: "167.114.20.81", PurityScore: 15, PurityTier: "A", PurityDetail: `{"version":1,"score":15,"tier":"A","ippure":{"fraudScore":15}}`, QualityCheckAt: "2026-12-14 08:00:00"},
+		{Name: "poisoned-no-ippure", LinkHash: "h2", Link: "ss://b", LandingIP: "13.214.195.95", PurityScore: 33, PurityTier: "B", PurityDetail: `{"version":1,"score":33,"tier":"B"}`, QualityCheckAt: "2026-12-14 08:00:00"},
+		{Name: "clean-v1-s", LinkHash: "h3", Link: "ss://c", LandingIP: "211.20.18.215", PurityScore: 6, PurityTier: "S", PurityDetail: `{"version":1,"score":6,"tier":"S","ippure":{"fraudScore":6}}`, QualityCheckAt: "2026-12-14 08:00:00"},
+		{Name: "fresh-v2", LinkHash: "h4", Link: "ss://d", LandingIP: "51.195.241.196", PurityScore: 58, PurityTier: "C", PurityDetail: `{"version":2,"score":58,"cleanScore":42,"tier":"C"}`, QualityCheckAt: "2026-12-14 08:00:00"},
+	}
+	for _, n := range seedNodes {
+		if err := db.Create(&n).Error; err != nil {
+			t.Fatalf("seed node %s: %v", n.Name, err)
+		}
+	}
+
+	if err := migratePurgePoisonedA15PurityCache(db); err != nil {
+		t.Fatalf("migration 0049 failed: %v", err)
+	}
+	if err := migratePurgePoisonedA15PurityCache(db); err != nil {
+		t.Fatalf("idempotent migration 0049 failed: %v", err)
+	}
+
+	var remCaches []LandingIPPurityCache
+	if err := db.Order("landing_ip ASC").Find(&remCaches).Error; err != nil {
+		t.Fatalf("query caches: %v", err)
+	}
+	if len(remCaches) != 2 || remCaches[0].LandingIP != "211.20.18.215" || remCaches[1].LandingIP != "51.195.241.196" {
+		t.Fatalf("unexpected remaining caches after 0049: %+v", remCaches)
+	}
+
+	var nodesAfter []Node
+	if err := db.Find(&nodesAfter).Error; err != nil {
+		t.Fatalf("query nodes: %v", err)
+	}
+	tsByName := make(map[string]string, len(nodesAfter))
+	for _, n := range nodesAfter {
+		tsByName[n.Name] = n.QualityCheckAt
+	}
+	if tsByName["poisoned-a15"] != "" || tsByName["poisoned-no-ippure"] != "" {
+		t.Fatalf("poisoned nodes must have quality_check_at cleared, got %+v", tsByName)
+	}
+	if tsByName["clean-v1-s"] == "" || tsByName["fresh-v2"] == "" {
+		t.Fatalf("clean v1 S and v2 nodes must keep quality_check_at, got %+v", tsByName)
+	}
+}
+
+func TestIsPublicUnicastIPSSRFGuards(t *testing.T) {
+	blocked := []string{
+		"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1",
+		"169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1",
+		"::1", "fe80::1", "fc00::1", "fd12:3456::1", "2001:db8::1",
+	}
+	for _, raw := range blocked {
+		if IsPublicUnicastIP(net.ParseIP(raw)) {
+			t.Fatalf("expected SSRF/non-public IP %q to be blocked", raw)
+		}
+	}
+	allowed := []string{"167.114.20.81", "8.8.8.8", "1.1.1.1", "2406:da14:1a2b::1"}
+	for _, raw := range allowed {
+		if !IsPublicUnicastIP(net.ParseIP(raw)) {
+			t.Fatalf("expected public IP %q to be allowed", raw)
+		}
 	}
 }

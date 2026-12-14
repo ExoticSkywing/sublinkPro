@@ -14,20 +14,21 @@ import (
 	"sublink/services/mihomo"
 	"sublink/utils"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/constant"
 )
 
 const (
-	// BatchL2MaxConcurrency 批量测速后按唯一落地 IP 并发富化 L2 源的最大并发度。
-	BatchL2MaxConcurrency = 8
+	// BatchL2MaxConcurrency 批量测速后按唯一落地 IP 并发富化 L2/v2 源的最大并发度。
+	BatchL2MaxConcurrency = 6
 	// BatchL2ProxySourceTimeout 批量测速 L2 富化经代表节点代理查询单源超时（国内专线入口不通时快速回退按目标 IP 直查）。
 	BatchL2ProxySourceTimeout = 3500 * time.Millisecond
 	// BatchL2DirectSourceTimeout 批量测速 L2 富化按目标落地 IP 直查回退的单源超时。
 	BatchL2DirectSourceTimeout = 4 * time.Second
-	// BatchL2PerIPTimeout 单个唯一落地 IP 的 L2 双路径（代理 -> 目标 IP 直查）整体超时。
-	BatchL2PerIPTimeout = 8 * time.Second
+	// BatchL2PerIPTimeout 单个唯一落地 IP 的 L2/v2 整体超时。
+	BatchL2PerIPTimeout = 10 * time.Second
 	// InspectPerSourceTimeout 单节点按需深度体检单源请求超时。
 	InspectPerSourceTimeout = 10 * time.Second
 	// inspectFallbackProxyTimeout 已有已知 LandingIP 时，单节点体检在代理路径上的保守超时，避免国内专线阻塞耗尽接口超时预算。
@@ -41,11 +42,20 @@ type PurityCheckResponse struct {
 	SiblingUpdatedCount int          `json:"siblingUpdatedCount"`
 }
 
+// TargetIPInspectResponse 是独立 IP 观测台接口的返回结构。
+type TargetIPInspectResponse struct {
+	IP               string       `json:"ip"`
+	Report           PurityReport `json:"report"`
+	MatchedNodeCount int          `json:"matchedNodeCount"`
+}
+
 type adapterFactoryFunc func(node models.Node) (constant.Proxy, error)
 
 var (
 	adapterFactoryMu sync.RWMutex
 	adapterFactory   adapterFactoryFunc = buildNodeProxyAdapter
+
+	recheckPoisonedRunning atomic.Bool
 )
 
 // SetAdapterFactoryForTest 替换节点代理适配器工厂（仅用于离线单测），返回恢复函数。
@@ -112,35 +122,6 @@ func parseCachedReport(reportJSON string) (PurityReport, bool) {
 	return report, true
 }
 
-func buildPurityInputFromCachedReport(cached PurityReport, l1Override *IPPureDetail, fromCache bool, checkedAt time.Time) PurityInput {
-	in := PurityInput{
-		ScamalyticsSkipped: cached.ScamalyticsSkipped,
-		ScamalyticsReason:  cached.ScamalyticsReason,
-		FromCache:          fromCache,
-		CheckedAt:          checkedAt,
-	}
-	if l1Override != nil {
-		in.HasIPPure = true
-		in.IPPure = *l1Override
-	} else if cached.IPPure != nil {
-		in.HasIPPure = true
-		in.IPPure = *cached.IPPure
-	}
-	if cached.IPQuery != nil {
-		in.HasIPQuery = true
-		in.IPQuery = *cached.IPQuery
-	}
-	if cached.ProxyCheck != nil {
-		in.HasProxyCheck = true
-		in.ProxyCheck = *cached.ProxyCheck
-	}
-	if cached.Scamalytics != nil {
-		in.HasScamalytics = true
-		in.Scamalytics = *cached.Scamalytics
-	}
-	return in
-}
-
 func detectIPQualityFamily(ip string) string {
 	parsed := net.ParseIP(strings.TrimSpace(ip))
 	if parsed == nil {
@@ -152,17 +133,114 @@ func detectIPQualityFamily(ip string) string {
 	return models.QualityFamilyIPv6
 }
 
-func inferResidentialFromReport(rep PurityReport) bool {
-	if rep.IPPure != nil {
-		return rep.IPPure.IsResidential
+// hasGenuineIPPureInResult 判断测速结果中的 FraudScore 是否确属真实 IPPure 探测结果（严禁把旧 L2 合成回填分当作真 IPPure！）。
+func hasGenuineIPPureInResult(r *models.SpeedTestResult) bool {
+	if r == nil || r.QualityStatus != models.QualityStatusSuccess || r.FraudScore < 0 {
+		return false
 	}
-	if rep.IPQuery != nil {
-		return !rep.IPQuery.IsDatacenter || rep.IPQuery.IsMobile
+	detail := strings.TrimSpace(r.PurityDetail)
+	if detail == "" {
+		// 刚结束 L1 IPPure 探测、尚未写 PurityDetail 时属于真实 L1 结果
+		return true
 	}
-	if rep.ProxyCheck != nil {
-		return strings.EqualFold(rep.ProxyCheck.Type, "Residential") || strings.EqualFold(rep.ProxyCheck.Type, "Wireless")
+	return strings.Contains(detail, `"ippure"`)
+}
+
+func extractPrimaryASNHints(in PurityInput) (asnRaw string, orgName string, asnHintType string) {
+	if in.HasIPQuery {
+		if strings.TrimSpace(in.IPQuery.ASN) != "" {
+			asnRaw = strings.TrimSpace(in.IPQuery.ASN)
+		}
+		if strings.TrimSpace(in.IPQuery.Org) != "" {
+			orgName = strings.TrimSpace(in.IPQuery.Org)
+		} else if strings.TrimSpace(in.IPQuery.ISP) != "" {
+			orgName = strings.TrimSpace(in.IPQuery.ISP)
+		}
+	}
+	if in.HasProxyCheck {
+		if asnRaw == "" && strings.TrimSpace(in.ProxyCheck.ASN) != "" {
+			asnRaw = strings.TrimSpace(in.ProxyCheck.ASN)
+		}
+		if orgName == "" && strings.TrimSpace(in.ProxyCheck.Provider) != "" {
+			orgName = strings.TrimSpace(in.ProxyCheck.Provider)
+		}
+	}
+	for _, obs := range in.Observations {
+		if obs.Status != "ok" {
+			continue
+		}
+		if asnRaw == "" && strings.TrimSpace(obs.ASN) != "" {
+			asnRaw = strings.TrimSpace(obs.ASN)
+		}
+		if orgName == "" && strings.TrimSpace(obs.Org) != "" {
+			orgName = strings.TrimSpace(obs.Org)
+		}
+		if asnHintType == "" && strings.TrimSpace(obs.ASNType) != "" {
+			asnHintType = strings.TrimSpace(obs.ASNType)
+		}
+	}
+	return asnRaw, orgName, asnHintType
+}
+
+func hasSuspiciousPuritySignals(in PurityInput) bool {
+	if in.HasIPQuery && (in.IPQuery.IsDatacenter || in.IPQuery.IsProxy || in.IPQuery.IsVPN || in.IPQuery.IsTor || in.IPQuery.RiskScore >= 25) {
+		return true
+	}
+	if in.HasProxyCheck && (in.ProxyCheck.IsProxy || in.ProxyCheck.Risk >= 25 || strings.EqualFold(in.ProxyCheck.Type, "Hosting")) {
+		return true
+	}
+	if in.CIDR != nil && (in.CIDR.ThreatListHits > 0 || in.CIDR.PublicProxyHit || in.CIDR.TorExitHit || in.CIDR.Whole24Listed || in.CIDR.NeighborsIn24 > 0 || (in.CIDR.X4BDatacenter != nil && *in.CIDR.X4BDatacenter)) {
+		return true
+	}
+	if in.ASN != nil && (in.ASN.KnownHosting || in.ASN.AbuseMultiplier >= 2.0) {
+		return true
+	}
+	for _, obs := range in.Observations {
+		if obs.Status != "ok" {
+			continue
+		}
+		if (obs.IsDatacenter != nil && *obs.IsDatacenter) ||
+			(obs.IsProxy != nil && *obs.IsProxy) ||
+			(obs.IsVPN != nil && *obs.IsVPN) ||
+			(obs.IsTor != nil && *obs.IsTor) ||
+			(obs.IsAbuser != nil && *obs.IsAbuser) ||
+			(obs.RiskScore != nil && *obs.RiskScore >= 25) {
+			return true
+		}
 	}
 	return false
+}
+
+// enrichInputWithV2Signals 向 PurityInput 注入 v2 免 Key/可选 Key 多源观测、17 份 CIDR 内存雷达、ASN 画像与按需 DoH DNSBL。
+func enrichInputWithV2Signals(ctx context.Context, client *Client, radar *CIDRRadar, ip string, deep bool, force bool, in *PurityInput) {
+	if in == nil || strings.TrimSpace(ip) == "" {
+		return
+	}
+	in.IP = strings.TrimSpace(ip)
+
+	// 1. 本地 17 份 CIDR 内存雷达（微秒级，0 网络开销）
+	if radar != nil {
+		in.CIDR = radar.LookupIP(ip)
+	}
+
+	// 2. 并发拉取 v2 多源（免 Key 公开源 + 已配置的可选 API Key 源）
+	if client != nil && client.allowV2External() {
+		obs := client.FetchV2Observations(ctx, ip, force)
+		if len(obs) > 0 {
+			in.Observations = append(in.Observations, obs...)
+		}
+	}
+
+	// 3. 构建 ASN 画像（90+ 机房名单 + ip.guide 路由前缀 + CIDR 雷达滥用密度）
+	if client != nil {
+		asnRaw, orgName, asnHintType := extractPrimaryASNHints(*in)
+		in.ASN = client.BuildASNProfile(ctx, radar, asnRaw, orgName, asnHintType, true)
+	}
+
+	// 4. DoH DNSBL：深度体检 / 观测台，或批量检测到可疑信号时并发查询
+	if client != nil && client.allowV2External() && (deep || hasSuspiciousPuritySignals(*in)) {
+		in.DNSBL = client.QueryDNSBL(ctx, ip)
+	}
 }
 
 func applyEnrichedPurityToResult(r *models.SpeedTestResult, landingIP string, fused PurityReport, detailJSON string, checkedAt time.Time) {
@@ -183,25 +261,27 @@ func applyEnrichedPurityToResult(r *models.SpeedTestResult, landingIP string, fu
 		}
 	}
 
+	// v2 共识始终同步 IsResidential / IsBroadcast，确保伪家宽/机房与 RIR 广播判定不被旧脏值锁定
+	r.IsResidential = fused.IsResidential
+	r.IsBroadcast = fused.IsBroadcast
+
 	if !wasSuccess {
 		r.QualityStatus = models.QualityStatusSuccess
 		if fused.IPPure != nil {
 			r.FraudScore = fused.IPPure.FraudScore
-			r.IsResidential = fused.IPPure.IsResidential
-			r.IsBroadcast = fused.IPPure.IsBroadcast
 		} else {
 			r.FraudScore = fused.Score
-			r.IsResidential = inferResidentialFromReport(fused)
-			r.IsBroadcast = false
 		}
 	}
 }
 
 func buildRescuedNodeQualityUpdates(node models.Node, landingIP string, report PurityReport, detailJSON string, checkedAt time.Time) map[string]any {
 	updates := map[string]any{
-		"purity_score":  report.Score,
-		"purity_tier":   report.Tier,
-		"purity_detail": detailJSON,
+		"purity_score":   report.Score,
+		"purity_tier":    report.Tier,
+		"purity_detail":  detailJSON,
+		"is_residential": report.IsResidential,
+		"is_broadcast":   report.IsBroadcast,
 	}
 	if !checkedAt.IsZero() {
 		updates["quality_check_at"] = models.FormatQualityCheckTime(checkedAt)
@@ -216,24 +296,227 @@ func buildRescuedNodeQualityUpdates(node models.Node, landingIP string, report P
 		}
 		if report.IPPure != nil {
 			updates["fraud_score"] = report.IPPure.FraudScore
-			updates["is_residential"] = report.IPPure.IsResidential
-			updates["is_broadcast"] = report.IPPure.IsBroadcast
 		} else {
 			updates["fraud_score"] = report.Score
-			updates["is_residential"] = inferResidentialFromReport(report)
 		}
-	} else if strings.TrimSpace(node.QualityFamily) == "" {
-		if fam := detectIPQualityFamily(landingIP); fam != "" {
-			updates["quality_family"] = fam
+	} else {
+		if report.IPPure != nil {
+			updates["fraud_score"] = report.IPPure.FraudScore
+		} else {
+			updates["fraud_score"] = report.Score
+		}
+		if strings.TrimSpace(node.QualityFamily) == "" {
+			if fam := detectIPQualityFamily(landingIP); fam != "" {
+				updates["quality_family"] = fam
+			}
 		}
 	}
 	return updates
 }
 
-// InspectNodePurity 对单个节点执行按需深度多源纯净度体检（支持 7 天同落地 IP 缓存复用与兄弟节点联动刷新）。
-// 优先经目标节点自身的 proxyAdapter 发出请求；IPPure 永远只走节点代理，严禁无代理直连。
-// 当目标节点代理无法建立或经代理所有源均失败、但节点已存在已知 LandingIP（例如国内专线由远端探针测出）时，
-// 仅对 URL 显式携带 {landingIP} 的数据源（ipquery / ProxyCheck / 可选 Scamalytics）自动回退按目标 IP 查询。
+// InspectTargetIP 独立 IP 纯净度观测台核心入口：
+// 校验公网单播 IP（防 SSRF）→ 按需命中 7 天 v2 缓存或并发全源直查（含 CIDR 雷达、ASN 滥用密度、DoH DNSBL）→ 写缓存并联动刷新库内所有共享该 LandingIP 的节点。
+func InspectTargetIP(ctx context.Context, targetIP string, deep bool, force bool) (*TargetIPInspectResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	parsed := net.ParseIP(strings.TrimSpace(targetIP))
+	if parsed == nil || !models.IsPublicUnicastIP(parsed) {
+		return nil, errors.New("仅支持合法公网单播 IPv4 / IPv6 地址")
+	}
+	ip := parsed.String()
+
+	client := getDefaultClient()
+	radar := getDefaultRadar()
+
+	// 1. 允许复用缓存时优先命中有效 7 天 v2 缓存
+	if !force {
+		cachedEntry, cacheErr := models.GetValidLandingIPPurityCache(ip, models.DefaultLandingIPPurityCacheTTL)
+		if cacheErr == nil && cachedEntry != nil && cachedEntry.HasL2 {
+			if cachedReport, ok := parseCachedReport(cachedEntry.ReportJSON); ok && cachedReport.Version >= 2 {
+				if !deep || cachedReport.DNSBL != nil || !client.allowV2External() {
+					cachedReport.IP = ip
+					cachedReport.FromCache = true
+					detailJSON := models.MarshalPurityReport(cachedReport)
+					matched, propErr := models.PropagateLandingIPPurityReport(ip, cachedReport, detailJSON)
+					if propErr != nil {
+						utils.Warn("IP观测台缓存命中同步节点(%s)失败: %v", ip, propErr)
+					}
+					return &TargetIPInspectResponse{
+						IP:               ip,
+						Report:           cachedReport,
+						MatchedNodeCount: matched,
+					}, nil
+				}
+			}
+		}
+	}
+
+	// 2. 并发执行直连多源采集（IPQuery + ProxyCheck + 可选 Scamalytics + v2 免 Key/可选 Key 源 + CIDR 雷达 + ASN + DoH DNSBL）
+	var (
+		ipQueryDetail     *IPQueryDetail
+		proxyCheckDetail  *ProxyCheckDetail
+		scamalyticsDetail *ScamalyticsDetail
+		scamSkipped       bool
+		scamReason        string
+		v2Obs             []models.PurityProviderObservation
+	)
+
+	var wg sync.WaitGroup
+	if client.canDirectByIP() {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			detail, err := client.FetchIPQueryDirect(ctx, ip, v2PerSourceTimeout)
+			if err != nil {
+				utils.Debug("IP观测台直查 ipquery 失败(%s): %v", ip, err)
+				return
+			}
+			ipQueryDetail = detail
+		}()
+		go func() {
+			defer wg.Done()
+			detail, err := client.FetchProxyCheckDirect(ctx, ip, v2PerSourceTimeout)
+			if err != nil {
+				utils.Debug("IP观测台直查 proxycheck 失败(%s): %v", ip, err)
+				return
+			}
+			proxyCheckDetail = detail
+		}()
+		if deep {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				detail, skipped, reason, err := client.FetchScamalyticsDirect(ctx, ip, 6*time.Second)
+				if err != nil {
+					utils.Debug("IP观测台直查 scamalytics 失败(%s): %v", ip, err)
+				}
+				scamalyticsDetail = detail
+				scamSkipped = skipped
+				scamReason = reason
+			}()
+		}
+	}
+	if client.allowV2External() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v2Obs = client.FetchV2Observations(ctx, ip, force)
+		}()
+	}
+	wg.Wait()
+
+	now := time.Now().UTC()
+	input := PurityInput{
+		IP:                 ip,
+		Observations:       v2Obs,
+		ScamalyticsSkipped: scamSkipped,
+		ScamalyticsReason:  scamReason,
+		FromCache:          false,
+		CheckedAt:          now,
+	}
+	if ipQueryDetail != nil {
+		input.HasIPQuery = true
+		input.IPQuery = *ipQueryDetail
+	}
+	if proxyCheckDetail != nil {
+		input.HasProxyCheck = true
+		input.ProxyCheck = *proxyCheckDetail
+	}
+	if scamalyticsDetail != nil {
+		input.HasScamalytics = true
+		input.Scamalytics = *scamalyticsDetail
+	}
+	if radar != nil {
+		input.CIDR = radar.LookupIP(ip)
+	}
+	asnRaw, orgName, asnHintType := extractPrimaryASNHints(input)
+	input.ASN = client.BuildASNProfile(ctx, radar, asnRaw, orgName, asnHintType, true)
+	if client.allowV2External() && (deep || hasSuspiciousPuritySignals(input)) {
+		input.DNSBL = client.QueryDNSBL(ctx, ip)
+	}
+
+	report := FusePurityReport(input)
+	if report.Tier == "" {
+		return nil, errors.New("所有纯净度数据源均不可用，请稍后重试")
+	}
+
+	detailJSON := models.MarshalPurityReport(report)
+	if err := models.UpsertLandingIPPurityCache(&models.LandingIPPurityCache{
+		LandingIP:      ip,
+		HasL2:          true,
+		HasScamalytics: input.HasScamalytics,
+		PurityScore:    report.Score,
+		PurityTier:     report.Tier,
+		BlacklistHits:  report.BlacklistHits,
+		ReportJSON:     detailJSON,
+		CheckedAt:      now,
+	}); err != nil {
+		utils.Warn("IP观测台写入落地 IP(%s) 缓存失败: %v", ip, err)
+	}
+
+	matched, propErr := models.PropagateLandingIPPurityReport(ip, report, detailJSON)
+	if propErr != nil {
+		utils.Warn("IP观测台同步兄弟节点(%s)失败: %v", ip, propErr)
+	}
+
+	return &TargetIPInspectResponse{
+		IP:               ip,
+		Report:           report,
+		MatchedNodeCount: matched,
+	}, nil
+}
+
+// RecheckPoisonedNodes 查找库内所有无 v2 报告或 quality_check_at 为空的唯一公网落地 IP，
+// 并在后台以 3 并发批量执行 InspectTargetIP 重算与同步回写（非阻塞返回入队唯一 IP 数）。
+func RecheckPoisonedNodes(_ context.Context) (int, error) {
+	ips, err := models.ListLandingIPsNeedingV2Recheck()
+	if err != nil {
+		return 0, err
+	}
+	if len(ips) == 0 {
+		return 0, nil
+	}
+	if !recheckPoisonedRunning.CompareAndSwap(false, true) {
+		return len(ips), nil
+	}
+
+	go func(targets []string) {
+		defer recheckPoisonedRunning.Store(false)
+		const workers = 3
+		jobs := make(chan string, len(targets))
+		for _, ip := range targets {
+			jobs <- ip
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		wCount := workers
+		if len(targets) < wCount {
+			wCount = len(targets)
+		}
+		wg.Add(wCount)
+		for i := 0; i < wCount; i++ {
+			go func() {
+				defer wg.Done()
+				for ip := range jobs {
+					ipCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+					if _, inspectErr := InspectTargetIP(ipCtx, ip, false, true); inspectErr != nil {
+						utils.Debug("后台重测受污染 IP(%s) 失败: %v", ip, inspectErr)
+					}
+					cancel()
+				}
+			}()
+		}
+		wg.Wait()
+		utils.Info("Purity v2 后台批量重测完成，共处理 %d 个唯一落地 IP", len(targets))
+	}(ips)
+
+	return len(ips), nil
+}
+
+// InspectNodePurity 对单个节点执行按需深度多源纯净度体检（支持 7 天同落地 IP v2 缓存复用与兄弟节点联动刷新）。
+// 优先经目标节点自身的 proxyAdapter 发出请求；IPPure 永远只走节点代理，严禁无代理直连，且绝不反向用 node.FraudScore 伪造 IPPure。
 func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool, forceRefresh bool) (*PurityCheckResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -244,39 +527,30 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 	}
 
 	client := getDefaultClient()
+	radar := getDefaultRadar()
 	knownLandingIP := strings.TrimSpace(node.LandingIP)
 
-	// 1. 若允许复用 7 天缓存且节点已具备有效落地 IP（即使原 L1 失败也可由缓存救援）
+	// 1. 允许复用 7 天缓存且缓存本身已是完整 v2 报告时直接复用（严禁从 node.FraudScore 伪造 IPPure！）
 	if !forceRefresh && knownLandingIP != "" {
 		cachedEntry, cacheErr := models.GetValidLandingIPPurityCache(knownLandingIP, models.DefaultLandingIPPurityCacheTTL)
 		if cacheErr == nil && cachedEntry != nil && cachedEntry.HasL2 && (!includeScamalytics || cachedEntry.HasScamalytics) {
-			if cachedReport, ok := parseCachedReport(cachedEntry.ReportJSON); ok {
-				var l1 *IPPureDetail
-				if node.QualityStatus == models.QualityStatusSuccess && node.FraudScore >= 0 {
-					l1 = &IPPureDetail{
-						FraudScore:    node.FraudScore,
-						IsResidential: node.IsResidential,
-						IsBroadcast:   node.IsBroadcast,
-					}
-				}
-				report := FusePurityReport(buildPurityInputFromCachedReport(cachedReport, l1, true, cachedEntry.CheckedAt))
-				detailJSON := models.MarshalPurityReport(report)
+			if cachedReport, ok := parseCachedReport(cachedEntry.ReportJSON); ok && cachedReport.Version >= 2 {
+				cachedReport.IP = knownLandingIP
+				cachedReport.FromCache = true
+				detailJSON := models.MarshalPurityReport(cachedReport)
 				checkNow := time.Now()
-				if node.QualityStatus != models.QualityStatusSuccess || node.FraudScore < 0 {
-					_ = models.UpdateNodeFields(node.ID, buildRescuedNodeQualityUpdates(node, knownLandingIP, report, detailJSON, checkNow))
-				}
-				siblingCount, propErr := models.PropagateLandingIPPurity(knownLandingIP, report.Score, report.Tier, detailJSON)
+				siblingCount, propErr := models.PropagateLandingIPPurityReport(knownLandingIP, cachedReport, detailJSON)
 				if propErr != nil {
 					utils.Warn("缓存命中回写同落地 IP(%s) 节点失败: %v", knownLandingIP, propErr)
 				}
 				if siblingCount == 0 {
-					_ = models.UpdateNodeFields(node.ID, buildRescuedNodeQualityUpdates(node, knownLandingIP, report, detailJSON, checkNow))
+					_ = models.UpdateNodeFields(node.ID, buildRescuedNodeQualityUpdates(node, knownLandingIP, cachedReport, detailJSON, checkNow))
 					siblingCount = 1
 				}
 				updatedNode, _ := loadNodeByID(node.ID)
 				return &PurityCheckResponse{
 					Node:                updatedNode,
-					Report:              report,
+					Report:              cachedReport,
 					SiblingUpdatedCount: siblingCount,
 				}, nil
 			}
@@ -290,7 +564,7 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 		if knownLandingIP == "" || !client.canDirectByIP() || net.ParseIP(knownLandingIP) == nil {
 			return nil, fmt.Errorf("创建节点代理失败: %w", adapterErr)
 		}
-		utils.Debug("单节点深度体检构建代理失败(node=%d, ip=%s)，将回退按已知落地 IP 直查 L2/L3: %v", node.ID, knownLandingIP, adapterErr)
+		utils.Debug("单节点深度体检构建代理失败(node=%d, ip=%s)，将回退按已知落地 IP 直查 L2/L3/v2: %v", node.ID, knownLandingIP, adapterErr)
 	}
 	if proxyAdapter != nil {
 		defer func() { _ = proxyAdapter.Close() }()
@@ -425,25 +699,20 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 
 	now := time.Now().UTC()
 	input := PurityInput{
+		IP:                 landingIP,
 		ScamalyticsSkipped: scamSkipped,
 		ScamalyticsReason:  scamReason,
 		FromCache:          false,
 		CheckedAt:          now,
 	}
 
+	// 斩断 A·15 自中毒第 1 环：仅当真实本次 IPPure 探测成功时写入 IPPure，严禁从 node.FraudScore 反向伪造！
 	if ipPureRes != nil && ipPureRes.Status == models.QualityStatusSuccess {
 		input.HasIPPure = true
 		input.IPPure = IPPureDetail{
 			FraudScore:    ipPureRes.FraudScore,
 			IsResidential: ipPureRes.IsResidential,
 			IsBroadcast:   ipPureRes.IsBroadcast,
-		}
-	} else if node.QualityStatus == models.QualityStatusSuccess && node.FraudScore >= 0 {
-		input.HasIPPure = true
-		input.IPPure = IPPureDetail{
-			FraudScore:    node.FraudScore,
-			IsResidential: node.IsResidential,
-			IsBroadcast:   node.IsBroadcast,
 		}
 	}
 
@@ -460,7 +729,11 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 		input.Scamalytics = *scamalyticsDetail
 	}
 
-	if !input.HasIPPure && !input.HasIPQuery && !input.HasProxyCheck && !input.HasScamalytics {
+	// 注入 v2 多源 + CIDR 内存雷达 + ASN 滥用密度 + DoH DNSBL
+	enrichInputWithV2Signals(ctx, client, radar, landingIP, true, forceRefresh, &input)
+
+	report := FusePurityReport(input)
+	if report.Tier == "" {
 		if ipPureErr != nil {
 			return nil, fmt.Errorf("所有纯净度数据源请求失败: %w", ipPureErr)
 		}
@@ -470,10 +743,9 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 		return nil, errors.New("所有纯净度数据源请求失败")
 	}
 
-	report := FusePurityReport(input)
 	detailJSON := models.MarshalPurityReport(report)
 
-	// 5. 更新目标节点的质量与纯净度字段
+	// 5. 更新目标节点的质量与纯净度字段（以 v2 共识为准）
 	checkedAtStr := models.FormatQualityCheckTime(now)
 	nodeUpdates := map[string]any{
 		"landing_ip":       landingIP,
@@ -481,23 +753,24 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 		"purity_tier":      report.Tier,
 		"purity_detail":    detailJSON,
 		"quality_check_at": checkedAtStr,
+		"quality_status":   models.QualityStatusSuccess,
+		"is_residential":   report.IsResidential,
+		"is_broadcast":     report.IsBroadcast,
 	}
 	if countryCode, geoErr := geoip.GetCountryISOCode(landingIP); geoErr == nil && countryCode != "" {
 		nodeUpdates["link_country"] = countryCode
 	}
 	if ipPureRes != nil && ipPureRes.Status == models.QualityStatusSuccess {
-		nodeUpdates["is_residential"] = ipPureRes.IsResidential
-		nodeUpdates["is_broadcast"] = ipPureRes.IsBroadcast
 		nodeUpdates["fraud_score"] = ipPureRes.FraudScore
-		nodeUpdates["quality_status"] = models.QualityStatusSuccess
 		if ipPureRes.Family != "" {
 			nodeUpdates["quality_family"] = ipPureRes.Family
 		} else if fam := detectIPQualityFamily(landingIP); fam != "" {
 			nodeUpdates["quality_family"] = fam
 		}
-	} else if report.Tier != "" {
-		for k, v := range buildRescuedNodeQualityUpdates(node, landingIP, report, detailJSON, now) {
-			nodeUpdates[k] = v
+	} else {
+		nodeUpdates["fraud_score"] = report.Score
+		if fam := detectIPQualityFamily(landingIP); fam != "" {
+			nodeUpdates["quality_family"] = fam
 		}
 	}
 
@@ -505,8 +778,8 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 		return nil, fmt.Errorf("保存节点纯净度结果失败: %w", err)
 	}
 
-	// 6. 写入 7 天 landing_ip 持久化缓存（至少有一个 L2/L3 源成功）
-	hasL2 := input.HasIPQuery || input.HasProxyCheck
+	// 6. 写入 7 天 landing_ip 持久化缓存
+	hasL2 := input.HasIPQuery || input.HasProxyCheck || len(input.Observations) > 0 || input.CIDR != nil
 	if hasL2 || input.HasScamalytics {
 		if err := models.UpsertLandingIPPurityCache(&models.LandingIPPurityCache{
 			LandingIP:      landingIP,
@@ -523,7 +796,7 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 	}
 
 	// 7. 联动传播到库内所有共享同一 landing_ip 的兄弟节点
-	siblingCount, err := models.PropagateLandingIPPurity(landingIP, report.Score, report.Tier, detailJSON)
+	siblingCount, err := models.PropagateLandingIPPurityReport(landingIP, report, detailJSON)
 	if err != nil {
 		utils.Warn("同落地 IP(%s) 兄弟节点纯净度联动更新失败: %v", landingIP, err)
 	}
@@ -539,6 +812,8 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 		updatedNode.PurityTier = report.Tier
 		updatedNode.PurityDetail = detailJSON
 		updatedNode.QualityCheckAt = checkedAtStr
+		updatedNode.IsResidential = report.IsResidential
+		updatedNode.IsBroadcast = report.IsBroadcast
 	}
 
 	return &PurityCheckResponse{
@@ -559,10 +834,10 @@ type EnrichedIPSummary struct {
 type BatchEnrichOptions struct {
 	AllowNetwork  bool
 	DetectQuality bool
-	ForceRefresh  bool // 强制重测穿透：忽略 7 天 landing_ip 缓存，强制拉取最新 L2 源
+	ForceRefresh  bool // 强制重测穿透：忽略 7 天 landing_ip 缓存，强制拉取最新 L2/v2 源
 }
 
-// EnrichSpeedTestBatchPurity 对批量测速结果按唯一 LandingIP 去重执行 7 天缓存复用与 L2 (ipquery + ProxyCheck) 并发富化（兼容旧签名）。
+// EnrichSpeedTestBatchPurity 对批量测速结果按唯一 LandingIP 去重执行 7 天缓存复用与 L2/v2 并发富化（兼容旧签名）。
 func EnrichSpeedTestBatchPurity(
 	ctx context.Context,
 	nodes []models.Node,
@@ -575,9 +850,8 @@ func EnrichSpeedTestBatchPurity(
 	})
 }
 
-// EnrichSpeedTestBatchPurityWithOptions 对批量测速结果按唯一 LandingIP 去重执行 7 天缓存复用与双路径 L2 (ipquery + ProxyCheck) 并发富化。
-// 严禁在批量测速路径中调用 Scamalytics；IPPure 永远只走代表节点代理。
-// 当 opts.DetectQuality 为 true 且节点连通成功且已知 LandingIP 时，即使 L1 质量失败/缺失也会纳入分组完成缓存与 L2 救援。
+// EnrichSpeedTestBatchPurityWithOptions 对批量测速结果按唯一 LandingIP 去重执行 7 天 v2 缓存复用与双路径多源并发富化。
+// 严禁在批量测速路径中调用 Scamalytics；IPPure 永远只走代表节点代理且绝不反向伪造。
 func EnrichSpeedTestBatchPurityWithOptions(
 	ctx context.Context,
 	nodes []models.Node,
@@ -603,8 +877,6 @@ func EnrichSpeedTestBatchPurityWithOptions(
 		hasRep        bool
 		needsL1Rescue bool
 		groupL1       *IPPureDetail
-		cachedRep     *PurityReport
-		cachedAt      time.Time
 	}
 
 	groupOrder := make([]string, 0)
@@ -617,13 +889,13 @@ func EnrichSpeedTestBatchPurityWithOptions(
 			continue
 		}
 		ip := strings.TrimSpace(r.LandingIP)
-		isL1Success := r.QualityStatus == models.QualityStatusSuccess
+		isL1Success := hasGenuineIPPureInResult(r)
 		canRescueKnownIP := opts.DetectQuality && r.DelayStatus == constants.StatusSuccess && ip != ""
 		if !isL1Success && !canRescueKnownIP {
 			continue
 		}
-		// 兜底确保 L1 初始分、档位与检测时间戳存在
-		if isL1Success && r.FraudScore >= 0 {
+		// 兜底确保真实 L1 初始分、档位与检测时间戳存在
+		if isL1Success {
 			if r.PurityTier == "" || r.PurityScore < 0 {
 				score, tier, detail := ComputeL1Purity(r.FraudScore, r.IsResidential, r.IsBroadcast)
 				r.PurityScore = score
@@ -646,7 +918,7 @@ func EnrichSpeedTestBatchPurityWithOptions(
 		g.indices = append(g.indices, i)
 		if !isL1Success {
 			g.needsL1Rescue = true
-		} else if g.groupL1 == nil && r.FraudScore >= 0 {
+		} else if g.groupL1 == nil {
 			l1Copy := IPPureDetail{
 				FraudScore:    r.FraudScore,
 				IsResidential: r.IsResidential,
@@ -667,42 +939,29 @@ func EnrichSpeedTestBatchPurityWithOptions(
 	}
 
 	client := getDefaultClient()
+	radar := getDefaultRadar()
 	enrichedByIP := make(map[string]EnrichedIPSummary)
 	var missGroups []*ipGroup
 
-	// 1. 先检查 7 天 landing_ip 持久化缓存（0 网络请求；当 ForceRefresh && AllowNetwork 时穿透缓存强制拉新）
+	// 1. 先检查 7 天 landing_ip 持久化 v2 缓存（0 网络请求；ForceRefresh && AllowNetwork 时穿透缓存强制拉新）
 	cacheNow := time.Now()
 	for _, ip := range groupOrder {
 		g := groups[ip]
 		if !(opts.ForceRefresh && opts.AllowNetwork) {
 			cachedEntry, err := models.GetValidLandingIPPurityCache(ip, models.DefaultLandingIPPurityCacheTTL)
 			if err == nil && cachedEntry != nil && cachedEntry.HasL2 {
-				if cachedReport, ok := parseCachedReport(cachedEntry.ReportJSON); ok {
-					g.cachedRep = &cachedReport
-					g.cachedAt = cachedEntry.CheckedAt
+				if cachedReport, ok := parseCachedReport(cachedEntry.ReportJSON); ok && cachedReport.Version >= 2 {
+					cachedReport.IP = ip
+					cachedReport.FromCache = true
+					detailJSON := models.MarshalPurityReport(cachedReport)
 					for _, idx := range g.indices {
 						r := &results[idx]
-						var l1 *IPPureDetail
-						if r.QualityStatus == models.QualityStatusSuccess && r.FraudScore >= 0 {
-							l1 = &IPPureDetail{
-								FraudScore:    r.FraudScore,
-								IsResidential: r.IsResidential,
-								IsBroadcast:   r.IsBroadcast,
-							}
-						} else if g.groupL1 != nil {
-							l1 = g.groupL1
-						}
-						fused := FusePurityReport(buildPurityInputFromCachedReport(cachedReport, l1, true, cachedEntry.CheckedAt))
-						if fused.Tier == "" {
-							continue
-						}
-						detailJSON := models.MarshalPurityReport(fused)
-						applyEnrichedPurityToResult(r, ip, fused, detailJSON, cacheNow)
-						enrichedByIP[ip] = EnrichedIPSummary{
-							Score:      fused.Score,
-							Tier:       fused.Tier,
-							DetailJSON: detailJSON,
-						}
+						applyEnrichedPurityToResult(r, ip, cachedReport, detailJSON, cacheNow)
+					}
+					enrichedByIP[ip] = EnrichedIPSummary{
+						Score:      cachedReport.Score,
+						Tier:       cachedReport.Tier,
+						DetailJSON: detailJSON,
 					}
 					continue
 				}
@@ -717,7 +976,7 @@ func EnrichSpeedTestBatchPurityWithOptions(
 		return enrichedByIP
 	}
 
-	// 2. 缓存未命中的唯一落地 IP：限制并发 <= 8，每个 IP 优先代表节点代理，失败时自动回退按目标 IP 直查 ipquery + ProxyCheck
+	// 2. 缓存未命中的唯一落地 IP：限制并发 <= 6，先代表节点代理/直查 L2，再注入 v2 多源 + CIDR 雷达 + ASN 画像 + 可疑时 DoH DNSBL
 	workerCount := BatchL2MaxConcurrency
 	if len(missGroups) < workerCount {
 		workerCount = len(missGroups)
@@ -744,9 +1003,7 @@ func EnrichSpeedTestBatchPurityWithOptions(
 				ipCtx, cancel := context.WithTimeout(ctx, BatchL2PerIPTimeout)
 				needsIPPureRetry := g.needsL1Rescue && g.groupL1 == nil
 				iq, pc, repIPPure := fetchL2ViaRepresentative(ipCtx, client, g.repNode, g.hasRep, g.ip, needsIPPureRetry)
-				cancel()
 
-				hasL2 := iq != nil || pc != nil
 				var repL1 *IPPureDetail
 				if repIPPure != nil && repIPPure.Status == models.QualityStatusSuccess {
 					repL1 = &IPPureDetail{
@@ -756,8 +1013,22 @@ func EnrichSpeedTestBatchPurityWithOptions(
 					}
 				}
 
+				// 构造共享 v2 补充信号（同一落地 IP 仅采集一次，避免重复调用外部源）
+				sharedInput := PurityInput{IP: g.ip}
+				if iq != nil {
+					sharedInput.HasIPQuery = true
+					sharedInput.IPQuery = *iq
+				}
+				if pc != nil {
+					sharedInput.HasProxyCheck = true
+					sharedInput.ProxyCheck = *pc
+				}
+				enrichInputWithV2Signals(ipCtx, client, radar, g.ip, false, opts.ForceRefresh, &sharedInput)
+				cancel()
+
+				hasL2 := iq != nil || pc != nil || len(sharedInput.Observations) > 0 || sharedInput.CIDR != nil
 				if !hasL2 && repL1 == nil {
-					// 双路径 L2 与代理 L1 均失败：优雅保留既有 L1 结果或历史保活结果
+					// 双路径 L2/v2 与代理 L1 均未产出新数据时：完整保留既有 L1 结果或历史保活结果，绝不覆盖！
 					continue
 				}
 
@@ -773,10 +1044,20 @@ func EnrichSpeedTestBatchPurityWithOptions(
 				for _, idx := range g.indices {
 					r := &results[idx]
 					in := PurityInput{
-						FromCache: false,
-						CheckedAt: now,
+						IP:            g.ip,
+						HasIPQuery:    sharedInput.HasIPQuery,
+						IPQuery:       sharedInput.IPQuery,
+						HasProxyCheck: sharedInput.HasProxyCheck,
+						ProxyCheck:    sharedInput.ProxyCheck,
+						Observations:  sharedInput.Observations,
+						CIDR:          sharedInput.CIDR,
+						ASN:           sharedInput.ASN,
+						DNSBL:         sharedInput.DNSBL,
+						FromCache:     false,
+						CheckedAt:     now,
 					}
-					if r.QualityStatus == models.QualityStatusSuccess && r.FraudScore >= 0 {
+					// 仅接受真实 IPPure 结果，绝不从历史合成 FraudScore 反向伪造！
+					if hasGenuineIPPureInResult(r) {
 						in.HasIPPure = true
 						in.IPPure = IPPureDetail{
 							FraudScore:    r.FraudScore,
@@ -790,14 +1071,7 @@ func EnrichSpeedTestBatchPurityWithOptions(
 						in.HasIPPure = true
 						in.IPPure = *g.groupL1
 					}
-					if iq != nil {
-						in.HasIPQuery = true
-						in.IPQuery = *iq
-					}
-					if pc != nil {
-						in.HasProxyCheck = true
-						in.ProxyCheck = *pc
-					}
+
 					fused := FusePurityReport(in)
 					if fused.Tier == "" {
 						continue

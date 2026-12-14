@@ -1152,3 +1152,130 @@ func TestClashSubscriptionUnder30NonHKEndToEnd(t *testing.T) {
 		t.Fatalf("zero-match AI&谷歌 proxies = %#v, want %#v", gotEmptyAI, wantEmptyAI)
 	}
 }
+
+type apiMockRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f apiMockRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestPurityObservatoryAndSettingsEndpoints(t *testing.T) {
+	setupPurityAPITestDB(t)
+	purity.ResetASNCacheForTest()
+	purity.ResetV2SourceCacheForTest()
+
+	radar := purity.NewCIDRRadar(t.TempDir(), nil)
+	radar.LoadListFromText("x4bdc", "167.114.0.0/16\n")
+	radar.LoadListFromText("blocklistde", "167.114.21.10\n167.114.21.11\n")
+	radar.LoadListFromText("greensnow", "167.114.21.12\n")
+	radar.LoadListFromText("cybercrime", "167.114.22.10\n")
+	radar.LoadListFromText("ciarmy", "167.114.22.11\n")
+	t.Cleanup(purity.SetDefaultRadarForTest(radar))
+
+	var upstreamHits atomic.Int32
+	mockRT := apiMockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		upstreamHits.Add(1)
+		host := strings.ToLower(r.URL.Host)
+		makeResp := func(status int, body string) *http.Response {
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}
+		}
+		switch {
+		case strings.Contains(host, "ipquery.io"):
+			return makeResp(http.StatusOK, `{"ip":"167.114.20.81","location":{"country_code":"CA"},"isp":{"asn":"AS16276","org":"OVH SAS"},"risk":{"is_datacenter":true,"risk_score":0}}`), nil
+		case strings.Contains(host, "proxycheck.io"):
+			return makeResp(http.StatusOK, `{"status":"ok","167.114.20.81":{"proxy":"no","type":"Hosting","risk":33,"provider":"OVH SAS","isocode":"CA","asn":"AS16276"}}`), nil
+		case strings.Contains(host, "ip.guide"):
+			return makeResp(http.StatusOK, `{"organization":"OVH SAS","routes":{"v4":["167.114.20.0/22"]}}`), nil
+		case strings.Contains(host, "abuseipdb.com"):
+			return makeResp(http.StatusOK, `{"data":{"countryCode":"US","usageType":"Data Center/Web Hosting/Transit","isp":"Google LLC","abuseConfidenceScore":0,"totalReports":0,"isTor":false}}`), nil
+		case strings.Contains(host, "cloudflare-dns.com") || strings.Contains(host, "dns.google"):
+			return makeResp(http.StatusOK, `{"Status":3}`), nil
+		default:
+			return makeResp(http.StatusNotFound, `{}`), nil
+		}
+	})
+	t.Cleanup(purity.SetDefaultClientForTest(purity.NewClient(purity.ClientConfig{
+		DirectTransport: mockRT,
+		V2Transport:     mockRT,
+	})))
+
+	// 1. SSRF 严防单测：拒绝私网/回环/链路本地/非法 IP，且触发 0 次上游请求
+	ssrfTargets := []string{"127.0.0.1", "192.168.1.1", "10.0.0.1", "fe80::1", "::1", "169.254.169.254", "not-an-ip", ""}
+	for _, target := range ssrfTargets {
+		resp := performAPIJSONPost(t, "/api/v1/nodes/ip-observatory", `{"ip":"`+target+`","deep":true}`, IPObservatoryInspect)
+		if resp.Code == 200 {
+			t.Fatalf("SSRF IP %q must be rejected, got 200: %+v", target, resp)
+		}
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("SSRF rejected requests must trigger 0 upstream calls, got %d", upstreamHits.Load())
+	}
+
+	// 2. 插入两个共享 167.114.20.81 的旧污染节点 + 1 个其他节点，观测台探测后应自动同步全部兄弟节点
+	for _, n := range []*models.Node{
+		{Name: "ovh-1", LinkName: "ovh-1", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@167.114.20.81:8388#ovh1", LandingIP: "167.114.20.81", QualityStatus: models.QualityStatusSuccess, FraudScore: 15, PurityScore: 15, PurityTier: models.PurityTierA},
+		{Name: "ovh-2", LinkName: "ovh-2", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@167.114.20.81:8389#ovh2", LandingIP: "167.114.20.81", QualityStatus: models.QualityStatusFailed, FraudScore: -1},
+	} {
+		if err := n.Add(); err != nil {
+			t.Fatalf("add node %s: %v", n.Name, err)
+		}
+	}
+
+	obsResp := performAPIJSONPost(t, "/api/v1/nodes/ip-observatory", `{"ip":"167.114.20.81","deep":true,"force":true}`, IPObservatoryInspect)
+	if obsResp.Code != 200 {
+		t.Fatalf("IPObservatoryInspect failed: %+v", obsResp)
+	}
+	var obsPayload purity.TargetIPInspectResponse
+	if err := json.Unmarshal(obsResp.Data, &obsPayload); err != nil {
+		t.Fatalf("unmarshal TargetIPInspectResponse: %v", err)
+	}
+	if obsPayload.IP != "167.114.20.81" || obsPayload.MatchedNodeCount != 2 {
+		t.Fatalf("unexpected observatory response: ip=%q matched=%d", obsPayload.IP, obsPayload.MatchedNodeCount)
+	}
+	if obsPayload.Report.Version != 2 || obsPayload.Report.Score < 45 || obsPayload.Report.Tier == models.PurityTierA || obsPayload.Report.Tier == models.PurityTierS {
+		t.Fatalf("unexpected OVH observatory report: score=%d tier=%q version=%d", obsPayload.Report.Score, obsPayload.Report.Tier, obsPayload.Report.Version)
+	}
+
+	// 3. GET & POST /api/v1/nodes/purity-settings 与 test-key / refresh-radar / recheck-poisoned
+	getResp := performAPIGET(t, "/api/v1/nodes/purity-settings", GetPurityEngineSettings)
+	if getResp.Code != 200 {
+		t.Fatalf("GetPurityEngineSettings failed: %+v", getResp)
+	}
+	var settings0 purity.PuritySettingsStatus
+	if err := json.Unmarshal(getResp.Data, &settings0); err != nil || settings0.EngineVersion != 2 || len(settings0.Providers) != 6 {
+		t.Fatalf("unexpected settings0: %+v err=%v", settings0, err)
+	}
+
+	saveResp := performAPIJSONPost(t, "/api/v1/nodes/purity-settings", `{"keys":{"abuseipdb":"test-abuse-key-999"}}`, SavePurityEngineSettings)
+	if saveResp.Code != 200 {
+		t.Fatalf("SavePurityEngineSettings failed: %+v", saveResp)
+	}
+	var settings1 purity.PuritySettingsStatus
+	if err := json.Unmarshal(saveResp.Data, &settings1); err != nil || settings1.ActiveKeyCount != 1 {
+		t.Fatalf("unexpected settings1: %+v err=%v", settings1, err)
+	}
+
+	testKeyResp := performAPIJSONPost(t, "/api/v1/nodes/purity-settings/test-key", `{"provider":"abuseipdb","apiKey":"__KEEP__"}`, TestPurityProviderKeyAPI)
+	if testKeyResp.Code != 200 {
+		t.Fatalf("TestPurityProviderKeyAPI failed: %+v", testKeyResp)
+	}
+	var keyRes purity.PurityKeyTestResult
+	if err := json.Unmarshal(testKeyResp.Data, &keyRes); err != nil || !keyRes.Valid {
+		t.Fatalf("unexpected test-key result: %+v err=%v", keyRes, err)
+	}
+
+	recheckResp := performAPIJSONPost(t, "/api/v1/nodes/purity-recheck-poisoned", `{}`, RecheckPoisonedPurityNodes)
+	if recheckResp.Code != 200 {
+		t.Fatalf("RecheckPoisonedPurityNodes failed: %+v", recheckResp)
+	}
+	var recheckData struct {
+		QueuedUniqueIPs int `json:"queuedUniqueIps"`
+	}
+	if err := json.Unmarshal(recheckResp.Data, &recheckData); err != nil || recheckData.QueuedUniqueIPs != 0 {
+		t.Fatalf("expected 0 queued after ovh nodes updated to v2, got %+v err=%v", recheckData, err)
+	}
+}

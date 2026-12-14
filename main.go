@@ -25,6 +25,7 @@ import (
 	"sublink/services/geoip"
 	"sublink/services/mihomo"
 	"sublink/services/notifications"
+	"sublink/services/purity"
 	"sublink/services/scheduler"
 	"sublink/services/sse"
 	"sublink/services/telegram"
@@ -585,6 +586,9 @@ func Run() {
 
 	// 初始化 scheduler 包的依赖（必须在 InitTaskManager 之后）
 	services.InitSchedulerDependencies()
+
+	// 非阻塞初始化 Purity Engine v2（秒读本地 CIDR 雷达快照并启动 24 小时后台刷新）
+	purity.InitPurityEngine()
 
 	// 初始化 Telegram 机器人 (异步)
 	go func() {

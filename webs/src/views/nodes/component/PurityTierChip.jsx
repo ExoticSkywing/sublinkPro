@@ -67,6 +67,10 @@ export default function PurityTierChip({
   const sourcesList = Array.isArray(parsedDetail?.sources)
     ? parsedDetail.sources.map((src) => formatPuritySourceLabel(src)).filter(Boolean)
     : [];
+  const sourceCount =
+    typeof parsedDetail?.sourceCount === 'number' && parsedDetail.sourceCount > 0 ? parsedDetail.sourceCount : sourcesList.length;
+  const cleanScore =
+    typeof parsedDetail?.cleanScore === 'number' && !Number.isNaN(parsedDetail.cleanScore) ? Math.round(parsedDetail.cleanScore) : null;
   const blacklistHits = typeof parsedDetail?.blacklistHits === 'number' ? parsedDetail.blacklistHits : null;
 
   const tooltipContent = (
@@ -77,15 +81,26 @@ export default function PurityTierChip({
       <Typography variant="caption" sx={{ opacity: 0.9, color: 'inherit', lineHeight: 1.4 }}>
         {t(meta.descKey)}
       </Typography>
+      {cleanScore !== null && (
+        <Typography variant="caption" sx={{ opacity: 0.94, color: 'inherit', fontWeight: 600 }}>
+          {t('nodes.purity.tooltip.cleanScore', { score: cleanScore })}
+        </Typography>
+      )}
       {hasScore && (
         <Typography variant="caption" sx={{ opacity: 0.92, color: 'inherit' }}>
           {t('nodes.purity.tooltip.score', { score: resolvedScore })}
         </Typography>
       )}
-      {sourcesList.length > 0 && (
+      {sourcesList.length > 0 && sourcesList.length <= 6 ? (
         <Typography variant="caption" sx={{ opacity: 0.88, color: 'inherit' }}>
           {t('nodes.purity.tooltip.sources', { sources: sourcesList.join(' / ') })}
         </Typography>
+      ) : (
+        sourceCount > 0 && (
+          <Typography variant="caption" sx={{ opacity: 0.88, color: 'inherit' }}>
+            {t('nodes.purity.tooltip.sourceCount', { count: sourceCount })}
+          </Typography>
+        )
       )}
       {blacklistHits !== null && (
         <Typography

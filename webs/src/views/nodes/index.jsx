@@ -19,6 +19,7 @@ import FlightIcon from '@mui/icons-material/Flight';
 import RefreshIcon from '@mui/icons-material/Refresh';
 import SettingsIcon from '@mui/icons-material/Settings';
 import SpeedIcon from '@mui/icons-material/Speed';
+import TravelExploreIcon from '@mui/icons-material/TravelExplore';
 
 // project imports
 import MainCard from 'ui-component/cards/MainCard';
@@ -64,6 +65,8 @@ import {
   BatchCountryDialog,
   NodeAddResultDialog,
   NodeDetailsPanel,
+  IpObservatoryDialog,
+  PuritySettingsDrawer,
   NodeRawProtocolDialog,
   NodeFilters,
   BatchActions,
@@ -183,6 +186,11 @@ export default function NodeList() {
   // 原始协议对话框
   const [rawProtocolDialogOpen, setRawProtocolDialogOpen] = useState(false);
   const [rawProtocolNode, setRawProtocolNode] = useState(null);
+
+  // IP 纯净度观测台 & 引擎设置抽屉
+  const [observatoryOpen, setObservatoryOpen] = useState(false);
+  const [observatoryInitialIp, setObservatoryInitialIp] = useState('');
+  const [puritySettingsOpen, setPuritySettingsOpen] = useState(false);
 
   // 过滤器
   const [searchQuery, setSearchQuery] = useState('');
@@ -1357,6 +1365,17 @@ export default function NodeList() {
             <Button variant="outlined" startIcon={<SpeedIcon />} onClick={handleBatchSpeedTest}>
               {t('nodes.page.actions.batchCheck')}
             </Button>
+            <Button
+              variant="outlined"
+              color="secondary"
+              startIcon={<TravelExploreIcon />}
+              onClick={() => {
+                setObservatoryInitialIp('');
+                setObservatoryOpen(true);
+              }}
+            >
+              {t('nodes.page.actions.ipObservatory')}
+            </Button>
             <IconButton onClick={handleRefresh} disabled={loading}>
               <RefreshIcon
                 sx={
@@ -1401,6 +1420,19 @@ export default function NodeList() {
           </Button>
           <Button size="small" variant="outlined" startIcon={<SpeedIcon />} onClick={handleBatchSpeedTest} sx={{ whiteSpace: 'nowrap' }}>
             {t('nodes.page.actions.batchCheck')}
+          </Button>
+          <Button
+            size="small"
+            variant="outlined"
+            color="secondary"
+            startIcon={<TravelExploreIcon />}
+            onClick={() => {
+              setObservatoryInitialIp('');
+              setObservatoryOpen(true);
+            }}
+            sx={{ whiteSpace: 'nowrap' }}
+          >
+            {t('nodes.page.actions.ipObservatory')}
           </Button>
           <IconButton size="small" onClick={handleRefresh} disabled={loading}>
             <RefreshIcon
@@ -1709,7 +1741,22 @@ export default function NodeList() {
         }}
         showMessage={showMessage}
         onOpenRawProtocol={handleOpenRawProtocol}
+        onOpenPuritySettings={() => setPuritySettingsOpen(true)}
       />
+
+      {/* 独立 IP 纯净度观测台弹窗 */}
+      <IpObservatoryDialog
+        open={observatoryOpen}
+        initialIp={observatoryInitialIp}
+        onClose={() => setObservatoryOpen(false)}
+        onOpenSettings={() => setPuritySettingsOpen(true)}
+        onNodesUpdated={() => fetchNodes(getCurrentFilters())}
+        onCopy={copyToClipboard}
+        showMessage={showMessage}
+      />
+
+      {/* IP 纯净度引擎 & API Key 设置抽屉 */}
+      <PuritySettingsDrawer open={puritySettingsOpen} onClose={() => setPuritySettingsOpen(false)} showMessage={showMessage} />
 
       {/* 原始协议对话框 */}
       <NodeRawProtocolDialog

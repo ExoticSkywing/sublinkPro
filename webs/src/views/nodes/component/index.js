@@ -24,5 +24,8 @@ export { default as NodeCard } from './NodeCard';
 export { default as NodeMobileList } from './NodeMobileList';
 export { default as NodeTable } from './NodeTable';
 export { default as PurityTierChip } from './PurityTierChip';
+export { default as PurityReportCard } from './PurityReportCard';
+export { default as IpObservatoryDialog } from './IpObservatoryDialog';
+export { default as PuritySettingsDrawer } from './PuritySettingsDrawer';
 export { default as IpAttributeChip } from './IpAttributeChip';
 export { default as LandingIpInline } from './LandingIpInline';

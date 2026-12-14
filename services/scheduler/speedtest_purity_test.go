@@ -133,8 +133,8 @@ func TestSchedulerBatchEnrichAndSiblingPropagation(t *testing.T) {
 	if l2Hits.Load() != 2 {
 		t.Fatalf("expected 2 L2 calls (ipquery+proxycheck), got %d", l2Hits.Load())
 	}
-	if results[0].PurityTier != models.PurityTierA {
-		t.Fatalf("expected A tier for clean native DC, got %q (score=%d)", results[0].PurityTier, results[0].PurityScore)
+	if results[0].PurityTier != models.PurityTierB || results[0].PurityScore < 34 {
+		t.Fatalf("expected B tier (>=34) for clean datacenter under Purity v2, got %q (score=%d)", results[0].PurityTier, results[0].PurityScore)
 	}
 	var rep purity.PurityReport
 	if err := json.Unmarshal([]byte(results[0].PurityDetail), &rep); err != nil || len(rep.Sources) != 3 {
@@ -143,7 +143,7 @@ func TestSchedulerBatchEnrichAndSiblingPropagation(t *testing.T) {
 
 	// Non-batch sibling with same LandingIP must also be updated in cache & DB
 	sibUpdated, ok := models.GetNodeByID(nSibling.ID)
-	if !ok || sibUpdated.PurityTier != models.PurityTierA || sibUpdated.PurityScore != results[0].PurityScore {
+	if !ok || sibUpdated.PurityTier != models.PurityTierB || sibUpdated.PurityScore != results[0].PurityScore {
 		t.Fatalf("sibling node not propagated: %+v", sibUpdated)
 	}
 }

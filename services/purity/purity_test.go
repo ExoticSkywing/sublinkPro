@@ -256,8 +256,21 @@ func TestFusePurityReportFiveTierBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("A tier ultra-clean native datacenter DMIT with benign ASN is_vpn", func(t *testing.T) {
-		r := FusePurityReport(PurityInput{
+	t.Run("A tier zero-hosting-vote clean native business line while datacenter cannot enter A", func(t *testing.T) {
+		biz := FusePurityReport(PurityInput{
+			HasIPPure:     true,
+			IPPure:        IPPureDetail{FraudScore: 10, IsResidential: false, IsBroadcast: false},
+			HasIPQuery:    true,
+			IPQuery:       IPQueryDetail{RiskScore: 12, IsDatacenter: false},
+			HasProxyCheck: true,
+			ProxyCheck:    ProxyCheckDetail{Risk: 10, IsProxy: false, Type: "Business", Provider: "Enterprise ISP"},
+			CheckedAt:     now,
+		})
+		if biz.Tier != models.PurityTierA || biz.Score >= 30 {
+			t.Fatalf("expected A tier (<30) for zero-hosting-vote clean business line, got tier=%s score=%d raw=%d", biz.Tier, biz.Score, biz.RawScore)
+		}
+
+		dc := FusePurityReport(PurityInput{
 			HasIPPure:     true,
 			IPPure:        IPPureDetail{FraudScore: 10, IsResidential: false, IsBroadcast: false},
 			HasIPQuery:    true,
@@ -266,8 +279,8 @@ func TestFusePurityReportFiveTierBoundaries(t *testing.T) {
 			ProxyCheck:    ProxyCheckDetail{Risk: 22, IsProxy: true, Type: "VPN", Provider: "DMIT"},
 			CheckedAt:     now,
 		})
-		if r.Tier != models.PurityTierA || r.Score > 35 || r.RawScore > 20 {
-			t.Fatalf("expected A tier for ultra-clean native datacenter, got tier=%s score=%d raw=%d", r.Tier, r.Score, r.RawScore)
+		if dc.Tier == models.PurityTierS || dc.Tier == models.PurityTierA || dc.Score < 34 {
+			t.Fatalf("datacenter with hosting vote must NEVER enter S/A tier or <34 score, got tier=%s score=%d", dc.Tier, dc.Score)
 		}
 	})
 

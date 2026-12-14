@@ -60,30 +60,40 @@ func ComputeL1Purity(fraudScore int, isResidential, isBroadcast bool) (int, stri
 	return models.ComputeL1Purity(fraudScore, isResidential, isBroadcast, time.Now().UTC())
 }
 
-// ClientConfig 配置多源 IP 纯净度探测器；Transport / DirectTransport 仅用于离线单测或定制连接池注入。
+// ClientConfig 配置多源 IP 纯净度探测器；Transport / DirectTransport / V2Transport 仅用于离线单测或定制连接池注入。
 type ClientConfig struct {
 	IPPurePrimaryURL   string
 	IPPureFallbackURL  string
 	IPQueryBaseURL     string
 	ProxyCheckBaseURL  string
 	ScamalyticsBaseURL string
+	IPGuideBaseURL     string
+	DoHPrimaryURL      string
+	DoHFallbackURL     string
 	ProxyCheckAPIKey   string
 	Transport          http.RoundTripper
 	DirectTransport    http.RoundTripper
+	V2Transport        http.RoundTripper
 	DisableDirectByIP  bool
+	DisableV2External  bool
 }
 
-// Client 封装 L1/L2/L3 多源 IP 纯净度查询客户端。
+// Client 封装 L1/L2/L3 与 v2 多源 IP 纯净度查询客户端。
 type Client struct {
 	ipPurePrimaryURL   string
 	ipPureFallbackURL  string
 	ipQueryBaseURL     string
 	proxyCheckBaseURL  string
 	scamalyticsBaseURL string
+	ipGuideBaseURL     string
+	dohPrimaryURL      string
+	dohFallbackURL     string
 	proxyCheckAPIKey   string
 	transport          http.RoundTripper
 	directTransport    http.RoundTripper
+	v2Transport        http.RoundTripper
 	disableDirectByIP  bool
+	disableV2External  bool
 }
 
 // NewClient 创建多源纯净度探测客户端。
@@ -94,10 +104,15 @@ func NewClient(cfg ClientConfig) *Client {
 		ipQueryBaseURL:     strings.TrimRight(strings.TrimSpace(cfg.IPQueryBaseURL), "/"),
 		proxyCheckBaseURL:  strings.TrimRight(strings.TrimSpace(cfg.ProxyCheckBaseURL), "/"),
 		scamalyticsBaseURL: strings.TrimRight(strings.TrimSpace(cfg.ScamalyticsBaseURL), "/"),
+		ipGuideBaseURL:     strings.TrimRight(strings.TrimSpace(cfg.IPGuideBaseURL), "/"),
+		dohPrimaryURL:      strings.TrimSpace(cfg.DoHPrimaryURL),
+		dohFallbackURL:     strings.TrimSpace(cfg.DoHFallbackURL),
 		proxyCheckAPIKey:   strings.TrimSpace(cfg.ProxyCheckAPIKey),
 		transport:          cfg.Transport,
 		directTransport:    cfg.DirectTransport,
+		v2Transport:        cfg.V2Transport,
 		disableDirectByIP:  cfg.DisableDirectByIP,
+		disableV2External:  cfg.DisableV2External,
 	}
 	if c.ipPurePrimaryURL == "" {
 		c.ipPurePrimaryURL = DefaultIPPurePrimaryURL
@@ -113,6 +128,15 @@ func NewClient(cfg ClientConfig) *Client {
 	}
 	if c.scamalyticsBaseURL == "" {
 		c.scamalyticsBaseURL = DefaultScamalyticsURL
+	}
+	if c.ipGuideBaseURL == "" {
+		c.ipGuideBaseURL = defaultIPGuideBaseURL
+	}
+	if c.dohPrimaryURL == "" {
+		c.dohPrimaryURL = defaultCloudflareDoHURL
+	}
+	if c.dohFallbackURL == "" {
+		c.dohFallbackURL = defaultGoogleDoHURL
 	}
 	return c
 }
@@ -380,7 +404,10 @@ func (c *Client) fetchIPQueryWithClient(ctx context.Context, client *http.Client
 	}
 
 	var parsed struct {
-		IP  string `json:"ip"`
+		IP       string `json:"ip"`
+		Location struct {
+			CountryCode string `json:"country_code"`
+		} `json:"location"`
 		ISP struct {
 			ASN string `json:"asn"`
 			Org string `json:"org"`
@@ -409,6 +436,7 @@ func (c *Client) fetchIPQueryWithClient(ctx context.Context, client *http.Client
 		IsTor:        parsed.Risk.IsTor,
 		IsProxy:      parsed.Risk.IsProxy,
 		IsMobile:     parsed.Risk.IsMobile,
+		Country:      strings.ToUpper(strings.TrimSpace(parsed.Location.CountryCode)),
 		ASN:          strings.TrimSpace(parsed.ISP.ASN),
 		Org:          strings.TrimSpace(parsed.ISP.Org),
 		ISP:          strings.TrimSpace(parsed.ISP.ISP),
@@ -425,6 +453,9 @@ func (c *Client) resolveProxyCheckAPIKey() string {
 		return c.proxyCheckAPIKey
 	}
 	if database.DB != nil {
+		if key, err := models.GetSetting("purity_key_proxycheck"); err == nil && strings.TrimSpace(key) != "" {
+			return strings.TrimSpace(key)
+		}
 		if key, err := models.GetSetting("proxycheck_api_key"); err == nil {
 			return strings.TrimSpace(key)
 		}
@@ -483,7 +514,7 @@ func (c *Client) fetchProxyCheckWithClient(ctx context.Context, client *http.Cli
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	endpoint := fmt.Sprintf("%s/v2/%s?vpn=1&risk=1", c.proxyCheckBaseURL, url.PathEscape(ip))
+	endpoint := fmt.Sprintf("%s/v2/%s?vpn=1&asn=1&risk=1", c.proxyCheckBaseURL, url.PathEscape(ip))
 	if apiKey := c.resolveProxyCheckAPIKey(); apiKey != "" {
 		endpoint += "&key=" + url.QueryEscape(apiKey)
 	}
@@ -552,9 +583,15 @@ func (c *Client) fetchProxyCheckWithClient(ctx context.Context, client *http.Cli
 		Type     string          `json:"type"`
 		Risk     json.RawMessage `json:"risk"`
 		Provider string          `json:"provider"`
+		ISOCode  string          `json:"isocode"`
+		ASN      string          `json:"asn"`
 		Operator *struct {
 			Name string `json:"name"`
 		} `json:"operator"`
+		Devices *struct {
+			Address json.RawMessage `json:"address"`
+			Subnet  json.RawMessage `json:"subnet"`
+		} `json:"devices"`
 	}
 	if err := json.Unmarshal(ipRaw, &entry); err != nil {
 		return nil, fmt.Errorf("proxycheck invalid ip object: %w", err)
@@ -566,12 +603,45 @@ func (c *Client) fetchProxyCheckWithClient(ctx context.Context, client *http.Cli
 		provider = strings.TrimSpace(entry.Operator.Name)
 	}
 
-	return &ProxyCheckDetail{
+	detail := &ProxyCheckDetail{
 		Risk:     riskVal,
 		IsProxy:  strings.EqualFold(strings.TrimSpace(entry.Proxy), "yes"),
 		Type:     strings.TrimSpace(entry.Type),
 		Provider: provider,
-	}, nil
+		Country:  strings.ToUpper(strings.TrimSpace(entry.ISOCode)),
+		ASN:      strings.TrimSpace(entry.ASN),
+	}
+	if entry.Devices != nil {
+		if addr, ok := parseOptionalInt(entry.Devices.Address); ok {
+			detail.DevicesAddress = &addr
+		}
+		if sub, ok := parseOptionalInt(entry.Devices.Subnet); ok {
+			detail.DevicesSubnet = &sub
+		}
+	}
+	return detail, nil
+}
+
+func parseOptionalInt(raw json.RawMessage) (int, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0, false
+	}
+	var i int
+	if err := json.Unmarshal(raw, &i); err == nil {
+		return i, true
+	}
+	var f float64
+	if err := json.Unmarshal(raw, &f); err == nil {
+		return int(f), true
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
 }
 
 func parseFlexibleInt(raw json.RawMessage) int {
