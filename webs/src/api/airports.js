@@ -78,3 +78,11 @@ export function refreshAirportUsage(id) {
     method: 'post'
   });
 }
+
+// 手动解除机场熔断状态（恢复下发）
+export function resetAirportCircuit(id) {
+  return request({
+    url: `/v1/airports/${id}/circuit-reset`,
+    method: 'post'
+  });
+}

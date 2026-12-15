@@ -113,6 +113,12 @@ type Airport struct {
 	BackfillExistingCountry bool `gorm:"default:false" json:"backfillExistingCountry"` // 回填现存节点国家
 	// 最近一次成功订阅拉取的节点过滤报告（JSON 字符串，避免 models 与 node 包循环依赖）
 	NodeFilterSummary string `gorm:"type:text" json:"nodeFilterSummary,omitempty"`
+	// 自动熔断与最近拉取状态（运行时字段，普通编辑表单 Update() 不覆盖）
+	CircuitBroken   bool       `gorm:"not null;default:false" json:"circuitBroken"`
+	CircuitReason   string     `gorm:"type:text" json:"circuitReason"`
+	CircuitBrokenAt *time.Time `json:"circuitBrokenAt"`
+	LastPullStatus  string     `gorm:"size:16;default:''" json:"lastPullStatus"` // "success" | "error" | ""
+	LastPullError   string     `gorm:"type:text" json:"lastPullError"`
 }
 
 // TableName 指定表名
@@ -252,9 +258,10 @@ func (a *Airport) ListPaginated(page, pageSize int) ([]Airport, int64, error) {
 
 // AirportFilter 机场筛选条件
 type AirportFilter struct {
-	Keyword string // 关键字搜索（匹配名称或备注）
-	Group   string // 分组筛选
-	Enabled *bool  // 启用状态筛选
+	Keyword       string // 关键字搜索（匹配名称或备注）
+	Group         string // 分组筛选
+	Enabled       *bool  // 启用状态筛选
+	CircuitBroken *bool  // 熔断状态筛选
 }
 
 // ListWithFilter 带筛选条件的分页获取机场列表
@@ -275,6 +282,10 @@ func (a *Airport) ListWithFilter(page, pageSize int, filter AirportFilter) ([]Ai
 		}
 		// 启用状态匹配
 		if filter.Enabled != nil && ap.Enabled != *filter.Enabled {
+			continue
+		}
+		// 熔断状态匹配
+		if filter.CircuitBroken != nil && ap.CircuitBroken != *filter.CircuitBroken {
 			continue
 		}
 		filteredAirports = append(filteredAirports, ap)
@@ -577,4 +588,283 @@ func GetAirportNodeStats(airportID int) AirportNodeStats {
 	}
 
 	return stats
+}
+
+// ---------- 机场自动熔断与自愈恢复 ----------
+
+func formatShortCircuitError(errMsg string) string {
+	trimmed := strings.TrimSpace(errMsg)
+	trimmed = strings.ReplaceAll(trimmed, "\r\n", " ")
+	trimmed = strings.ReplaceAll(trimmed, "\n", " ")
+	trimmed = strings.ReplaceAll(trimmed, "\r", " ")
+	trimmed = strings.Join(strings.Fields(trimmed), " ")
+	runes := []rune(trimmed)
+	const maxRunes = 240
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "..."
+	}
+	return trimmed
+}
+
+func countAirportNodesHealthFromDB(db *gorm.DB, airportID int) (total, alive, untested int, err error) {
+	if db == nil || airportID <= 0 {
+		return 0, 0, 0, nil
+	}
+	type nodeHealthRow struct {
+		DelayStatus string
+		DelayTime   int
+	}
+	var rows []nodeHealthRow
+	if err := db.Model(&Node{}).
+		Select("delay_status", "delay_time").
+		Where("source_id = ?", airportID).
+		Find(&rows).Error; err != nil {
+		return 0, 0, 0, err
+	}
+	total = len(rows)
+	for _, r := range rows {
+		status := strings.TrimSpace(r.DelayStatus)
+		if status == "success" && r.DelayTime > 0 {
+			alive++
+		} else if status == "" || status == "untested" {
+			untested++
+		}
+	}
+	return total, alive, untested, nil
+}
+
+// IsAirportDistributable 判断指定机场是否允许参与订阅下发。
+// 手动节点（airportID <= 0）始终允许；已禁用或处于熔断保护中的机场返回 false。
+func IsAirportDistributable(airportID int) bool {
+	if airportID <= 0 {
+		return true
+	}
+	if cached, ok := airportCache.Get(airportID); ok {
+		return cached.Enabled && !cached.CircuitBroken
+	}
+	if database.DB == nil {
+		return true
+	}
+	var airport Airport
+	if err := database.DB.Where("id = ?", airportID).First(&airport).Error; err != nil {
+		return true
+	}
+	airportCache.Set(airport.ID, airport)
+	return airport.Enabled && !airport.CircuitBroken
+}
+
+// TripAirportCircuitOnPullError 上游订阅拉取失败时立即触发机场熔断（不修改 Enabled，保留后台自动重拉探测）。
+func TripAirportCircuitOnPullError(airportID int, errMsg string) error {
+	if airportID <= 0 || database.DB == nil {
+		return nil
+	}
+	var existing Airport
+	if err := database.DB.Where("id = ?", airportID).First(&existing).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+
+	shortErr := formatShortCircuitError(errMsg)
+	reason := "上游订阅拉取失败"
+	if shortErr != "" {
+		reason = "上游订阅拉取失败: " + shortErr
+	}
+	now := time.Now()
+	updates := map[string]any{
+		"last_pull_status":  "error",
+		"last_pull_error":   shortErr,
+		"circuit_broken":    true,
+		"circuit_reason":    reason,
+		"circuit_broken_at": &now,
+	}
+	if err := database.DB.Model(&Airport{}).Where("id = ?", airportID).Updates(updates).Error; err != nil {
+		return err
+	}
+
+	var refreshed Airport
+	if err := database.DB.Where("id = ?", airportID).First(&refreshed).Error; err == nil {
+		airportCache.Set(refreshed.ID, refreshed)
+	}
+	cache.BumpSubscriptionRenderVersion()
+	utils.Warn("机场 [%s](ID=%d) 触发自动熔断：%s", existing.Name, airportID, reason)
+	return nil
+}
+
+// RecordAirportPullSuccessAndEvaluate 上游订阅拉取成功后记录成功状态并评估节点健康以决定保持/触发/解除熔断。
+// waitForPostDetect 表示紧随其后将执行“更新后检测”，此时若 alive==0 则暂保持熔断交由检测结果决定，避免未测死节点漏发。
+func RecordAirportPullSuccessAndEvaluate(airportID int, waitForPostDetect bool) error {
+	if airportID <= 0 || database.DB == nil {
+		return nil
+	}
+	var existing Airport
+	if err := database.DB.Where("id = ?", airportID).First(&existing).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+
+	total, alive, untested, err := countAirportNodesHealthFromDB(database.DB, airportID)
+	if err != nil {
+		return err
+	}
+
+	now := time.Now()
+	nextBroken := existing.CircuitBroken
+	nextReason := existing.CircuitReason
+	nextBrokenAt := existing.CircuitBrokenAt
+
+	switch {
+	case total == 0:
+		nextBroken = true
+		nextReason = "上游订阅无可用节点 (0 节点)"
+		if !existing.CircuitBroken || existing.CircuitBrokenAt == nil {
+			nextBrokenAt = &now
+		}
+	case total > 0 && alive == 0 && untested == 0:
+		nextBroken = true
+		nextReason = fmt.Sprintf("全节点不可用 (0/%d 连通)", total)
+		if !existing.CircuitBroken || existing.CircuitBrokenAt == nil {
+			nextBrokenAt = &now
+		}
+	case existing.CircuitBroken:
+		if alive > 0 || (!waitForPostDetect && untested > 0) {
+			nextBroken = false
+			nextReason = ""
+			nextBrokenAt = nil
+		}
+	}
+
+	updates := map[string]any{
+		"last_pull_status":  "success",
+		"last_pull_error":   "",
+		"circuit_broken":    nextBroken,
+		"circuit_reason":    nextReason,
+		"circuit_broken_at": nextBrokenAt,
+	}
+	if err := database.DB.Model(&Airport{}).Where("id = ?", airportID).Updates(updates).Error; err != nil {
+		return err
+	}
+
+	var refreshed Airport
+	if err := database.DB.Where("id = ?", airportID).First(&refreshed).Error; err == nil {
+		airportCache.Set(refreshed.ID, refreshed)
+	}
+	if existing.CircuitBroken != nextBroken {
+		cache.BumpSubscriptionRenderVersion()
+		if nextBroken {
+			utils.Warn("机场 [%s](ID=%d) 拉取后触发自动熔断：%s", existing.Name, airportID, nextReason)
+		} else {
+			utils.Info("机场 [%s](ID=%d) 拉取恢复正常，已自动解除熔断", existing.Name, airportID)
+		}
+	}
+	return nil
+}
+
+// EvaluateAirportsCircuitHealth 按最新节点连通结果评估一批机场的熔断/自愈状态（绝不修改 Enabled）。
+func EvaluateAirportsCircuitHealth(airportIDs []int) error {
+	if database.DB == nil || len(airportIDs) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(airportIDs))
+	anyChanged := false
+	for _, airportID := range airportIDs {
+		if airportID <= 0 {
+			continue
+		}
+		if _, ok := seen[airportID]; ok {
+			continue
+		}
+		seen[airportID] = struct{}{}
+
+		var existing Airport
+		if err := database.DB.Where("id = ?", airportID).First(&existing).Error; err != nil {
+			continue
+		}
+		total, alive, untested, err := countAirportNodesHealthFromDB(database.DB, airportID)
+		if err != nil {
+			continue
+		}
+
+		now := time.Now()
+		if total > 0 && alive == 0 && untested == 0 {
+			reason := fmt.Sprintf("全节点不可用 (0/%d 连通)", total)
+			brokenAt := existing.CircuitBrokenAt
+			if !existing.CircuitBroken || brokenAt == nil {
+				brokenAt = &now
+			}
+			if !existing.CircuitBroken || existing.CircuitReason != reason {
+				updates := map[string]any{
+					"circuit_broken":    true,
+					"circuit_reason":    reason,
+					"circuit_broken_at": brokenAt,
+				}
+				if err := database.DB.Model(&Airport{}).Where("id = ?", airportID).Updates(updates).Error; err != nil {
+					return err
+				}
+				var refreshed Airport
+				if err := database.DB.Where("id = ?", airportID).First(&refreshed).Error; err == nil {
+					airportCache.Set(refreshed.ID, refreshed)
+				}
+				if !existing.CircuitBroken {
+					utils.Warn("机场 [%s](ID=%d) 节点全部不可用，触发自动熔断：%s", existing.Name, airportID, reason)
+				}
+				anyChanged = true
+			}
+			continue
+		}
+
+		if existing.CircuitBroken && existing.LastPullStatus != "error" && alive > 0 {
+			updates := map[string]any{
+				"circuit_broken":    false,
+				"circuit_reason":    "",
+				"circuit_broken_at": nil,
+			}
+			if err := database.DB.Model(&Airport{}).Where("id = ?", airportID).Updates(updates).Error; err != nil {
+				return err
+			}
+			var refreshed Airport
+			if err := database.DB.Where("id = ?", airportID).First(&refreshed).Error; err == nil {
+				airportCache.Set(refreshed.ID, refreshed)
+			}
+			utils.Info("机场 [%s](ID=%d) 检测到 %d/%d 节点恢复连通，已自动解除熔断", existing.Name, airportID, alive, total)
+			anyChanged = true
+		}
+	}
+	if anyChanged {
+		cache.BumpSubscriptionRenderVersion()
+	}
+	return nil
+}
+
+// ResetAirportCircuit 管理员手动解除指定机场的熔断保护状态，返回最新机场记录。
+func ResetAirportCircuit(airportID int) (*Airport, error) {
+	if airportID <= 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	if database.DB == nil {
+		return nil, errors.New("database not initialized")
+	}
+	var existing Airport
+	if err := database.DB.Where("id = ?", airportID).First(&existing).Error; err != nil {
+		return nil, err
+	}
+	updates := map[string]any{
+		"circuit_broken":    false,
+		"circuit_reason":    "",
+		"circuit_broken_at": nil,
+	}
+	if err := database.DB.Model(&Airport{}).Where("id = ?", airportID).Updates(updates).Error; err != nil {
+		return nil, err
+	}
+	var refreshed Airport
+	if err := database.DB.Where("id = ?", airportID).First(&refreshed).Error; err != nil {
+		return nil, err
+	}
+	airportCache.Set(refreshed.ID, refreshed)
+	cache.BumpSubscriptionRenderVersion()
+	utils.Info("管理员手动解除机场 [%s](ID=%d) 熔断状态", refreshed.Name, airportID)
+	return &refreshed, nil
 }

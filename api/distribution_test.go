@@ -628,7 +628,7 @@ func TestDistributionUsageFollowsResourceSwitch(t *testing.T) {
 			if err := s.DB.AutoMigrate(&models.Airport{}); err != nil {
 				t.Fatal(err)
 			}
-			airport := models.Airport{Name: "Switch fixture", URL: upstream.URL, FetchUsageInfo: true, UsageUpload: 1, UsageDownload: 2, UsageTotal: 3}
+			airport := models.Airport{Name: "Switch fixture", URL: upstream.URL, Enabled: true, FetchUsageInfo: true, UsageUpload: 1, UsageDownload: 2, UsageTotal: 3}
 			if err := s.DB.Create(&airport).Error; err != nil {
 				t.Fatal(err)
 			}
@@ -726,7 +726,7 @@ func TestDistributionStripsCachedAirportUsageWithoutChangingLegacyRenderer(t *te
 	if err := s.DB.AutoMigrate(&models.Airport{}); err != nil {
 		t.Fatal(err)
 	}
-	airport := models.Airport{Name: "Shared usage fixture", FetchUsageInfo: true, UsageUpload: 1024, UsageDownload: 2048, UsageTotal: 4096}
+	airport := models.Airport{Name: "Shared usage fixture", Enabled: true, FetchUsageInfo: true, UsageUpload: 1024, UsageDownload: 2048, UsageTotal: 4096}
 	if err := s.DB.Create(&airport).Error; err != nil {
 		t.Fatal(err)
 	}

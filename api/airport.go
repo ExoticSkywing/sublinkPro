@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/robfig/cron/v3"
+	"gorm.io/gorm"
 )
 
 // validateCron 验证5字段Cron表达式
@@ -76,6 +77,11 @@ func AirportList(c *gin.Context) {
 	// 解析启用状态筛选
 	if enabledStr := c.Query("enabled"); enabledStr != "" {
 		filter.Enabled = new(enabledStr == "true")
+	}
+
+	// 解析熔断状态筛选
+	if circuitBrokenStr := c.Query("circuitBroken"); circuitBrokenStr != "" {
+		filter.CircuitBroken = new(circuitBrokenStr == "true")
 	}
 
 	// 分页查询（带筛选）
@@ -529,5 +535,35 @@ func AirportRefreshUsage(c *gin.Context) {
 		"download": usageInfo.Download,
 		"total":    usageInfo.Total,
 		"expire":   usageInfo.Expire,
+	})
+}
+
+// AirportResetCircuit 管理员手动解除机场自动熔断状态（应急恢复下发）
+func AirportResetCircuit(c *gin.Context) {
+	idStr := c.Param("id")
+	id, err := strconv.Atoi(idStr)
+	if err != nil {
+		utils.FailWithMsg(c, "参数错误")
+		return
+	}
+
+	airport, err := models.ResetAirportCircuit(id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			utils.FailWithMsg(c, "机场不存在")
+			return
+		}
+		utils.FailWithMsg(c, "解除熔断失败: "+err.Error())
+		return
+	}
+
+	nodes, err := models.ListNodesByAirportID(airport.ID)
+	if err == nil {
+		airport.NodeCount = len(nodes)
+	}
+
+	utils.OkDetailed(c, "已解除熔断", AirportWithStats{
+		Airport:   *airport,
+		NodeStats: models.GetAirportNodeStats(airport.ID),
 	})
 }

@@ -506,6 +506,13 @@ func RunMigrations() error {
 		utils.Error("执行迁移 0049_purge_poisoned_a15_purity_cache 失败: %v", err)
 	}
 
+	// 0050_add_airport_circuit_breaker_and_recalibrate_v21 - 机场自动熔断列/存量健康评估 + Purity v2.1 机房缓存重算清洗 + 小写国家码归一化
+	if err := database.RunCustomMigration("0050_add_airport_circuit_breaker_and_recalibrate_v21", func() error {
+		return migrateAirportCircuitBreakerAndRecalibrateV21(db)
+	}); err != nil {
+		utils.Error("执行迁移 0050_add_airport_circuit_breaker_and_recalibrate_v21 失败: %v", err)
+	}
+
 	if err := database.RunCustomMigration("0024_migrate_legacy_webhook_settings", func() error {
 		legacyURL, _ := GetSetting("webhook_url")
 		legacyMethod, _ := GetSetting("webhook_method")
@@ -1767,5 +1774,136 @@ func migratePurgePoisonedA15PurityCache(db *gorm.DB) error {
 	}
 
 	utils.Info("迁移 0049 完成：清理受污染纯净度缓存 %d 条，重置待 v2 重测节点 %d 个", deletedCaches, resetNodes)
+	return nil
+}
+
+// migrateAirportCircuitBreakerAndRecalibrateV21 补齐机场熔断列并对存量全挂机场初始熔断，同时清理机房旧缓存触发 Purity v2.1 重算并归一化小写国家码。
+func migrateAirportCircuitBreakerAndRecalibrateV21(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+
+	// 1. 幂等补齐 airports 熔断与拉取状态列，并对存量已启用机场做初始健康评估
+	if db.Migrator().HasTable(&Airport{}) {
+		airportCols := []struct {
+			col   string
+			field string
+		}{
+			{"circuit_broken", "CircuitBroken"},
+			{"circuit_reason", "CircuitReason"},
+			{"circuit_broken_at", "CircuitBrokenAt"},
+			{"last_pull_status", "LastPullStatus"},
+			{"last_pull_error", "LastPullError"},
+		}
+		for _, c := range airportCols {
+			if !db.Migrator().HasColumn(&Airport{}, c.col) {
+				if err := db.Migrator().AddColumn(&Airport{}, c.field); err != nil {
+					return fmt.Errorf("添加 airports.%s 列失败: %w", c.col, err)
+				}
+			}
+		}
+
+		if db.Migrator().HasTable(&Node{}) {
+			var enabledAirports []Airport
+			if err := db.Where("enabled = ?", true).Find(&enabledAirports).Error; err != nil {
+				return fmt.Errorf("查询存量已启用机场失败: %w", err)
+			}
+			now := time.Now()
+			tripped := 0
+			for _, ap := range enabledAirports {
+				if ap.CircuitBroken {
+					continue
+				}
+				total, alive, untested, err := countAirportNodesHealthFromDB(db, ap.ID)
+				if err != nil {
+					return fmt.Errorf("评估机场(id=%d)节点健康失败: %w", ap.ID, err)
+				}
+				if total > 0 && alive == 0 && untested == 0 {
+					reason := fmt.Sprintf("全节点不可用 (0/%d 连通)", total)
+					if err := db.Table("airports").Where("id = ?", ap.ID).UpdateColumns(map[string]any{
+						"circuit_broken":    true,
+						"circuit_reason":    reason,
+						"circuit_broken_at": &now,
+					}).Error; err != nil {
+						return fmt.Errorf("初始化熔断机场(id=%d)失败: %w", ap.ID, err)
+					}
+					tripped++
+				}
+			}
+			if tripped > 0 {
+				utils.Info("迁移 0050：已对 %d 个全节点不可用的存量机场自动启用熔断保护", tripped)
+			}
+		}
+	}
+
+	// 2. 清理非家宽（机房）落地 IP 纯净度缓存并重置对应节点免测时间戳，方便上线后立即以 Purity v2.1 重刷
+	var deletedCaches int64
+	dcIPSet := make(map[string]struct{})
+	if db.Migrator().HasTable(&Node{}) && db.Migrator().HasColumn(&Node{}, "is_residential") && db.Migrator().HasColumn(&Node{}, "landing_ip") {
+		var dcIPs []string
+		if err := db.Model(&Node{}).
+			Distinct("landing_ip").
+			Where("is_residential = ? AND COALESCE(landing_ip, '') != ''", false).
+			Pluck("landing_ip", &dcIPs).Error; err != nil {
+			return fmt.Errorf("查询机房落地 IP 失败: %w", err)
+		}
+		for _, ip := range dcIPs {
+			trimmed := strings.TrimSpace(ip)
+			if trimmed != "" {
+				dcIPSet[trimmed] = struct{}{}
+			}
+		}
+	}
+	if db.Migrator().HasTable(&LandingIPPurityCache{}) {
+		q := db.Table("landing_ip_purity_caches").
+			Where(`COALESCE(report_json, '') LIKE '%"isResidential":false%' OR COALESCE(report_json, '') LIKE '%"networkType":"datacenter"%'`)
+		if len(dcIPSet) > 0 {
+			ips := make([]string, 0, len(dcIPSet))
+			for ip := range dcIPSet {
+				ips = append(ips, ip)
+			}
+			q = q.Or("landing_ip IN ?", ips)
+		}
+		res := q.Delete(&LandingIPPurityCache{})
+		if res.Error != nil {
+			return fmt.Errorf("清理机房 landing_ip_purity_caches 失败: %w", res.Error)
+		}
+		deletedCaches = res.RowsAffected
+	}
+
+	var resetNodes int64
+	if db.Migrator().HasTable(&Node{}) && db.Migrator().HasColumn(&Node{}, "is_residential") && db.Migrator().HasColumn(&Node{}, "quality_check_at") {
+		res := db.Table("nodes").
+			Where("is_residential = ? AND COALESCE(landing_ip, '') != '' AND COALESCE(quality_check_at, '') != ''", false).
+			UpdateColumn("quality_check_at", "")
+		if res.Error != nil {
+			return fmt.Errorf("重置机房节点 quality_check_at 失败: %w", res.Error)
+		}
+		resetNodes = res.RowsAffected
+	}
+
+	// 3. 归一化存量 2 位小写国家码（如 "us" -> "US"）
+	var normalizedCountry int
+	if db.Migrator().HasTable(&Node{}) && db.Migrator().HasColumn(&Node{}, "link_country") {
+		var countryRows []struct {
+			ID          int
+			LinkCountry string
+		}
+		if err := db.Model(&Node{}).Select("id", "link_country").Where("COALESCE(link_country, '') != ''").Find(&countryRows).Error; err == nil {
+			for _, r := range countryRows {
+				trimmed := strings.TrimSpace(r.LinkCountry)
+				if len(trimmed) == 2 {
+					upper := strings.ToUpper(trimmed)
+					if upper != r.LinkCountry {
+						if err := db.Model(&Node{}).Where("id = ?", r.ID).UpdateColumn("link_country", upper).Error; err == nil {
+							normalizedCountry++
+						}
+					}
+				}
+			}
+		}
+	}
+
+	utils.Info("迁移 0050 完成：清理机房纯净度缓存 %d 条，重置待 v2.1 重算机房节点 %d 个，归一化国家码 %d 个", deletedCaches, resetNodes, normalizedCountry)
 	return nil
 }

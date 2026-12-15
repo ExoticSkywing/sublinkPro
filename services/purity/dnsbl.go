@@ -41,7 +41,6 @@ var defaultDNSBLZones = []dnsblZoneDef{
 	{ID: "backscatterer", Name: "Backscatterer", Zone: "ips.backscatterer.org", Kind: "mail"},
 	{ID: "lashback", Name: "LashBack UBL", Zone: "ubl.unsubscore.com", Kind: "mail"},
 	{ID: "sorbs", Name: "SORBS", Zone: "dnsbl.sorbs.net", Kind: "mail"},
-	{ID: "spfbl", Name: "SPFBL", Zone: "dnsbl.spfbl.net", Kind: "mail", Ignore: []string{"127.0.0.4"}},
 	{ID: "interserver", Name: "InterServer", Zone: "rbl.interserver.net", Kind: "abuse"},
 	{ID: "blocklistde", Name: "blocklist.de", Zone: "bl.blocklist.de", Kind: "abuse"},
 	{ID: "s5h", Name: "S5H", Zone: "all.s5h.net", Kind: "abuse"},
@@ -49,7 +48,24 @@ var defaultDNSBLZones = []dnsblZoneDef{
 	{ID: "dantor", Name: "dan.me.uk Tor", Zone: "tor.dan.me.uk", Kind: "tor"},
 }
 
-// QueryDNSBL 并发通过 Cloudflare / Google DoH JSON 接口查询 15 路公开 DNSBL（单路 2.5s 超时）。
+// isValidDNSBLAnswer 严格校验 DNSBL 返回 IP：仅接受 127.0.0.2~127.0.0.20（Tor 专用区额外允许官方 127.0.0.100），
+// 彻底过滤 127.0.0.1、127.0.0.254/255 与 127.255.* 等公共 DoH 拒绝/限流错误码。
+func isValidDNSBLAnswer(z dnsblZoneDef, ans string) bool {
+	parsed := net.ParseIP(strings.TrimSpace(ans))
+	if parsed == nil {
+		return false
+	}
+	ip4 := parsed.To4()
+	if ip4 == nil || ip4[0] != 127 || ip4[1] != 0 || ip4[2] != 0 {
+		return false
+	}
+	if z.Kind == "tor" && ip4[3] == 100 {
+		return true
+	}
+	return ip4[3] >= 2 && ip4[3] <= 20
+}
+
+// QueryDNSBL 并发通过 Cloudflare / Google DoH JSON 接口查询 14 路公开 DNSBL（单路 2.5s 超时）。
 func (c *Client) QueryDNSBL(ctx context.Context, ipStr string) *models.PurityDNSBLInput {
 	if !c.allowV2External() {
 		return nil
@@ -106,7 +122,7 @@ func (c *Client) QueryDNSBL(ctx context.Context, ipStr string) *models.PurityDNS
 			listed := false
 			proxyHit := false
 			for _, ans := range answers {
-				if !strings.HasPrefix(ans, "127.") || strings.HasPrefix(ans, "127.255.") || ans == "127.0.0.1" {
+				if !isValidDNSBLAnswer(z, ans) {
 					continue
 				}
 				ignored := false

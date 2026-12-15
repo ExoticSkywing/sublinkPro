@@ -168,6 +168,43 @@ func propagateEnrichedLandingIPs(enriched map[string]purity.EnrichedIPSummary) {
 	}
 }
 
+// evaluateTestedAirportsCircuitHealth 收集本轮落库测速结果涉及的机场 ID 并执行自动熔断/自愈评估（覆盖本地与远端探针测速）。
+func evaluateTestedAirportsCircuitHealth(nodes []models.Node, results []models.SpeedTestResult) {
+	if len(results) == 0 {
+		return
+	}
+	sourceByNodeID := make(map[int]int, len(nodes))
+	for _, n := range nodes {
+		if n.SourceID > 0 {
+			sourceByNodeID[n.ID] = n.SourceID
+		}
+	}
+	airportIDs := make([]int, 0)
+	seen := make(map[int]struct{})
+	for _, r := range results {
+		sid := sourceByNodeID[r.NodeID]
+		if sid <= 0 {
+			if n, ok := models.GetNodeByID(r.NodeID); ok && n != nil {
+				sid = n.SourceID
+			}
+		}
+		if sid <= 0 {
+			continue
+		}
+		if _, exists := seen[sid]; exists {
+			continue
+		}
+		seen[sid] = struct{}{}
+		airportIDs = append(airportIDs, sid)
+	}
+	if len(airportIDs) == 0 {
+		return
+	}
+	if err := models.EvaluateAirportsCircuitHealth(airportIDs); err != nil {
+		utils.Warn("测速后评估机场熔断状态失败: %v", err)
+	}
+}
+
 // RunSpeedTestWithConfig 使用指定配置执行节点测速（并发安全）
 // 每个任务使用独立的配置实例，完全避免配置覆盖问题
 // 采用两阶段测试策略：阶段一并发测延迟，阶段二低并发测速度
@@ -983,6 +1020,7 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 				utils.Error("取消前写入已完成测速结果失败: %v", err)
 			} else {
 				propagateEnrichedLandingIPs(enriched)
+				evaluateTestedAirportsCircuitHealth(nodes, speedTestResults)
 			}
 		}
 		goto applyTags
@@ -995,6 +1033,7 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 			utils.Error("批量更新测速结果失败: %v", err)
 		} else {
 			propagateEnrichedLandingIPs(enriched)
+			evaluateTestedAirportsCircuitHealth(nodes, speedTestResults)
 			utils.Debug("批量更新测速结果成功，共 %d 条记录", len(speedTestResults))
 		}
 	}

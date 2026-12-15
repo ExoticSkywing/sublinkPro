@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sublink/internal/testutil"
 	"sublink/models"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -156,8 +158,8 @@ func TestOVH1671142081NoA15SelfPoisoningAndV2Scoring(t *testing.T) {
 	if rep.IPPure != nil {
 		t.Fatalf("must NEVER fabricate IPPure from node.FraudScore, got %+v", rep.IPPure)
 	}
-	if rep.Score < 45 || rep.Score+rep.CleanScore != 100 {
-		t.Fatalf("OVH 167.114.20.81 score=%d cleanScore=%d, want score >= 45 and score+cleanScore==100", rep.Score, rep.CleanScore)
+	if rep.Score < 38 || rep.Score+rep.CleanScore != 100 {
+		t.Fatalf("OVH 167.114.20.81 score=%d cleanScore=%d, want score >= 38 and score+cleanScore==100", rep.Score, rep.CleanScore)
 	}
 	if rep.Tier != models.PurityTierB && rep.Tier != models.PurityTierC {
 		t.Fatalf("OVH 167.114.20.81 tier=%q (score=%d), must be B or C (NEVER A/S!)", rep.Tier, rep.Score)
@@ -219,7 +221,7 @@ func TestOVH1671142081NoA15SelfPoisoningAndV2Scoring(t *testing.T) {
 		},
 		CheckedAt: time.Now().UTC(),
 	})
-	if minimal.Score < 45 || minimal.Tier == models.PurityTierA || minimal.Tier == models.PurityTierS {
+	if minimal.Score < 34 || minimal.Tier == models.PurityTierA || minimal.Tier == models.PurityTierS {
 		t.Fatalf("minimal OVH 167.114.20.81 regression failed: score=%d tier=%q factors=%+v", minimal.Score, minimal.Tier, minimal.Factors)
 	}
 	minFK := factorKeys(minimal.Factors)
@@ -248,9 +250,10 @@ func TestCIDRRadarLookupNeighborsAndAbuseDensity(t *testing.T) {
 		t.Fatalf("unexpected radar status: %+v", status)
 	}
 
-	// 同 /24 邻居去重统计（203.0.113.20 自身不在威胁表，但同 /24 有 .10 .11 .12 .99 共 4 个唯一邻居）
+	// 同 /24 邻居去重统计（203.0.113.20 自身不在威胁表，但同 /24 有 .10 .11 .12 .99 共 4 个唯一邻居）；
+	// 同时验证 X4BNet Datacenter 绝不混入 res.Hits 黑名单列表！
 	res := radar.LookupIP("203.0.113.20")
-	if res == nil || res.NeighborsIn24 != 4 || res.ThreatListHits != 0 || res.X4BDatacenter == nil || !*res.X4BDatacenter {
+	if res == nil || res.NeighborsIn24 != 4 || res.ThreatListHits != 0 || res.X4BDatacenter == nil || !*res.X4BDatacenter || len(res.Hits) != 0 {
 		t.Fatalf("unexpected LookupIP(203.0.113.20): %+v", res)
 	}
 
@@ -296,19 +299,26 @@ func TestCIDRRadarLookupNeighborsAndAbuseDensity(t *testing.T) {
 }
 
 func TestQueryDNSBLConcurrentOverMockDoH(t *testing.T) {
+	var spfblQueried atomic.Int32
 	mockDoH := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		qname := strings.ToLower(r.URL.Query().Get("name"))
 		switch {
+		case strings.HasSuffix(qname, ".dnsbl.spfbl.net"):
+			spfblQueried.Add(1)
+			return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.0.0.3"}]}`), nil
 		case strings.HasSuffix(qname, ".bl.blocklist.de"):
 			return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.0.0.2"}]}`), nil
 		case strings.HasSuffix(qname, ".dnsbl.dronebl.org"):
 			return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.0.0.14"}]}`), nil
-		case strings.HasSuffix(qname, ".dnsbl.spfbl.net"):
-			// 127.0.0.4 在 SPFBL ignore 列表内，应忽略
-			return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.0.0.4"}]}`), nil
 		case strings.HasSuffix(qname, ".bl.spamcop.net"):
 			// 127.255.255.254 拒绝标记，绝不计为命中
 			return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.255.255.254"}]}`), nil
+		case strings.HasSuffix(qname, ".b.barracudacentral.org"):
+			// 127.0.0.255 公共解析器拒绝码，严禁计为命中
+			return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.0.0.255"}]}`), nil
+		case strings.HasSuffix(qname, ".dnsbl.sorbs.net"):
+			// 127.0.0.254 越界拒绝码，严禁计为命中
+			return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.0.0.254"}]}`), nil
 		case strings.HasSuffix(qname, ".tor.dan.me.uk"):
 			return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.0.0.100"}]}`), nil
 		default:
@@ -318,6 +328,9 @@ func TestQueryDNSBLConcurrentOverMockDoH(t *testing.T) {
 
 	c := NewClient(ClientConfig{V2Transport: mockDoH})
 	res := c.QueryDNSBL(context.Background(), "203.0.113.55")
+	if spfblQueried.Load() != 0 {
+		t.Fatalf("dnsbl.spfbl.net must be removed from defaultDNSBLZones, got %d queries", spfblQueried.Load())
+	}
 	if res == nil || res.Checked != len(defaultDNSBLZones) {
 		t.Fatalf("QueryDNSBL checked=%+v, want %d", res, len(defaultDNSBLZones))
 	}
@@ -479,4 +492,239 @@ func TestHiNetResidentialMinorityHostingNoiseAndIPApiIsStringFields(t *testing.T
 		t.Fatalf("real HiNet residential with 1/4 minority hosting noise should stay S (<=15), got res=%v native=%v tier=%q score=%d factors=%+v",
 			rep.IsResidential, rep.IsNative, rep.Tier, rep.Score, rep.Factors)
 	}
+}
+
+func TestPurityV21BenchmarksDO1386816149AndOVH1671142081(t *testing.T) {
+	t.Run("138.68.16.149 clean native DigitalOcean AS14061 gets B good 72..82 cleanScore and proxy fallback for ipapi.is", func(t *testing.T) {
+		setupPurityServiceTestDB(t)
+		ResetASNCacheForTest()
+		ResetV2SourceCacheForTest()
+
+		radar := NewCIDRRadar(t.TempDir(), nil)
+		radar.LoadListFromText("x4bdc", "138.68.0.0/16\n")
+		radar.LoadListFromText("x4bvpn", "198.51.100.0/24\n")
+		// 同 /24 (138.68.16.0/24) 0 邻居，但同 ASN 其他子网有多条攻击记录（高 ASN 滥用密度触发干净 /24 缓冲）
+		radar.LoadListFromText("blocklistde", "138.68.17.10\n138.68.17.11\n")
+		radar.LoadListFromText("greensnow", "138.68.17.12\n")
+		radar.LoadListFromText("cybercrime", "138.68.18.10\n")
+		radar.LoadListFromText("ciarmy", "138.68.18.11\n")
+		t.Cleanup(SetDefaultRadarForTest(radar))
+
+		const scamHTML = `<html><body>
+			<pre>{"ip":"138.68.16.149","score":"46","risk":"medium"}</pre>
+			<div class="score">Fraud Score: 46</div>
+			<table>
+				<tr><th>Firehol</th><td>No</td></tr>
+				<tr><th>IP2ProxyLite</th><td>No</td></tr>
+				<tr><th>IPsum</th><td>No</td></tr>
+				<tr><th>Spamhaus</th><td>No</td></tr>
+				<tr><th>X4Bnet Spambot</th><td>No</td></tr>
+				<tr><th>Anonymizing VPN</th><td>No</td></tr>
+				<tr><th>Tor Exit Node</th><td>No</td></tr>
+				<tr><th>Server</th><td>Yes</td></tr>
+				<tr><th>Public Proxy</th><td>No</td></tr>
+				<tr><th>Web Proxy</th><td>No</td></tr>
+				<tr><th>Search Engine Robot</th><td>No</td></tr>
+			</table>
+		</body></html>`
+
+		var ipApiIsProxyFallbackHits atomic.Int32
+		proxyTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			host := strings.ToLower(r.URL.Host)
+			switch {
+			case strings.Contains(host, "ippure.com"):
+				return jsonResponse(http.StatusOK, `{"ip":"138.68.16.149","isBroadcast":false,"isResidential":false,"fraudScore":36}`), nil
+			case strings.Contains(host, "ipquery.io"):
+				return jsonResponse(http.StatusOK, `{
+					"ip":"138.68.16.149",
+					"location":{"country_code":"us"},
+					"isp":{"asn":"AS14061","org":"DigitalOcean, LLC","isp":"DigitalOcean"},
+					"risk":{"is_mobile":false,"is_vpn":false,"is_tor":false,"is_proxy":false,"is_datacenter":true,"risk_score":0}
+				}`), nil
+			case strings.Contains(host, "proxycheck.io"):
+				return jsonResponse(http.StatusOK, `{
+					"status":"ok",
+					"138.68.16.149":{"proxy":"no","type":"Hosting","risk":33,"provider":"DigitalOcean, LLC","isocode":"us","asn":"AS14061"}
+				}`), nil
+			case strings.Contains(host, "scamalytics.com"):
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/html"}},
+					Body:       io.NopCloser(strings.NewReader(scamHTML)),
+				}, nil
+			case strings.Contains(host, "api.ipapi.is"):
+				ipApiIsProxyFallbackHits.Add(1)
+				return jsonResponse(http.StatusOK, `{
+					"ip":"138.68.16.149",
+					"is_datacenter":true,"is_proxy":false,"is_vpn":false,"is_tor":false,"is_abuser":false,
+					"company":{"name":"DigitalOcean, LLC","type":"hosting","abuser_score":"0.0012 (Low)"},
+					"asn":{"asn":14061,"org":"DigitalOcean, LLC","type":"hosting"},
+					"location":{"country_code":"us"}
+				}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			}
+		})
+
+		v2DirectTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			host := strings.ToLower(r.URL.Host)
+			path := r.URL.Path
+			switch {
+			case strings.Contains(host, "api.ipapi.is"):
+				// 模拟宿主机直连 api.ipapi.is 遭遇 connection refused，验证自动走 proxyAdapter 回退！
+				return nil, syscall.ECONNREFUSED
+			case strings.Contains(host, "blackbox.ipinfo.app"):
+				return jsonResponse(http.StatusOK, `{
+					"ip":"138.68.16.149","classification":"hosting",
+					"asn":{"number":14061,"name":"DigitalOcean, LLC"},
+					"signals":{"hosting":true,"cloud":true,"proxy":false,"tor":false,"vpnasn":false,"mobileasn":false}
+				}`), nil
+			case strings.Contains(host, "iplocate.io"):
+				return jsonResponse(http.StatusOK, `{
+					"ip":"138.68.16.149","country_code":"us",
+					"asn":{"asn":"AS14061","name":"DigitalOcean, LLC","type":"hosting"},
+					"company":{"name":"DigitalOcean, LLC","type":"hosting"},
+					"privacy":{"is_vpn":false,"is_proxy":false,"is_tor":false,"is_hosting":true,"is_abuser":false}
+				}`), nil
+			case strings.Contains(host, "ip-api.com"):
+				return jsonResponse(http.StatusOK, `{
+					"status":"success","query":"138.68.16.149","countryCode":"us",
+					"as":"AS14061 DigitalOcean, LLC","org":"DigitalOcean, LLC","isp":"DigitalOcean, LLC",
+					"reverse":"","mobile":false,"proxy":false,"hosting":true
+				}`), nil
+			case strings.Contains(host, "stat.ripe.net"):
+				return jsonResponse(http.StatusOK, `{"data":{"located_resources":[{"location":"us","resource":"138.68.0.0/16"}]}}`), nil
+			case strings.Contains(host, "rdap.org"):
+				return jsonResponse(http.StatusOK, `{"country":"us","name":"DIGITALOCEAN-138-68-0-0"}`), nil
+			case strings.Contains(host, "ipwho.is"):
+				return jsonResponse(http.StatusOK, `{"success":true,"country_code":"us","connection":{"asn":14061,"org":"DigitalOcean, LLC"}}`), nil
+			case strings.Contains(host, "api.ip.sb"):
+				return jsonResponse(http.StatusOK, `{"country_code":"us","asn":14061,"isp":"DigitalOcean, LLC"}`), nil
+			case strings.Contains(host, "get.geojs.io"):
+				return jsonResponse(http.StatusOK, `{"country_code":"us","asn":14061,"organization_name":"DigitalOcean, LLC"}`), nil
+			case strings.Contains(host, "internetdb.shodan.io"):
+				return jsonResponse(http.StatusNotFound, `{"detail":"No information available"}`), nil
+			case strings.Contains(host, "ip.guide") && strings.Contains(path, "/AS14061"):
+				return jsonResponse(http.StatusOK, `{"name":"DIGITALOCEAN-ASN","organization":"DigitalOcean, LLC","routes":{"v4":["138.68.16.0/22"]}}`), nil
+			case strings.Contains(host, "cloudflare-dns.com") || strings.Contains(host, "dns.google"):
+				// 模拟公共 DoH 返回 127.0.0.255 拒绝码，严禁误报黑名单！
+				return jsonResponse(http.StatusOK, `{"Status":0,"Answer":[{"type":1,"data":"127.0.0.255"}]}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			}
+		})
+
+		proxy := testutil.NewTrackingProxy(t, "")
+		t.Cleanup(SetDefaultClientForTest(NewClient(ClientConfig{
+			Transport:       proxyTransport,
+			DirectTransport: v2DirectTransport,
+			V2Transport:     v2DirectTransport,
+		})))
+		t.Cleanup(SetAdapterFactoryForTest(func(node models.Node) (constant.Proxy, error) {
+			return proxy, nil
+		}))
+
+		node := &models.Node{
+			Name:      "美国-HY2-28",
+			LinkName:  "美国-HY2-28",
+			Link:      "ss://YWVzLTEyOC1nY206cGFzcw==@138.68.16.149:8388#do-us",
+			LandingIP: "138.68.16.149",
+		}
+		if err := node.Add(); err != nil {
+			t.Fatalf("add node: %v", err)
+		}
+
+		resp, err := InspectNodePurity(context.Background(), node.ID, true, true)
+		if err != nil {
+			t.Fatalf("InspectNodePurity(138.68.16.149) failed: %v", err)
+		}
+		rep := resp.Report
+		if ipApiIsProxyFallbackHits.Load() != 1 {
+			t.Fatalf("expected ipapi.is ECONNREFUSED to fall back via proxyAdapter once, got %d", ipApiIsProxyFallbackHits.Load())
+		}
+		if rep.CleanScore < 72 || rep.CleanScore > 82 {
+			t.Fatalf("138.68.16.149 cleanScore=%d (score=%d), want 72..82, factors=%+v", rep.CleanScore, rep.Score, rep.Factors)
+		}
+		if rep.EgressGrade != "B" {
+			t.Fatalf("138.68.16.149 egressGrade=%q, want B (cleanScore=%d)", rep.EgressGrade, rep.CleanScore)
+		}
+		if rep.Score < 18 || rep.Score > 28 {
+			t.Fatalf("138.68.16.149 score=%d, want 18..28", rep.Score)
+		}
+		if rep.Tier != models.PurityTierA {
+			t.Fatalf("138.68.16.149 tier=%q, want A (clean native DC <30)", rep.Tier)
+		}
+		if rep.BlacklistHits != 0 || len(rep.CIDRHits) != 0 {
+			t.Fatalf("138.68.16.149 must have 0 blacklistHits and 0 cidrHits (no X4BNet Datacenter!), got bl=%d cidr=%+v dnsbl=%+v",
+				rep.BlacklistHits, rep.CIDRHits, rep.DNSBL)
+		}
+		if rep.GeoConsistency == nil || rep.GeoConsistency.PrimaryCountry != "US" || rep.GeoConsistency.RegCountry != "US" {
+			t.Fatalf("expected uppercase US/US geoConsistency, got %+v", rep.GeoConsistency)
+		}
+		fk := factorKeys(rep.Factors)
+		if f, ok := fk["hosting"]; !ok || f.Delta < -15.0 || f.Delta > -13.0 || !strings.Contains(f.Detail, "X4BNet") {
+			t.Fatalf("expected hosting penalty around -14..-15 with X4BNet detail, got %+v", f)
+		}
+		if f, ok := fk["asn_abuse"]; !ok || f.Delta < -4.0 {
+			t.Fatalf("expected clean /24 ASN abuse buffer capping penalty <= 4.0, got %+v", f)
+		}
+		if f, ok := fk["native_rir"]; !ok || f.Delta != 2.0 {
+			t.Fatalf("expected +2.0 native_rir bonus for 100%% native DC, got %+v", f)
+		}
+	})
+
+	t.Run("167.114.20.81 suspicious OVH AS16276 with 1/6 proxy and DroneBL stays <= 54 cleanScore and C/D tier", func(t *testing.T) {
+		bTrue, bFalse := true, false
+		rep := FusePurityReport(PurityInput{
+			IP:            "167.114.20.81",
+			HasIPQuery:    true,
+			IPQuery:       IPQueryDetail{RiskScore: 0, IsDatacenter: true, IsProxy: false, Country: "CA", ASN: "AS16276", Org: "OVH SAS"},
+			HasProxyCheck: true,
+			ProxyCheck:    ProxyCheckDetail{Risk: 33, IsProxy: false, Type: "Hosting", Provider: "OVH SAS", Country: "CA", ASN: "AS16276"},
+			Observations: []models.PurityProviderObservation{
+				{ID: "ipapiis", Label: "ipapi.is", Status: "ok", Weight: 0.9, RiskWeight: 0.8, GeoFamily: "ipapiis", GeoVote: true, Country: "CA", IsDatacenter: &bTrue, IsProxy: &bFalse, RiskScore: intPtr(40), ASN: "AS16276", ASNType: "hosting"},
+				{ID: "blackbox", Label: "Blackbox v3", Status: "ok", Weight: 0.5, IsDatacenter: &bTrue, IsProxy: &bFalse},
+				{ID: "iplocate", Label: "IPLocate", Status: "ok", Weight: 0.9, GeoFamily: "iplocate", GeoVote: true, Country: "CA", IsDatacenter: &bTrue, IsProxy: &bTrue},
+				{ID: "ipapi", Label: "ip-api.com", Status: "ok", Weight: 0.8, GeoFamily: "ipapi", GeoVote: true, Country: "CA", IsDatacenter: &bTrue, IsProxy: &bFalse},
+				{ID: "riperir", Label: "RIPEstat RIR", Status: "ok", RegCountry: "CA", RegWeight: 0.9},
+				{ID: "ipwhois", Label: "ipwho.is", Status: "ok", GeoFamily: "ipwhois", GeoVote: true, Country: "SG"},
+				{ID: "ipsb", Label: "IP.SB", Status: "ok", GeoFamily: "maxmind", GeoVote: true, Country: "CA"},
+			},
+			CIDR: &models.PurityCIDRInput{
+				LoadedLists:        17,
+				LoadedAddressLists: 7,
+				X4BDatacenter:      &bTrue,
+				X4BVPN:             &bFalse,
+				NeighborsIn24:      0,
+			},
+			ASN: &models.PurityASNInput{
+				ASN:             "AS16276",
+				Name:            "OVH SAS",
+				Type:            "hosting",
+				KnownHosting:    true,
+				AbusePer10k:     45.0,
+				AbuseMultiplier: 22.0,
+			},
+			DNSBL: &models.PurityDNSBLInput{
+				Checked:      14,
+				Hits:         []string{"DroneBL"},
+				AbuseHits:    1,
+				ProxyCodeHit: true,
+			},
+			CheckedAt: time.Now().UTC(),
+		})
+		if rep.CleanScore > 54 || rep.Score < 46 {
+			t.Fatalf("167.114.20.81 cleanScore=%d score=%d, want cleanScore<=54 and score>=46, factors=%+v", rep.CleanScore, rep.Score, rep.Factors)
+		}
+		if rep.Tier != models.PurityTierC && rep.Tier != models.PurityTierD {
+			t.Fatalf("167.114.20.81 tier=%q, want C or D (NEVER A/B/S!)", rep.Tier)
+		}
+		if rep.Score < 30 {
+			t.Fatalf("167.114.20.81 must NEVER score < 30, got %d", rep.Score)
+		}
+		fk := factorKeys(rep.Factors)
+		if f, ok := fk["asn_abuse"]; !ok || f.Delta > -9.0 {
+			t.Fatalf("167.114.20.81 with proxy+DroneBL must NOT get clean /24 ASN buffer, got %+v", f)
+		}
+	})
 }

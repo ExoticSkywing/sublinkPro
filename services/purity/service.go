@@ -212,20 +212,25 @@ func hasSuspiciousPuritySignals(in PurityInput) bool {
 }
 
 // enrichInputWithV2Signals 向 PurityInput 注入 v2 免 Key/可选 Key 多源观测、17 份 CIDR 内存雷达、ASN 画像与按需 DoH DNSBL。
-func enrichInputWithV2Signals(ctx context.Context, client *Client, radar *CIDRRadar, ip string, deep bool, force bool, in *PurityInput) {
+func enrichInputWithV2Signals(ctx context.Context, client *Client, radar *CIDRRadar, ip string, deep bool, force bool, in *PurityInput, proxyAdapters ...constant.Proxy) {
 	if in == nil || strings.TrimSpace(ip) == "" {
 		return
 	}
 	in.IP = strings.TrimSpace(ip)
+
+	var proxyAdapter constant.Proxy
+	if len(proxyAdapters) > 0 {
+		proxyAdapter = proxyAdapters[0]
+	}
 
 	// 1. 本地 17 份 CIDR 内存雷达（微秒级，0 网络开销）
 	if radar != nil {
 		in.CIDR = radar.LookupIP(ip)
 	}
 
-	// 2. 并发拉取 v2 多源（免 Key 公开源 + 已配置的可选 API Key 源）
+	// 2. 并发拉取 v2 多源（免 Key 公开源 + 已配置的可选 API Key 源；ipapi.is 直连被拒时自动经 proxyAdapter 回退）
 	if client != nil && client.allowV2External() {
-		obs := client.FetchV2Observations(ctx, ip, force)
+		obs := client.FetchV2ObservationsWithProxy(ctx, ip, force, proxyAdapter)
 		if len(obs) > 0 {
 			in.Observations = append(in.Observations, obs...)
 		}
@@ -729,8 +734,8 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 		input.Scamalytics = *scamalyticsDetail
 	}
 
-	// 注入 v2 多源 + CIDR 内存雷达 + ASN 滥用密度 + DoH DNSBL
-	enrichInputWithV2Signals(ctx, client, radar, landingIP, true, forceRefresh, &input)
+	// 注入 v2 多源 + CIDR 内存雷达 + ASN 滥用密度 + DoH DNSBL（保留 proxyAdapter 供 ipapi.is 遇直连被拒时回退）
+	enrichInputWithV2Signals(ctx, client, radar, landingIP, true, forceRefresh, &input, proxyAdapter)
 
 	report := FusePurityReport(input)
 	if report.Tier == "" {
@@ -757,8 +762,8 @@ func InspectNodePurity(ctx context.Context, nodeID int, includeScamalytics bool,
 		"is_residential":   report.IsResidential,
 		"is_broadcast":     report.IsBroadcast,
 	}
-	if countryCode, geoErr := geoip.GetCountryISOCode(landingIP); geoErr == nil && countryCode != "" {
-		nodeUpdates["link_country"] = countryCode
+	if countryCode, geoErr := geoip.GetCountryISOCode(landingIP); geoErr == nil && strings.TrimSpace(countryCode) != "" {
+		nodeUpdates["link_country"] = strings.ToUpper(strings.TrimSpace(countryCode))
 	}
 	if ipPureRes != nil && ipPureRes.Status == models.QualityStatusSuccess {
 		nodeUpdates["fraud_score"] = ipPureRes.FraudScore
@@ -1002,7 +1007,7 @@ func EnrichSpeedTestBatchPurityWithOptions(
 				}
 				ipCtx, cancel := context.WithTimeout(ctx, BatchL2PerIPTimeout)
 				needsIPPureRetry := g.needsL1Rescue && g.groupL1 == nil
-				iq, pc, repIPPure := fetchL2ViaRepresentative(ipCtx, client, g.repNode, g.hasRep, g.ip, needsIPPureRetry)
+				iq, pc, repIPPure, repAdapter := fetchL2ViaRepresentativeWithAdapter(ipCtx, client, g.repNode, g.hasRep, g.ip, needsIPPureRetry)
 
 				var repL1 *IPPureDetail
 				if repIPPure != nil && repIPPure.Status == models.QualityStatusSuccess {
@@ -1023,7 +1028,10 @@ func EnrichSpeedTestBatchPurityWithOptions(
 					sharedInput.HasProxyCheck = true
 					sharedInput.ProxyCheck = *pc
 				}
-				enrichInputWithV2Signals(ipCtx, client, radar, g.ip, false, opts.ForceRefresh, &sharedInput)
+				enrichInputWithV2Signals(ipCtx, client, radar, g.ip, false, opts.ForceRefresh, &sharedInput, repAdapter)
+				if repAdapter != nil {
+					_ = repAdapter.Close()
+				}
 				cancel()
 
 				hasL2 := iq != nil || pc != nil || len(sharedInput.Observations) > 0 || sharedInput.CIDR != nil
@@ -1116,36 +1124,30 @@ func EnrichSpeedTestBatchPurityWithOptions(
 	return enrichedByIP
 }
 
-func fetchL2ViaRepresentative(
+func fetchL2ViaRepresentativeWithAdapter(
 	ctx context.Context,
 	client *Client,
 	repNode models.Node,
 	hasRep bool,
 	landingIP string,
 	retryIPPure bool,
-) (*IPQueryDetail, *ProxyCheckDetail, *mihomo.QualityCheckResult) {
+) (*IPQueryDetail, *ProxyCheckDetail, *mihomo.QualityCheckResult, constant.Proxy) {
 	var (
-		iq        *IPQueryDetail
-		pc        *ProxyCheckDetail
-		ipPureRes *mihomo.QualityCheckResult
+		iq           *IPQueryDetail
+		pc           *ProxyCheckDetail
+		ipPureRes    *mihomo.QualityCheckResult
+		proxyAdapter constant.Proxy
 	)
 
 	// 1. 优先尝试通过代表节点代理（单源 3.5s 超时）查询 ipquery + ProxyCheck（按需顺带补试双域名 IPPure）
 	if hasRep || client.transport != nil {
-		var (
-			proxyAdapter constant.Proxy
-			err          error
-		)
+		var err error
 		if hasRep {
 			proxyAdapter, err = createNodeProxyAdapter(repNode)
 		}
 		if err != nil && client.transport == nil {
 			utils.Debug("批量 L2 富化构建代表节点代理失败(node=%d, ip=%s): %v", repNode.ID, landingIP, err)
 		} else {
-			if proxyAdapter != nil {
-				defer func() { _ = proxyAdapter.Close() }()
-			}
-
 			proxyTimeout := BatchL2ProxySourceTimeout
 			proxyCtx, cancel := context.WithTimeout(ctx, proxyTimeout)
 			var wg sync.WaitGroup
@@ -1218,5 +1220,5 @@ func fetchL2ViaRepresentative(
 		cancel()
 	}
 
-	return iq, pc, ipPureRes
+	return iq, pc, ipPureRes, proxyAdapter
 }

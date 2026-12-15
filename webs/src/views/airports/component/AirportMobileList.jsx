@@ -21,6 +21,7 @@ import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
 
 // icons
+import BoltIcon from '@mui/icons-material/Bolt';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import DeleteIcon from '@mui/icons-material/Delete';
 import EditIcon from '@mui/icons-material/Edit';
@@ -43,6 +44,7 @@ import { getReadableTextTokens, getSurfaceTokens } from 'themes/surfaceTokens';
 import AirportNodeStatsCard from './AirportNodeStatsCard';
 import AirportLogo from './AirportLogo';
 import AirportFilterReportSummary from './AirportFilterReportSummary';
+import { AirportCircuitBadge, AirportCircuitBanner } from './AirportCircuitStatus';
 
 /**
  * 机场移动端列表组件
@@ -57,6 +59,8 @@ export default function AirportMobileList({
   onOpenNodes,
   onQuickCheck,
   onRefreshUsage,
+  onResetCircuit,
+  resettingCircuitId,
   nodeCheckProfiles
 }) {
   const theme = useTheme();
@@ -120,12 +124,17 @@ export default function AirportMobileList({
 
   /**
    * 计算顶部状态条颜色
-   * 优先级：禁用(灰色) > 用量警告(红色) > 过期警告(红色) > 启用(绿色)
+   * 优先级：禁用(灰色) > 已熔断(红色) > 用量警告(红色) > 过期警告(红色) > 启用(绿色)
    */
   const getStatusAccent = (airport) => {
     // 禁用状态
     if (!airport.enabled) {
       return theme.palette.text.secondary;
+    }
+
+    // 熔断状态最高警示优先级（绝不在全节点不可用时亮绿条）
+    if (airport.circuitBroken) {
+      return theme.palette.error.main;
     }
 
     // 检查用量警告（使用率 >= 85%）
@@ -178,7 +187,13 @@ export default function AirportMobileList({
               key={airport.id}
               sx={{
                 borderRadius: 3,
-                border: `1px solid ${isSelected ? withAlpha(palette.primary.main, isDark ? 0.42 : 0.24) : panelBorder}`,
+                border: `1px solid ${
+                  isSelected
+                    ? withAlpha(palette.primary.main, isDark ? 0.42 : 0.24)
+                    : airport.circuitBroken
+                      ? withAlpha(palette.error.main, isDark ? 0.46 : 0.34)
+                      : panelBorder
+                }`,
                 boxShadow: isDark
                   ? `0 4px 12px ${alpha(theme.palette.common.black, 0.24)}`
                   : `0 4px 12px ${alpha(theme.palette.primary.main, isSelected ? 0.14 : 0.08)}`,
@@ -226,6 +241,7 @@ export default function AirportMobileList({
                         size="small"
                         sx={getStatusChipSx(airport.enabled)}
                       />
+                      <AirportCircuitBadge airport={airport} />
                       {airport.group && (
                         <Chip
                           label={airport.group}
@@ -282,6 +298,13 @@ export default function AirportMobileList({
                     }}
                   />
                 </Box>
+
+                <AirportCircuitBanner
+                  airport={airport}
+                  onResetCircuit={onResetCircuit}
+                  resetting={resettingCircuitId === airport.id}
+                  sx={{ mb: 2 }}
+                />
 
                 <Box
                   sx={{
@@ -616,6 +639,22 @@ export default function AirportMobileList({
           </ListItemIcon>
           <ListItemText>{t('airports.list.actions.quickCheck')}</ListItemText>
         </MenuItem>
+        {(() => {
+          const menuAirport = airports.find((item) => item.id === menuAirportId);
+          if (!menuAirport?.circuitBroken || !onResetCircuit) return null;
+          return (
+            <MenuItem
+              onClick={() => handleMenuAction(onResetCircuit, menuAirport)}
+              disabled={resettingCircuitId === menuAirport.id}
+              sx={{ color: 'error.main' }}
+            >
+              <ListItemIcon>
+                <BoltIcon fontSize="small" color="error" />
+              </ListItemIcon>
+              <ListItemText>{t('airports.circuit.resetButton')}</ListItemText>
+            </MenuItem>
+          );
+        })()}
         <MenuItem
           onClick={() => {
             const airport = airports.find((item) => item.id === menuAirportId);
@@ -666,10 +705,13 @@ AirportMobileList.propTypes = {
   onOpenNodes: PropTypes.func.isRequired,
   onQuickCheck: PropTypes.func.isRequired,
   onRefreshUsage: PropTypes.func,
+  onResetCircuit: PropTypes.func,
+  resettingCircuitId: PropTypes.number,
   nodeCheckProfiles: PropTypes.array
 };
 
 AirportMobileList.defaultProps = {
   selectedIds: [],
+  resettingCircuitId: null,
   nodeCheckProfiles: []
 };

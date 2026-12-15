@@ -1,4 +1,5 @@
 const REGIONAL_INDICATOR_OFFSET = 0x1f1e6 - 65;
+const ASCII_TWO_LETTER_PATTERN = /^[a-zA-Z]{2}$/;
 const COUNTRY_CODE_PATTERN = /^[A-Z]{2}$/;
 
 export const COUNTRY_FALLBACK_EMOJI = String.fromCodePoint(0x1f310);
@@ -8,10 +9,14 @@ const UNKNOWN_COUNTRY_VALUES = new Set(['UNKNOWN', 'UNKNOWN COUNTRY', '未知', 
 export const normalizeCountryCode = (value) => {
   if (typeof value !== 'string') return '';
 
-  const code = value.trim().toUpperCase();
-  if (!code || UNKNOWN_COUNTRY_VALUES.has(code)) return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
 
-  return code;
+  const upper = trimmed.toUpperCase();
+  if (UNKNOWN_COUNTRY_VALUES.has(upper)) return '';
+
+  // 仅对 2 位英文字母国家码统一转大写，保留中文名等其他文本原样
+  return ASCII_TWO_LETTER_PATTERN.test(trimmed) ? upper : trimmed;
 };
 
 export const isoToFlag = (isoCode, fallback = '') => {

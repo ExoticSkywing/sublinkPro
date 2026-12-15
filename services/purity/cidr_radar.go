@@ -24,7 +24,7 @@ const (
 	cidrFetchPerSourceTimeout         = 10 * time.Second
 	cidrRefreshInterval               = 24 * time.Hour
 	cidrMaxResponseBytes              = 8 * 1024 * 1024 // 单表上限 8MB，防止异常大文件撑爆内存
-	routedIPv4Baseline        float64 = 3.0e9
+	routedIPv4Baseline        float64 = 1.45e9
 )
 
 type cidrListKind string
@@ -385,7 +385,8 @@ func (r *CIDRRadar) LookupIP(ipStr string) *models.PurityCIDRInput {
 
 	for _, list := range r.lists {
 		hit := containsIPv4(list.ranges, val)
-		if hit {
+		// report.CIDRHits 仅记录真正的威胁/代理/Tor/VPN 列表，严禁将 X4BNet Datacenter 机房网段分类表塞入黑名单命中！
+		if hit && list.def.Kind != cidrKindDatacenter {
 			out.Hits = append(out.Hits, list.def.Name)
 		}
 		switch list.def.Kind {

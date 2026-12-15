@@ -8,6 +8,7 @@ import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Checkbox from '@mui/material/Checkbox';
 import Chip from '@mui/material/Chip';
+import CircularProgress from '@mui/material/CircularProgress';
 import IconButton from '@mui/material/IconButton';
 import Snackbar from '@mui/material/Snackbar';
 import Stack from '@mui/material/Stack';
@@ -23,6 +24,7 @@ import LinearProgress from '@mui/material/LinearProgress';
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 
 // icons
+import BoltIcon from '@mui/icons-material/Bolt';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import DeleteIcon from '@mui/icons-material/Delete';
 import EditIcon from '@mui/icons-material/Edit';
@@ -41,6 +43,7 @@ import { withAlpha } from 'utils/colorUtils';
 import AirportNodeStatsCard from './AirportNodeStatsCard';
 import AirportLogo from './AirportLogo';
 import AirportFilterReportSummary from './AirportFilterReportSummary';
+import { AirportCircuitBadge } from './AirportCircuitStatus';
 
 /**
  * 机场列表视图组件（桌面端表格模式）
@@ -55,6 +58,8 @@ export default function AirportListView({
   onOpenNodes,
   onQuickCheck,
   onRefreshUsage,
+  onResetCircuit,
+  resettingCircuitId,
   nodeCheckProfiles
 }) {
   const theme = useTheme();
@@ -114,12 +119,20 @@ export default function AirportListView({
     }
   };
 
-  const getTableRowSx = (selected = false) => ({
-    bgcolor: selected ? withAlpha(palette.primary.main, isDark ? 0.16 : 0.08) : 'transparent',
+  const getTableRowSx = (selected = false, circuitBroken = false) => ({
+    bgcolor: selected
+      ? withAlpha(palette.primary.main, isDark ? 0.16 : 0.08)
+      : circuitBroken
+        ? withAlpha(palette.error.main, isDark ? 0.09 : 0.04)
+        : 'transparent',
     cursor: 'pointer',
     transition: 'background-color 0.2s ease',
     '&:hover': {
-      bgcolor: withAlpha(palette.primary.main, selected ? (isDark ? 0.2 : 0.12) : isDark ? 0.08 : 0.04)
+      bgcolor: selected
+        ? withAlpha(palette.primary.main, isDark ? 0.2 : 0.12)
+        : circuitBroken
+          ? withAlpha(palette.error.main, isDark ? 0.14 : 0.07)
+          : withAlpha(palette.primary.main, isDark ? 0.08 : 0.04)
     },
     '& td, & .MuiTableCell-root': {
       py: 0.85,
@@ -390,7 +403,7 @@ export default function AirportListView({
               const isSelected = selectedIds.includes(airport.id);
 
               return (
-                <TableRow key={airport.id} sx={getTableRowSx(isSelected)}>
+                <TableRow key={airport.id} sx={getTableRowSx(isSelected, Boolean(airport.circuitBroken))}>
                   <TableCell align="center">
                     <Checkbox checked={isSelected} onChange={() => onToggleSelect(airport.id)} size="small" />
                   </TableCell>
@@ -426,12 +439,15 @@ export default function AirportListView({
 
                   {/* 状态 */}
                   <TableCell align="center">
-                    <Chip
-                      label={airport.enabled ? t('common.enabled') : t('common.disabled')}
-                      variant="filled"
-                      size="small"
-                      sx={getStatusChipSx(airport.enabled)}
-                    />
+                    <Stack spacing={0.4} alignItems="center">
+                      <Chip
+                        label={airport.enabled ? t('common.enabled') : t('common.disabled')}
+                        variant="filled"
+                        size="small"
+                        sx={getStatusChipSx(airport.enabled)}
+                      />
+                      <AirportCircuitBadge airport={airport} compact />
+                    </Stack>
                   </TableCell>
 
                   {/* 节点数 */}
@@ -609,6 +625,31 @@ export default function AirportListView({
                         )}
                       </Stack>
                       <Stack direction="row" spacing={0.4} justifyContent="center" useFlexGap>
+                        {airport.circuitBroken && onResetCircuit && (
+                          <Tooltip title={t('airports.circuit.resetTooltip')} arrow>
+                            <span>
+                              <IconButton
+                                size="small"
+                                aria-label={t('airports.circuit.resetButton')}
+                                disabled={resettingCircuitId === airport.id}
+                                onClick={() => onResetCircuit(airport)}
+                                sx={{
+                                  width: 28,
+                                  height: 28,
+                                  bgcolor: alpha(theme.palette.error.main, 0.12),
+                                  color: theme.palette.error.main,
+                                  '&:hover': { bgcolor: alpha(theme.palette.error.main, 0.22) }
+                                }}
+                              >
+                                {resettingCircuitId === airport.id ? (
+                                  <CircularProgress size={13} color="inherit" />
+                                ) : (
+                                  <BoltIcon sx={{ fontSize: 15 }} />
+                                )}
+                              </IconButton>
+                            </span>
+                          </Tooltip>
+                        )}
                         <Tooltip title={t('airports.list.actions.copySubscription')} arrow>
                           <IconButton
                             size="small"
@@ -692,10 +733,13 @@ AirportListView.propTypes = {
   onOpenNodes: PropTypes.func.isRequired,
   onQuickCheck: PropTypes.func.isRequired,
   onRefreshUsage: PropTypes.func,
+  onResetCircuit: PropTypes.func,
+  resettingCircuitId: PropTypes.number,
   nodeCheckProfiles: PropTypes.array
 };
 
 AirportListView.defaultProps = {
   selectedIds: [],
+  resettingCircuitId: null,
   nodeCheckProfiles: []
 };

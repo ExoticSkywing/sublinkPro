@@ -395,6 +395,35 @@ func interpKnots(knots [][2]float64, x float64) float64 {
 	return knots[len(knots)-1][1]
 }
 
+// isScamalyticsServerOnlyClean 判断 Scamalytics 是否仅为纯机房基线分（5 项黑名单全 false、除 Server 外其余匿名/代理/VPN/Tor/Bot 全 false、无住宅代理分且原始分 <= 50）。
+func isScamalyticsServerOnlyClean(scam *ScamalyticsDetail) bool {
+	if scam == nil || scam.Score > 50 {
+		return false
+	}
+	if scam.ResidentialProxyScore != nil && *scam.ResidentialProxyScore > 0 {
+		return false
+	}
+	for _, hit := range scam.Blacklists {
+		if hit {
+			return false
+		}
+	}
+	for k, hit := range scam.Proxies {
+		if !hit {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(k), "Server") {
+			return false
+		}
+	}
+	return true
+}
+
+func isNonThreatCIDRLabel(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return strings.Contains(lower, "datacenter") || strings.Contains(name, "机房")
+}
+
 // calibrateProviderRisk 将各厂商原始风险分折算到统一处置刻度（0-25放行 / 25-50人机验证 / 50-75加强验证 / 75-100拒绝）。
 func calibrateProviderRisk(id string, raw int) float64 {
 	v := clampFloat(float64(raw), 0, 100)
@@ -945,6 +974,18 @@ func FusePurityReport(input PurityInput) PurityReport {
 		if obs.RiskScore != nil {
 			raw := clampPurityScore(*obs.RiskScore)
 			cal := calibrateProviderRisk(obs.ID, raw)
+			// 消除纯机房静态身份基线分在 fraud_risk 中的重复扣分
+			if obs.ID == "proxycheck" && report.ProxyCheck != nil &&
+				!report.ProxyCheck.IsProxy &&
+				strings.EqualFold(report.ProxyCheck.Type, "Hosting") &&
+				report.ProxyCheck.Risk <= 35 {
+				if cal > 14.0 {
+					cal = 14.0
+				}
+			}
+			if obs.ID == "scamalytics" && isScamalyticsServerOnlyClean(report.Scamalytics) {
+				cal = round1(float64(report.Scamalytics.Score) * 0.45)
+			}
 			riskEntries = append(riskEntries, riskEntry{
 				id:  obs.ID,
 				by:  label,
@@ -1017,7 +1058,12 @@ func FusePurityReport(input PurityInput) PurityReport {
 	)
 	if input.CIDR != nil {
 		if len(input.CIDR.Hits) > 0 {
-			report.CIDRHits = append(report.CIDRHits, input.CIDR.Hits...)
+			for _, h := range input.CIDR.Hits {
+				if isNonThreatCIDRLabel(h) {
+					continue
+				}
+				report.CIDRHits = append(report.CIDRHits, h)
+			}
 			sort.Strings(report.CIDRHits)
 		}
 		cidrThreatHits = input.CIDR.ThreatListHits
@@ -1290,6 +1336,9 @@ func FusePurityReport(input PurityInput) PurityReport {
 			// 非纯净家宽且 Scamalytics 住宅代理分 >= 50，计入明确住宅代理信号票
 			recordVote(&proxyVote, boolPtr(true), 0.85, false, "Scamalytics ResProxy")
 			hasResProxySignal = true
+			if rps >= 75 {
+				isAnonOrPublicProxy = true
+			}
 		}
 		for i := range riskEntries {
 			if riskEntries[i].id != "scamalytics" {
@@ -1327,8 +1376,8 @@ func FusePurityReport(input PurityInput) PurityReport {
 			report.ProxyVotes = PurityVoteSummary{Hit: proxyVote.hit, Total: proxyVote.total}
 		}
 	}
-	// 当仅 L1 IPPure 存在，或处于纯净家宽校准时，将真实 IPPure 分数加入风险融合
-	if report.IPPure != nil && (len(riskEntries) == 0 || cleanResidentialCalib || report.IPPure.FraudScore >= 40) {
+	// 当仅 L1 IPPure 存在、处于纯净家宽校准或分数 >= 25 时，将真实 IPPure 分数加入风险融合
+	if report.IPPure != nil && (len(riskEntries) == 0 || cleanResidentialCalib || report.IPPure.FraudScore >= 25) {
 		w := 0.8
 		if cleanResidentialCalib {
 			for i := range riskEntries {
@@ -1342,11 +1391,15 @@ func FusePurityReport(input PurityInput) PurityReport {
 			}
 			w = 1.2
 		}
+		ipPureCal := float64(report.IPPure.FraudScore)
+		if !isBroadcast && report.ProxyVotes.Hit == 0 && report.IPPure.FraudScore <= 40 {
+			ipPureCal = round1(float64(report.IPPure.FraudScore) * 0.65)
+		}
 		riskEntries = append(riskEntries, riskEntry{
 			id:  "ippure",
 			by:  "IPPure",
 			raw: report.IPPure.FraudScore,
-			cal: float64(report.IPPure.FraudScore),
+			cal: ipPureCal,
 			w:   w,
 		})
 	}
@@ -1416,19 +1469,19 @@ func FusePurityReport(input PurityInput) PurityReport {
 		})
 	}
 
-	// 2.1 网络类型与机房画像（上限 28）
+	// 2.1 网络类型与机房画像（对齐 egress-observatory 真实机房权重，封顶 15）
 	if isDatacenter {
 		dcPts := 0.0
-		detailParts := make([]string, 0, 2)
+		detailParts := make([]string, 0, 3)
 		if hostingVote.hit > 0 {
-			dcPts = 20.0 * hostingE
+			dcPts = 14.0 * hostingE
 			detailParts = append(detailParts, fmt.Sprintf("%d/%d 源判机房", hostingVote.hit, hostingVote.total))
 		} else {
-			dcPts = 18.0
+			dcPts = 12.0
 		}
 		if isHostingASN {
-			if hostingVote.hit > 0 {
-				dcPts += 6.0
+			if hostingE < 0.8 {
+				dcPts += 2.0
 			}
 			if asnCode != "" {
 				detailParts = append(detailParts, fmt.Sprintf("已知机房 ASN %s", asnCode))
@@ -1439,7 +1492,7 @@ func FusePurityReport(input PurityInput) PurityReport {
 		if x4bDatacenterHit {
 			detailParts = append(detailParts, "X4BNet 机房段")
 		}
-		addPenalty(&penNetwork, "hosting", math.Min(26.0, dcPts), strings.Join(detailParts, " · "))
+		addPenalty(&penNetwork, "hosting", math.Min(15.0, dcPts), strings.Join(detailParts, " · "))
 	} else if hostingVote.hit > 0 {
 		// 少数派机房误报（如真家宽 ISP 仅 1 弱源标记）：按比例轻扣且由知名运营商 ASN 缓冲 20%，不触发机房硬封顶
 		pts := 12.0 * hostingE
@@ -1485,8 +1538,8 @@ func FusePurityReport(input PurityInput) PurityReport {
 	// 2.3 滥用、欺诈分与黑名单（上限 55）
 	if hasRisk && blendedRisk > 0 {
 		overlap := math.Max(anonE, math.Max(torE, 0.5*hostingE))
-		riskK := 1.0 - 0.30*overlap
-		riskPts := 50.0 * riskCostCurve(blendedRisk) * riskK
+		riskK := 1.0 - 0.40*overlap
+		riskPts := 30.0 * riskCostCurve(blendedRisk) * riskK
 		detail := fmt.Sprintf("综合折算分 %d（%d 源融合）", rawRiskScore, len(riskEntries))
 		addPenalty(&penAbuse, "fraud_risk", riskPts, detail)
 	}
@@ -1530,18 +1583,26 @@ func FusePurityReport(input PurityInput) PurityReport {
 		}
 	}
 
-	// 2.4 邻居与 ASN 滥用密度（上限 25）
+	// 2.4 邻居与 ASN 滥用密度（上限 25；对齐原版 3/6/9/12 档位，并对干净 /24 + 零黑名单 + 零代理子网启用 0.35 公平缓冲上限 4 分）
 	if asnAbuseMult >= 2.0 {
-		pts := 4.0
+		pts := 3.0
 		switch {
 		case asnAbuseMult >= 50:
-			pts = 15.0
+			pts = 12.0
 		case asnAbuseMult >= 15:
-			pts = 11.0
+			pts = 9.0
 		case asnAbuseMult >= 5:
-			pts = 7.0
+			pts = 6.0
+		}
+		buffered := false
+		if cidrCleanNeigh && blacklistHits == 0 && anonE == 0 {
+			pts = math.Min(4.0, pts*0.35)
+			buffered = true
 		}
 		detail := fmt.Sprintf("全网平均 %.1fx（%.1f / 万 IP）", asnAbuseMult, asnAbusePer10k)
+		if buffered {
+			detail += " · 干净 /24 缓冲"
+		}
 		if asnCode != "" {
 			detail = fmt.Sprintf("%s · %s", asnCode, detail)
 		}
@@ -1596,11 +1657,20 @@ func FusePurityReport(input PurityInput) PurityReport {
 			addBonus("clean_asn", 2.0, "知名正规运营商接入网络")
 		}
 	}
-	if rirNative && !isDatacenter {
+	if rirNative && geoSupport >= 0.90 {
 		addBonus("native_rir", 2.0, fmt.Sprintf("RIR 注册国与多库定位一致 (%s)", primaryCountry))
 	}
 
-	// ---------- 3. 合成 cleanScore 与 risk score（严格遵守机房封顶与高危托底） ----------
+	// 置信度有效源计数（同步参与原生高纯机房精细门禁判定）
+	totalActiveSources := len(report.Sources)
+	if hasCIDR {
+		totalActiveSources++
+	}
+	if hasDNSBL {
+		totalActiveSources++
+	}
+
+	// ---------- 3. 合成 cleanScore 与 risk score（精细机房门禁 + 高危托底） ----------
 	totalPenalty := math.Min(50.0, penAnon) +
 		math.Min(55.0, penAbuse) +
 		math.Min(25.0, penNeighbours) +
@@ -1609,8 +1679,18 @@ func FusePurityReport(input PurityInput) PurityReport {
 	cappedBonus := math.Min(bonusCap, totalBonus)
 
 	cleanScore := clampPurityScore(int(math.Round(baseCleanScore + cappedBonus - totalPenalty)))
-	// 机房 IP 严禁超过 66 纯净分（即 risk score >= 34，绝不进入 Clash <30 高纯组）
-	if isDatacenter && cleanScore > 66 {
+	// 分层精细门禁：广播机房、有任何代理票/黑名单、定位分歧或信源不足的机房严格封顶 <= 66（score >= 34）；
+	// 同时满足 100% RIR 原生定位一致 + 0 代理票 + 0 黑名单 + >=8 源高置信验证的极净独享原生机房允许突破 66（可达 B 良好 / <30 原生 A 档）
+	cleanNativeDatacenter := isDatacenter &&
+		isNative &&
+		!isBroadcast &&
+		geoSupport >= 0.90 &&
+		report.ProxyVotes.Hit == 0 &&
+		blacklistHits == 0 &&
+		!isTor &&
+		!isAnonOrPublicProxy &&
+		totalActiveSources >= 8
+	if isDatacenter && !cleanNativeDatacenter && cleanScore > 66 {
 		cleanScore = 66
 	}
 	// 当仅有一个 L1 IPPure 源时（如初测或迁移回填），避免 92 基准把低分/中分拉偏，与 L1 分数平滑对齐
@@ -1654,15 +1734,16 @@ func FusePurityReport(input PurityInput) PurityReport {
 	score = clampPurityScore(score)
 	cleanScore = clampPurityScore(100 - score)
 
-	// 互斥五档判定（机房严禁入 S / A 档！）
+	// 互斥五档判定（机房严禁入 S 档；仅极净高置信原生机房且 score < 30 允许入 A 档）
 	tier := PurityTierD
 	switch {
 	case score >= 75 || blacklistHits >= 1 || compromisedServer || isTor:
 		tier = PurityTierD
 	case !isDatacenter && isResidential && !isBroadcast && blacklistHits == 0 && !isTor && !isAnonOrPublicProxy && score <= 15:
 		tier = PurityTierS
-	case !isDatacenter && blacklistHits == 0 && !isTor && !isAnonOrPublicProxy &&
-		((isResidential && score <= 30) || (!isResidential && !isBroadcast && score < 30)):
+	case blacklistHits == 0 && !isTor && !isAnonOrPublicProxy &&
+		((!isDatacenter && ((isResidential && score <= 30) || (!isResidential && !isBroadcast && score < 30))) ||
+			(cleanNativeDatacenter && score < 30)):
 		tier = PurityTierA
 	case blacklistHits == 0 && !isTor && !isAnonOrPublicProxy && score <= 48:
 		tier = PurityTierB
@@ -1675,13 +1756,6 @@ func FusePurityReport(input PurityInput) PurityReport {
 	egressGrade, verdict := egressGradeAndVerdict(cleanScore)
 
 	// 置信度计算
-	totalActiveSources := len(report.Sources)
-	if hasCIDR {
-		totalActiveSources++
-	}
-	if hasDNSBL {
-		totalActiveSources++
-	}
 	anonVotes := combinedProxyTotal
 	if hostingVote.total > anonVotes {
 		anonVotes = hostingVote.total

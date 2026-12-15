@@ -38,6 +38,7 @@ import { formatDateTime, formatBytes, formatExpireTime, getUsageColor, getAirpor
 import AirportNodeStatsCard from './AirportNodeStatsCard';
 import AirportLogo from './AirportLogo';
 import AirportFilterReportSummary from './AirportFilterReportSummary';
+import { AirportCircuitBadge, AirportCircuitBanner } from './AirportCircuitStatus';
 
 /**
  * 机场列表卡片网格组件（桌面端）
@@ -52,6 +53,8 @@ export default function AirportTable({
   onOpenNodes,
   onQuickCheck,
   onRefreshUsage,
+  onResetCircuit,
+  resettingCircuitId,
   nodeCheckProfiles
 }) {
   const theme = useTheme();
@@ -124,12 +127,17 @@ export default function AirportTable({
 
   /**
    * 计算顶部状态条颜色
-   * 优先级：禁用(灰色) > 用量警告(红色) > 过期警告(红色) > 启用(绿色)
+   * 优先级：禁用(灰色) > 已熔断(红色) > 用量警告(红色) > 过期警告(红色) > 启用(绿色)
    */
   const getStatusAccent = (airport) => {
     // 禁用状态
     if (!airport.enabled) {
       return theme.palette.text.secondary;
+    }
+
+    // 熔断状态最高警示优先级（绝不在全节点不可用时亮绿条）
+    if (airport.circuitBroken) {
+      return theme.palette.error.main;
     }
 
     // 检查用量警告（使用率 >= 85%）
@@ -392,7 +400,13 @@ export default function AirportTable({
                 display: 'flex',
                 flexDirection: 'column',
                 borderRadius: 3,
-                border: `1px solid ${isSelected ? alpha(theme.palette.primary.main, 0.4) : alpha(theme.palette.divider, 0.12)}`,
+                border: `1px solid ${
+                  isSelected
+                    ? alpha(theme.palette.primary.main, 0.4)
+                    : airport.circuitBroken
+                      ? alpha(theme.palette.error.main, isDark ? 0.45 : 0.34)
+                      : alpha(theme.palette.divider, 0.12)
+                }`,
                 boxShadow: isDark
                   ? `0 2px 8px ${alpha(theme.palette.common.black, isSelected ? 0.28 : 0.22)}`
                   : `0 2px 8px ${alpha(theme.palette.primary.main, isSelected ? 0.16 : 0.06)}`,
@@ -445,6 +459,7 @@ export default function AirportTable({
                         size="small"
                         sx={getStatusChipSx(airport.enabled)}
                       />
+                      <AirportCircuitBadge airport={airport} />
                       {airport.group && (
                         <Chip label={airport.group} variant="outlined" size="small" sx={{ height: 18, fontSize: '0.66rem' }} />
                       )}
@@ -469,6 +484,13 @@ export default function AirportTable({
                     sx={{ height: 20, fontSize: '0.68rem' }}
                   />
                 </Stack>
+
+                <AirportCircuitBanner
+                  airport={airport}
+                  onResetCircuit={onResetCircuit}
+                  resetting={resettingCircuitId === airport.id}
+                  sx={{ mb: 1.25 }}
+                />
 
                 <AirportFilterReportSummary airport={airport} sx={{ mb: 1.25 }} />
 
@@ -753,10 +775,13 @@ AirportTable.propTypes = {
   onOpenNodes: PropTypes.func.isRequired,
   onQuickCheck: PropTypes.func.isRequired,
   onRefreshUsage: PropTypes.func,
+  onResetCircuit: PropTypes.func,
+  resettingCircuitId: PropTypes.number,
   nodeCheckProfiles: PropTypes.array
 };
 
 AirportTable.defaultProps = {
   selectedIds: [],
+  resettingCircuitId: null,
   nodeCheckProfiles: []
 };

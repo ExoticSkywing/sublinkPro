@@ -1236,7 +1236,7 @@ func TestPurityObservatoryAndSettingsEndpoints(t *testing.T) {
 	if obsPayload.IP != "167.114.20.81" || obsPayload.MatchedNodeCount != 2 {
 		t.Fatalf("unexpected observatory response: ip=%q matched=%d", obsPayload.IP, obsPayload.MatchedNodeCount)
 	}
-	if obsPayload.Report.Version != 2 || obsPayload.Report.Score < 45 || obsPayload.Report.Tier == models.PurityTierA || obsPayload.Report.Tier == models.PurityTierS {
+	if obsPayload.Report.Version != 2 || obsPayload.Report.Score < 34 || obsPayload.Report.Tier == models.PurityTierA || obsPayload.Report.Tier == models.PurityTierS {
 		t.Fatalf("unexpected OVH observatory report: score=%d tier=%q version=%d", obsPayload.Report.Score, obsPayload.Report.Tier, obsPayload.Report.Version)
 	}
 

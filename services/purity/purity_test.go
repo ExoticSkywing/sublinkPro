@@ -300,15 +300,15 @@ func TestFusePurityReportFiveTierBoundaries(t *testing.T) {
 	t.Run("C tier common datacenter and confirmed public proxy floor >= 60", func(t *testing.T) {
 		dc := FusePurityReport(PurityInput{
 			HasIPPure:     true,
-			IPPure:        IPPureDetail{FraudScore: 55, IsResidential: false, IsBroadcast: false},
+			IPPure:        IPPureDetail{FraudScore: 72, IsResidential: false, IsBroadcast: false},
 			HasIPQuery:    true,
-			IPQuery:       IPQueryDetail{RiskScore: 58, IsDatacenter: true},
+			IPQuery:       IPQueryDetail{RiskScore: 68, IsDatacenter: true, IsVPN: true},
 			HasProxyCheck: true,
-			ProxyCheck:    ProxyCheckDetail{Risk: 52, IsProxy: false, Type: "Hosting"},
+			ProxyCheck:    ProxyCheckDetail{Risk: 66, IsProxy: true, Type: "Hosting"},
 			CheckedAt:     now,
 		})
-		if dc.Tier != models.PurityTierC || dc.Score < 51 || dc.Score > 74 {
-			t.Fatalf("expected C tier (51..74) for common datacenter, got tier=%s score=%d", dc.Tier, dc.Score)
+		if dc.Tier != models.PurityTierC || dc.Score < 49 || dc.Score > 74 {
+			t.Fatalf("expected C tier (49..74) for noisy proxy datacenter, got tier=%s score=%d", dc.Tier, dc.Score)
 		}
 
 		pub := FusePurityReport(PurityInput{

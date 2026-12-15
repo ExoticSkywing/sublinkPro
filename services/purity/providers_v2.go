@@ -14,7 +14,10 @@ import (
 	"sublink/models"
 	"sublink/utils"
 	"sync"
+	"syscall"
 	"time"
+
+	"github.com/metacubex/mihomo/constant"
 )
 
 const (
@@ -404,6 +407,11 @@ func (c *Client) doV2JSON(ctx context.Context, client *http.Client, endpoint str
 // FetchV2Observations 并发拉取所有免 Key 公开源 + 已配置的可选 API Key 源。
 // 每个源独立 3.5s 超时，失败/未配置 Key 标记为 skipped 绝不投阴性票。
 func (c *Client) FetchV2Observations(ctx context.Context, ip string, force bool) []models.PurityProviderObservation {
+	return c.FetchV2ObservationsWithProxy(ctx, ip, force, nil)
+}
+
+// FetchV2ObservationsWithProxy 并发拉取所有免 Key 公开源 + 已配置的可选 API Key 源，并在支持代理回退的源（如 ipapi.is）遇直连拒绝时经 proxyAdapter 回退。
+func (c *Client) FetchV2ObservationsWithProxy(ctx context.Context, ip string, force bool, proxyAdapter constant.Proxy) []models.PurityProviderObservation {
 	if !c.allowV2External() {
 		return nil
 	}
@@ -425,7 +433,9 @@ func (c *Client) FetchV2Observations(ctx context.Context, ip string, force bool)
 	}
 
 	fetchers := []fetcher{
-		{id: "ipapiis", label: "ipapi.is", run: func() (models.PurityProviderObservation, error) { return c.fetchIPApiIs(ctx, httpClient, ip) }},
+		{id: "ipapiis", label: "ipapi.is", run: func() (models.PurityProviderObservation, error) {
+			return c.fetchIPApiIs(ctx, httpClient, ip, proxyAdapter)
+		}},
 		{id: "blackbox", label: "Blackbox v3", run: func() (models.PurityProviderObservation, error) { return c.fetchBlackboxV3(ctx, httpClient, ip) }},
 		{id: "iplocate", label: "IPLocate", run: func() (models.PurityProviderObservation, error) { return c.fetchIPLocate(ctx, httpClient, ip) }},
 		{id: "ipapi", label: "ip-api.com", run: func() (models.PurityProviderObservation, error) { return c.fetchIPAPI(ctx, httpClient, ip) }},
@@ -572,7 +582,7 @@ func TestPurityProviderKey(ctx context.Context, providerID string, rawKey string
 				ID:      "proxycheck",
 				Label:   "ProxyCheck.io",
 				Status:  "ok",
-				Country: pc.Country,
+				Country: strings.ToUpper(strings.TrimSpace(pc.Country)),
 				Org:     pc.Provider,
 				Note:    fmt.Sprintf("type=%s risk=%d", pc.Type, pc.Risk),
 			}
@@ -610,9 +620,31 @@ func TestPurityProviderKey(ctx context.Context, providerID string, rawKey string
 
 // ---------- 各免费零 Key 源适配器 ----------
 
-func (c *Client) fetchIPApiIs(ctx context.Context, client *http.Client, ip string) (models.PurityProviderObservation, error) {
+func isConnectionRefusedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "connection refused")
+}
+
+func (c *Client) fetchIPApiIs(ctx context.Context, client *http.Client, ip string, proxyAdapters ...constant.Proxy) (models.PurityProviderObservation, error) {
 	endpoint := fmt.Sprintf("https://api.ipapi.is/?q=%s", url.QueryEscape(ip))
 	body, _, err := c.doV2JSON(ctx, client, endpoint, nil)
+	if err != nil && isConnectionRefusedError(err) {
+		var proxyAdapter constant.Proxy
+		if len(proxyAdapters) > 0 {
+			proxyAdapter = proxyAdapters[0]
+		}
+		if proxyAdapter != nil {
+			if proxyClient, cleanup, pErr := c.newHTTPClient(proxyAdapter, v2PerSourceTimeout); pErr == nil {
+				defer cleanup()
+				body, _, err = c.doV2JSON(ctx, proxyClient, endpoint, nil)
+			}
+		}
+	}
 	if err != nil {
 		return models.PurityProviderObservation{}, err
 	}

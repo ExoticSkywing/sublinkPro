@@ -252,3 +252,54 @@ func TestAirportPriorityListAndUpdate(t *testing.T) {
 	requestOK(updateAndWait, http.MethodPut, path, update, param)
 	assertSavedAirport(0)
 }
+
+func TestAirportCircuitResetAndFilterAPI(t *testing.T) {
+	setupAirportAPITestDB(t)
+	if err := models.InitNodeCache(); err != nil {
+		t.Fatalf("init node cache: %v", err)
+	}
+
+	healthy := &models.Airport{Name: "Healthy-AP", URL: "https://example.com/healthy", CronExpr: "0 */12 * * *", Enabled: true}
+	broken := &models.Airport{Name: "Broken-AP", URL: "https://example.com/broken", CronExpr: "0 */12 * * *", Enabled: true}
+	if err := healthy.Add(); err != nil {
+		t.Fatalf("add healthy airport: %v", err)
+	}
+	if err := broken.Add(); err != nil {
+		t.Fatalf("add broken airport: %v", err)
+	}
+	if err := models.TripAirportCircuitOnPullError(broken.ID, "HTTP 502 Bad Gateway"); err != nil {
+		t.Fatalf("trip circuit: %v", err)
+	}
+
+	// GET /api/v1/airports?circuitBroken=true 仅返回熔断机场
+	listRec := performAirportJSONRequest(t, AirportList, http.MethodGet, "/api/v1/airports?circuitBroken=true", nil)
+	listResp := decodeAirportAPIResponse(t, listRec)
+	if listRec.Code != http.StatusOK || listResp.Code != 200 {
+		t.Fatalf("AirportList circuitBroken=true failed: HTTP %d code=%d msg=%s", listRec.Code, listResp.Code, listResp.Msg)
+	}
+	var brokenItems []AirportWithStats
+	if err := json.Unmarshal(listResp.Data, &brokenItems); err != nil {
+		t.Fatalf("unmarshal brokenItems: %v", err)
+	}
+	if len(brokenItems) != 1 || brokenItems[0].ID != broken.ID || !brokenItems[0].CircuitBroken || brokenItems[0].LastPullStatus != "error" {
+		t.Fatalf("unexpected brokenItems: %+v", brokenItems)
+	}
+
+	// POST /api/v1/airports/:id/circuit-reset 手动解除熔断并返回最新 AirportWithStats
+	idStr := strconv.Itoa(broken.ID)
+	resetRec := performAirportJSONRequest(t, AirportResetCircuit, http.MethodPost, "/api/v1/airports/"+idStr+"/circuit-reset", nil, gin.Param{Key: "id", Value: idStr})
+	resetResp := decodeAirportAPIResponse(t, resetRec)
+	if resetRec.Code != http.StatusOK || resetResp.Code != 200 {
+		t.Fatalf("AirportResetCircuit failed: HTTP %d code=%d msg=%s", resetRec.Code, resetResp.Code, resetResp.Msg)
+	}
+	var resetData AirportWithStats
+	if err := json.Unmarshal(resetResp.Data, &resetData); err != nil {
+		t.Fatalf("unmarshal resetData: %v", err)
+	}
+	if resetData.ID != broken.ID || resetData.CircuitBroken || resetData.CircuitReason != "" || resetData.CircuitBrokenAt != nil {
+		t.Fatalf("expected cleared circuit state, got %+v", resetData)
+	}
+	if !models.IsAirportDistributable(broken.ID) {
+		t.Fatalf("expected airport to be distributable after manual circuit-reset")
+	}
+}

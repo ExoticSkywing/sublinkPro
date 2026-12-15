@@ -643,7 +643,7 @@ func TestRemoteProbeIncrementalSkipAndDynamicIPChangeRecheck(t *testing.T) {
 			l2QueriedIPs[ip]++
 			l2QueriedMu.Unlock()
 			if ip == "198.51.100.22" {
-				_, _ = fmt.Fprintf(w, `{"status":"ok","%s":{"proxy":"no","type":"Hosting","risk":58,"provider":"CheapDC"}}`, ip)
+				_, _ = fmt.Fprintf(w, `{"status":"ok","%s":{"proxy":"yes","type":"VPN","risk":62,"provider":"CheapDC"}}`, ip)
 			} else {
 				_, _ = fmt.Fprintf(w, `{"status":"ok","%s":{"proxy":"no","type":"Hosting","risk":12,"provider":"DMIT"}}`, ip)
 			}
@@ -653,7 +653,7 @@ func TestRemoteProbeIncrementalSkipAndDynamicIPChangeRecheck(t *testing.T) {
 			l2QueriedIPs[ip]++
 			l2QueriedMu.Unlock()
 			if ip == "198.51.100.22" {
-				_, _ = fmt.Fprintf(w, `{"ip":"%s","isp":{"asn":"AS999","org":"CheapDC","isp":"CheapDC"},"risk":{"risk_score":60,"is_datacenter":true}}`, ip)
+				_, _ = fmt.Fprintf(w, `{"ip":"%s","isp":{"asn":"AS999","org":"CheapDC","isp":"CheapDC"},"risk":{"risk_score":65,"is_datacenter":true,"is_vpn":true}}`, ip)
 			} else {
 				_, _ = fmt.Fprintf(w, `{"ip":"%s","isp":{"asn":"AS36947","org":"DMIT","isp":"DMIT"},"risk":{"risk_score":14,"is_datacenter":true}}`, ip)
 			}
@@ -866,10 +866,10 @@ func TestRemoteProbeForceQualityRecheckBypassesTTLSkip(t *testing.T) {
 	l2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		l2Hits.Add(1)
 		if strings.HasPrefix(r.URL.Path, "/v2/") {
-			_, _ = io.WriteString(w, `{"status":"ok","203.0.113.50":{"proxy":"no","type":"Hosting","risk":62,"provider":"NewDC"}}`)
+			_, _ = io.WriteString(w, `{"status":"ok","203.0.113.50":{"proxy":"yes","type":"VPN","risk":65,"provider":"NewDC"}}`)
 			return
 		}
-		_, _ = io.WriteString(w, `{"ip":"203.0.113.50","isp":{"asn":"AS999","org":"NewDC","isp":"NewDC"},"risk":{"risk_score":65,"is_datacenter":true}}`)
+		_, _ = io.WriteString(w, `{"ip":"203.0.113.50","isp":{"asn":"AS999","org":"NewDC","isp":"NewDC"},"risk":{"risk_score":68,"is_datacenter":true,"is_vpn":true}}`)
 	}))
 	t.Cleanup(l2Srv.Close)
 

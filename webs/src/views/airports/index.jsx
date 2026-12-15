@@ -26,6 +26,7 @@ import Typography from '@mui/material/Typography';
 
 // icons
 import AddIcon from '@mui/icons-material/Add';
+import BoltIcon from '@mui/icons-material/Bolt';
 import CloudSyncIcon from '@mui/icons-material/CloudSync';
 import RefreshIcon from '@mui/icons-material/Refresh';
 import SettingsIcon from '@mui/icons-material/Settings';
@@ -46,7 +47,8 @@ import {
   deleteAirport,
   pullAirport,
   pullAllAirports,
-  refreshAirportUsage
+  refreshAirportUsage,
+  resetAirportCircuit
 } from 'api/airports';
 import { getNodeCheckProfiles } from 'api/nodeCheck';
 import { useTaskProgress } from 'contexts/TaskProgressContext';
@@ -260,6 +262,7 @@ export default function AirportList() {
 
   const [profileSelectOpen, setProfileSelectOpen] = useState(false);
   const [profileSelectNodeIds, setProfileSelectNodeIds] = useState([]);
+  const [resettingCircuitId, setResettingCircuitId] = useState(null);
 
   // 消息提示
   const [snackbar, setSnackbar] = useState({ open: false, message: '', severity: 'success' });
@@ -280,7 +283,9 @@ export default function AirportList() {
       }
       if (searchKeyword) params.keyword = searchKeyword;
       if (searchGroup) params.group = searchGroup;
-      if (searchEnabled !== '') params.enabled = searchEnabled;
+      if (searchEnabled === 'true' || searchEnabled === 'false') {
+        params.enabled = searchEnabled;
+      }
 
       return params;
     },
@@ -291,8 +296,19 @@ export default function AirportList() {
   const fetchAirports = useCallback(async () => {
     setLoading(true);
     try {
-      const response = await getAirports(buildAirportQueryParams({ includePagination: true }));
-      if (response.data?.items) {
+      const isCircuitBrokenFilter = searchEnabled === 'circuit_broken';
+      const response = await getAirports(buildAirportQueryParams({ includePagination: !isCircuitBrokenFilter }));
+      if (isCircuitBrokenFilter) {
+        const allItems = response.data?.items || (Array.isArray(response.data) ? response.data : []);
+        const brokenItems = allItems.filter((item) => Boolean(item.circuitBroken));
+        const startIndex = page * rowsPerPage;
+        const safeStart = startIndex >= brokenItems.length && page > 0 ? 0 : startIndex;
+        if (safeStart !== startIndex) {
+          setPage(0);
+        }
+        setAirports(brokenItems.slice(safeStart, safeStart + rowsPerPage));
+        setTotalItems(brokenItems.length);
+      } else if (response.data?.items) {
         setAirports(response.data.items);
         setTotalItems(response.data.total || 0);
       } else if (Array.isArray(response.data)) {
@@ -305,7 +321,7 @@ export default function AirportList() {
     } finally {
       setLoading(false);
     }
-  }, [buildAirportQueryParams, showMessage, t]);
+  }, [buildAirportQueryParams, page, rowsPerPage, searchEnabled, showMessage, t]);
 
   // 获取分组选项
   const fetchGroupOptions = useCallback(async () => {
@@ -369,8 +385,8 @@ export default function AirportList() {
   // 监听任务完成
   useEffect(() => {
     const handleTaskComplete = (task) => {
-      // 当订阅更新任务完成时，刷新列表以获取最新状态
-      if (task.taskType === 'sub_update') {
+      // 当订阅更新或节点测速任务完成时，刷新列表以获取最新熔断与节点统计状态
+      if (task.taskType === 'sub_update' || task.taskType === 'speed_test') {
         fetchAirports();
       }
     };
@@ -422,7 +438,8 @@ export default function AirportList() {
     setSelectingFiltered(true);
     try {
       const response = await getAirports(buildAirportQueryParams());
-      const items = response.data?.items || (Array.isArray(response.data) ? response.data : []);
+      const rawItems = response.data?.items || (Array.isArray(response.data) ? response.data : []);
+      const items = searchEnabled === 'circuit_broken' ? rawItems.filter((item) => Boolean(item.circuitBroken)) : rawItems;
       const ids = items.map((airport) => airport.id);
       setSelectedAirportIds(ids);
       showMessage(t('airports.page.messages.selectedFiltered', { count: ids.length }));
@@ -696,6 +713,25 @@ export default function AirportList() {
     }
   };
 
+  // 手动解除机场熔断状态
+  const handleResetCircuit = useCallback(
+    async (airport) => {
+      if (!airport?.id) return;
+      setResettingCircuitId(airport.id);
+      try {
+        await resetAirportCircuit(airport.id);
+        showMessage(t('airports.circuit.resetSuccess', { name: airport.name }));
+        fetchAirports();
+      } catch (error) {
+        console.error('解除熔断失败:', error);
+        showMessage(error?.response?.data?.msg || error?.message || t('airports.circuit.resetFailed'), 'error');
+      } finally {
+        setResettingCircuitId(null);
+      }
+    },
+    [fetchAirports, showMessage, t]
+  );
+
   const handleOpenNodeManagement = useCallback(
     (airport) => {
       const source = airport?.name?.trim();
@@ -827,6 +863,8 @@ export default function AirportList() {
   const currentPageIndeterminate = selectedOnCurrentPage > 0 && selectedOnCurrentPage < currentPageIds.length;
   const hasSelection = selectedAirportIds.length > 0;
   const allFilteredSelected = totalItems > 0 && selectedAirportIds.length === totalItems;
+  const circuitBrokenCount =
+    searchEnabled === 'circuit_broken' ? totalItems : airports.filter((airport) => Boolean(airport.circuitBroken)).length;
 
   const selectionToolbarSx = {
     mb: 2,
@@ -977,14 +1015,43 @@ export default function AirportList() {
             renderInput={(params) => <TextField {...params} label={t('airports.page.filters.group')} />}
             sx={{ minWidth: 150 }}
           />
-          <FormControl size="small" sx={{ minWidth: 100 }}>
+          <FormControl size="small" sx={{ minWidth: 112 }}>
             <InputLabel>{t('airports.page.filters.status')}</InputLabel>
-            <Select value={searchEnabled} label={t('airports.page.filters.status')} onChange={(e) => setSearchEnabled(e.target.value)}>
+            <Select
+              value={searchEnabled}
+              label={t('airports.page.filters.status')}
+              onChange={(e) => {
+                setSearchEnabled(e.target.value);
+                setPage(0);
+              }}
+            >
               <MenuItem value="">{t('common.all')}</MenuItem>
               <MenuItem value="true">{t('common.enabled')}</MenuItem>
               <MenuItem value="false">{t('common.disabled')}</MenuItem>
+              <MenuItem value="circuit_broken">{t('airports.circuit.filterOption')}</MenuItem>
             </Select>
           </FormControl>
+          {circuitBrokenCount > 0 && (
+            <Chip
+              size="small"
+              icon={<BoltIcon sx={{ fontSize: '14px !important' }} />}
+              label={t('airports.circuit.protectedSummary', { count: circuitBrokenCount })}
+              clickable
+              onClick={() => {
+                setSearchEnabled((prev) => (prev === 'circuit_broken' ? '' : 'circuit_broken'));
+                setPage(0);
+              }}
+              sx={{
+                height: 28,
+                fontWeight: 700,
+                fontSize: '0.74rem',
+                color: isDark ? '#fca5a5' : palette.error.dark,
+                bgcolor: withAlpha(palette.error.main, searchEnabled === 'circuit_broken' ? (isDark ? 0.28 : 0.16) : isDark ? 0.16 : 0.09),
+                border: `1px solid ${withAlpha(palette.error.main, isDark ? 0.46 : 0.34)}`,
+                '& .MuiChip-icon': { color: 'inherit' }
+              }}
+            />
+          )}
           <Button
             variant="outlined"
             size="small"
@@ -1222,6 +1289,8 @@ export default function AirportList() {
           onOpenNodes={handleOpenNodeManagement}
           onQuickCheck={handleQuickCheck}
           onRefreshUsage={handleRefreshUsage}
+          onResetCircuit={handleResetCircuit}
+          resettingCircuitId={resettingCircuitId}
           nodeCheckProfiles={nodeCheckProfiles}
         />
       ) : viewMode === 'list' ? (
@@ -1235,6 +1304,8 @@ export default function AirportList() {
           onOpenNodes={handleOpenNodeManagement}
           onQuickCheck={handleQuickCheck}
           onRefreshUsage={handleRefreshUsage}
+          onResetCircuit={handleResetCircuit}
+          resettingCircuitId={resettingCircuitId}
           nodeCheckProfiles={nodeCheckProfiles}
         />
       ) : (
@@ -1248,6 +1319,8 @@ export default function AirportList() {
           onOpenNodes={handleOpenNodeManagement}
           onQuickCheck={handleQuickCheck}
           onRefreshUsage={handleRefreshUsage}
+          onResetCircuit={handleResetCircuit}
+          resettingCircuitId={resettingCircuitId}
           nodeCheckProfiles={nodeCheckProfiles}
         />
       )}

@@ -78,11 +78,13 @@ type GroupWithSort struct {
 }
 
 type AirportPublicInfo struct {
-	ID        int    `json:"id"`
-	Name      string `json:"name"`
-	Group     string `json:"group"`
-	Enabled   bool   `json:"enabled"`
-	NodeCount int    `json:"nodeCount"`
+	ID            int    `json:"id"`
+	Name          string `json:"name"`
+	Group         string `json:"group"`
+	Enabled       bool   `json:"enabled"`
+	CircuitBroken bool   `json:"circuitBroken"`
+	CircuitReason string `json:"circuitReason,omitempty"`
+	NodeCount     int    `json:"nodeCount"`
 }
 
 type AirportWithSort struct {
@@ -197,11 +199,13 @@ func (sub *Subcription) AddGroups(groups []string) error {
 
 func BuildAirportPublicInfo(airport Airport) AirportPublicInfo {
 	return AirportPublicInfo{
-		ID:        airport.ID,
-		Name:      airport.Name,
-		Group:     airport.Group,
-		Enabled:   airport.Enabled,
-		NodeCount: airport.NodeCount,
+		ID:            airport.ID,
+		Name:          airport.Name,
+		Group:         airport.Group,
+		Enabled:       airport.Enabled,
+		CircuitBroken: airport.CircuitBroken,
+		CircuitReason: airport.CircuitReason,
+		NodeCount:     airport.NodeCount,
 	}
 }
 
@@ -453,7 +457,17 @@ func GetSubcriptionByID(id int) (*Subcription, error) {
 // 抽取共用的过滤逻辑，供 GetSub 和 PreviewSub 调用
 // 返回过滤后的节点列表
 func (sub *Subcription) ApplyFilters(nodes []Node) []Node {
-	result := nodes
+	// 0. 机场全链路分发保护：所属机场已禁用或处于熔断保护中的节点立即阻断下发（覆盖分组/机场/直选节点）
+	if len(nodes) == 0 {
+		return nodes
+	}
+	result := make([]Node, 0, len(nodes))
+	for _, node := range nodes {
+		if node.SourceID > 0 && !IsAirportDistributable(node.SourceID) {
+			continue
+		}
+		result = append(result, node)
+	}
 
 	// 1. 延迟和速度过滤
 	if sub.DelayTime > 0 || sub.MinSpeed > 0 {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"strings"
 
 	"github.com/oschwald/geoip2-golang/v2"
 )
@@ -42,7 +43,7 @@ func getMaxMindCity(ipStr string) (CityLocation, error) {
 
 func locationFromRecord(record *geoip2.City) CityLocation {
 	out := CityLocation{Source: "geolite2"}
-	out.Country = record.Country.ISOCode
+	out.Country = strings.ToUpper(strings.TrimSpace(record.Country.ISOCode))
 	out.City = record.City.Names.SimplifiedChinese
 	if out.City == "" {
 		out.City = record.City.Names.English

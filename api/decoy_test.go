@@ -66,7 +66,7 @@ func setupDecoyAPITestEnv(t *testing.T) (adminJWT string, mainSub models.Subcrip
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(usageSrv.Close)
-	airport := models.Airport{Name: "MainAirport", URL: usageSrv.URL, FetchUsageInfo: true, UsageUpload: 1000, UsageDownload: 2000, UsageTotal: 99999}
+	airport := models.Airport{Name: "MainAirport", URL: usageSrv.URL, Enabled: true, FetchUsageInfo: true, UsageUpload: 1000, UsageDownload: 2000, UsageTotal: 99999}
 	if err := database.DB.Create(&airport).Error; err != nil {
 		t.Fatalf("create airport: %v", err)
 	}

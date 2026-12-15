@@ -69,6 +69,10 @@ func ExecuteSubscriptionTaskWithTrigger(id int, url string, subName string, trig
 
 	changedNodeIDs, usageInfo, err := node.LoadClashConfigFromURLWithReporter(ctx, id, url, subName, downloadWithProxy, proxyLink, userAgent, requestHeaders, reporter, fetchUsageInfo, skipTLSVerify)
 	if err != nil {
+		// 上游订阅拉取失败：立即触发机场自动熔断（保持 Enabled=true 以继续定时重拉自愈）
+		if circuitErr := models.TripAirportCircuitOnPullError(id, err.Error()); circuitErr != nil {
+			utils.Warn("拉取失败触发机场熔断写库失败 ID: %d: %v", id, circuitErr)
+		}
 		// 仅在失败时发送通知，成功通知由 node/sub.go 中的 scheduleClashToNodeLinks 发送
 		// 这样可以避免重复通知，且成功通知包含更详细的节点统计信息
 		if reporter != nil {
@@ -95,6 +99,32 @@ func ExecuteSubscriptionTaskWithTrigger(id int, url string, subName string, trig
 		}
 	}
 
+	// 预先判定是否紧随执行“更新后检测”，避免熔断恢复与后置检测产生竞态漏发未测死节点
+	willRunPostDetect := false
+	var postDetectNodeIDs []int
+	var postDetectProfileID int
+	var postDetectChangedOnly bool
+	if airport != nil && airport.UpdateAfterDetect && airport.UpdateAfterDetectProfileID > 0 {
+		postDetectProfileID = airport.UpdateAfterDetectProfileID
+		postDetectChangedOnly = airport.UpdateAfterDetectChangedOnly
+		nodeIDs, shouldRun, listErr := resolveUpdateAfterDetectNodeIDs(id, changedNodeIDs, postDetectChangedOnly)
+		if listErr != nil {
+			utils.Warn("获取机场节点失败，跳过更新后检测 - ID: %d, Error: %v", id, listErr)
+		} else if shouldRun {
+			willRunPostDetect = true
+			postDetectNodeIDs = nodeIDs
+		} else if postDetectChangedOnly {
+			utils.Info("机场 [%s] 开启了仅检测变化/新增节点，但本次更新没有变化/新增节点，跳过更新后检测", subName)
+		} else {
+			utils.Warn("机场 [%s] 更新后检测已启用，但没有可检测节点", subName)
+		}
+	}
+
+	// 拉取成功后记录成功状态并按节点健康评估熔断/自动恢复
+	if circuitErr := models.RecordAirportPullSuccessAndEvaluate(id, willRunPostDetect); circuitErr != nil {
+		utils.Warn("拉取成功后评估机场熔断状态失败 ID: %d: %v", id, circuitErr)
+	}
+
 	// 订阅更新成功后，应用自动标签规则
 	go func() {
 		updatedNodes, err := models.ListBySourceID(id)
@@ -104,24 +134,8 @@ func ExecuteSubscriptionTaskWithTrigger(id int, url string, subName string, trig
 	}()
 
 	// 订阅更新成功后，如机场开启“更新后检测”，则立即按指定策略补做一次机场内节点检测。
-	if airport != nil && airport.UpdateAfterDetect && airport.UpdateAfterDetectProfileID > 0 {
-		profileID := airport.UpdateAfterDetectProfileID
-		changedOnly := airport.UpdateAfterDetectChangedOnly
-		go func(airportID int, airportName string, nodeCheckProfileID int, changedNodeIDs []int, changedOnly bool) {
-			nodeIDs, shouldRun, listErr := resolveUpdateAfterDetectNodeIDs(airportID, changedNodeIDs, changedOnly)
-			if listErr != nil {
-				utils.Warn("获取机场节点失败，跳过更新后检测 - ID: %d, Error: %v", airportID, listErr)
-				return
-			}
-			if !shouldRun {
-				if changedOnly {
-					utils.Info("机场 [%s] 开启了仅检测变化/新增节点，但本次更新没有变化/新增节点，跳过更新后检测", airportName)
-				} else {
-					utils.Warn("机场 [%s] 更新后检测已启用，但没有可检测节点", airportName)
-				}
-				return
-			}
-
+	if willRunPostDetect {
+		go func(airportName string, nodeCheckProfileID int, nodeIDs []int, changedOnly bool) {
 			if changedOnly {
 				utils.Info("机场 [%s] 订阅更新完成，仅检测 %d 个变化/新增节点，策略 ID: %d", airportName, len(nodeIDs), nodeCheckProfileID)
 			} else {
@@ -129,7 +143,7 @@ func ExecuteSubscriptionTaskWithTrigger(id int, url string, subName string, trig
 			}
 
 			ExecuteNodeCheckWithProfile(nodeCheckProfileID, nodeIDs, models.TaskTriggerAirportUpdate)
-		}(id, subName, profileID, changedNodeIDs, changedOnly)
+		}(subName, postDetectProfileID, postDetectNodeIDs, postDetectChangedOnly)
 	}
 }
 

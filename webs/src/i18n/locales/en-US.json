@@ -862,6 +862,23 @@
       "withNodes": "Delete associated nodes too",
       "warning": "⚠️ This will also delete all nodes imported from this airport. This action cannot be undone!",
       "confirmAction": "Delete"
+    },
+    "circuit": {
+      "badge": "Circuit Open · Paused",
+      "badgeCompact": "Circuit Open",
+      "filterOption": "Circuit Open",
+      "protectedSummary": "{{count}} airport(s) circuit-protected",
+      "defaultReason": "Upstream error or all nodes unreachable",
+      "tooltipTitle": "⚡ Auto Circuit Breaker Triggered",
+      "tooltipReason": "Reason: {{reason}}",
+      "tooltipTime": "Tripped at: {{time}}",
+      "tooltipHint": "Nodes from this airport are paused across all linked subscriptions and groups. Scheduled pulls and checks continue running and will auto-recover once nodes become reachable.",
+      "brokenAtShort": "Tripped {{time}}",
+      "resetButton": "Reset Circuit",
+      "resetting": "Resetting...",
+      "resetTooltip": "Manually reset circuit breaker and resume node distribution",
+      "resetSuccess": "Circuit breaker reset for \"{{name}}\"; distribution resumed",
+      "resetFailed": "Failed to reset airport circuit breaker"
     }
   },
   "notificationEvents": {

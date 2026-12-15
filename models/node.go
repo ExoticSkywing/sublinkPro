@@ -1958,6 +1958,17 @@ func FilterNodesByTags(nodes []Node, tags []string) []Node {
 
 // Del 删除节点
 func (node *Node) Del() error {
+	sourceID := node.SourceID
+	if sourceID <= 0 {
+		if cached, ok := nodeCache.Get(node.ID); ok {
+			sourceID = cached.SourceID
+		} else if database.DB != nil {
+			var existing Node
+			if err := database.DB.Select("source_id").Where("id = ?", node.ID).First(&existing).Error; err == nil {
+				sourceID = existing.SourceID
+			}
+		}
+	}
 	// 先清除节点与订阅的关联关系
 	if err := database.DB.Exec("DELETE FROM subcription_nodes WHERE node_id = ?", node.ID).Error; err != nil {
 		return err
@@ -1970,6 +1981,9 @@ func (node *Node) Del() error {
 	// 再更新缓存
 	nodeCache.Delete(node.ID)
 	cache.BumpSubscriptionRenderVersion()
+	if sourceID > 0 {
+		_ = EvaluateAirportsCircuitHealth([]int{sourceID})
+	}
 	return nil
 }
 
@@ -2035,6 +2049,30 @@ func BatchDel(ids []int) error {
 		return nil
 	}
 
+	sourceIDSet := make(map[int]struct{})
+	missingIDs := make([]int, 0)
+	for _, id := range ids {
+		if cached, ok := nodeCache.Get(id); ok {
+			if cached.SourceID > 0 {
+				sourceIDSet[cached.SourceID] = struct{}{}
+			}
+		} else {
+			missingIDs = append(missingIDs, id)
+		}
+	}
+	if len(missingIDs) > 0 && database.DB != nil {
+		var rows []struct {
+			SourceID int
+		}
+		if err := database.DB.Model(&Node{}).Select("source_id").Where("id IN ? AND source_id > 0", missingIDs).Find(&rows).Error; err == nil {
+			for _, r := range rows {
+				if r.SourceID > 0 {
+					sourceIDSet[r.SourceID] = struct{}{}
+				}
+			}
+		}
+	}
+
 	// 使用事务原子删除
 	err := database.WithTransaction(func(tx *gorm.DB) error {
 		_, err := deleteNodeRows(tx, ids)
@@ -2050,6 +2088,13 @@ func BatchDel(ids []int) error {
 		nodeCache.Delete(id)
 	}
 	cache.BumpSubscriptionRenderVersion()
+	if len(sourceIDSet) > 0 {
+		airportIDs := make([]int, 0, len(sourceIDSet))
+		for sid := range sourceIDSet {
+			airportIDs = append(airportIDs, sid)
+		}
+		_ = EvaluateAirportsCircuitHealth(airportIDs)
+	}
 	return nil
 }
 

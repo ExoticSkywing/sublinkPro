@@ -860,6 +860,23 @@
       "withNodes": "同时删除关联节点",
       "warning": "⚠️ 将同时删除此机场导入的所有节点，此操作不可恢复！",
       "confirmAction": "确认删除"
+    },
+    "circuit": {
+      "badge": "已熔断 · 暂停下发",
+      "badgeCompact": "已熔断",
+      "filterOption": "已熔断",
+      "protectedSummary": "{{count}} 个机场已熔断保护中",
+      "defaultReason": "上游异常或全部节点不可用",
+      "tooltipTitle": "⚡ 自动熔断保护已触发",
+      "tooltipReason": "熔断原因：{{reason}}",
+      "tooltipTime": "熔断时间：{{time}}",
+      "tooltipHint": "该机场节点已在所有关联订阅与分组中自动暂停下发；后台定时拉取与检测仍会继续，节点恢复连通后将自动解除熔断。",
+      "brokenAtShort": "熔断于 {{time}}",
+      "resetButton": "解除熔断",
+      "resetting": "解除中...",
+      "resetTooltip": "手动解除熔断并立即恢复节点下发",
+      "resetSuccess": "已手动解除「{{name}}」的熔断保护，恢复节点下发",
+      "resetFailed": "解除机场熔断失败，请稍后重试"
     }
   },
   "notificationEvents": {

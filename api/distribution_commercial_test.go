@@ -393,7 +393,7 @@ func TestDistributionExposeExpiryHeader(t *testing.T) {
 	if err := s.DB.AutoMigrate(&models.Airport{}); err != nil {
 		t.Fatal(err)
 	}
-	airport := models.Airport{Name: "ExposeExpiryAirport", URL: upstream.URL, FetchUsageInfo: true, UsageUpload: 11, UsageDownload: 22, UsageTotal: 33}
+	airport := models.Airport{Name: "ExposeExpiryAirport", URL: upstream.URL, Enabled: true, FetchUsageInfo: true, UsageUpload: 11, UsageDownload: 22, UsageTotal: 33}
 	if err := s.DB.Create(&airport).Error; err != nil {
 		t.Fatal(err)
 	}

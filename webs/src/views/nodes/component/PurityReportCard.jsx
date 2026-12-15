@@ -34,6 +34,7 @@ import VerifiedUserIcon from '@mui/icons-material/VerifiedUser';
 
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 import { withAlpha } from 'utils/colorUtils';
+import { normalizeCountryCode } from 'utils/countryDisplay';
 import {
   formatDateTime,
   formatPuritySourceLabel,
@@ -71,10 +72,16 @@ const formatFactorDelta = (delta, isBonus) => {
 };
 
 const formatCountryTag = (code) => {
-  const clean = typeof code === 'string' ? code.trim().toUpperCase() : '';
+  const clean = normalizeCountryCode(code);
   if (!clean) return '';
   const flag = isoToFlag(clean);
   return flag ? `${flag} ${clean}` : clean;
+};
+
+const isNonThreatClassificationLabel = (label) => {
+  if (typeof label !== 'string') return false;
+  const normalized = label.trim().toLowerCase();
+  return normalized.includes('datacenter') || normalized.includes('机房');
 };
 
 const truncateText = (text, maxLen = 24) => {
@@ -181,21 +188,38 @@ export default function PurityReportCard({
 
   const factors = useMemo(() => (Array.isArray(parsed?.factors) ? parsed.factors.filter(Boolean) : []), [parsed?.factors]);
 
-  const cidrHits = useMemo(() => (Array.isArray(parsed?.cidrHits) ? parsed.cidrHits.filter(Boolean) : []), [parsed?.cidrHits]);
+  const cidrHits = useMemo(
+    () => (Array.isArray(parsed?.cidrHits) ? parsed.cidrHits.filter((item) => item && !isNonThreatClassificationLabel(item)) : []),
+    [parsed?.cidrHits]
+  );
 
   const dnsblHits = useMemo(() => (Array.isArray(parsed?.dnsbl?.hits) ? parsed.dnsbl.hits.filter(Boolean) : []), [parsed?.dnsbl?.hits]);
 
   const dnsblChecked = typeof parsed?.dnsbl?.checked === 'number' ? parsed.dnsbl.checked : 0;
 
   const geoBreakdown = useMemo(() => {
-    const raw = Array.isArray(parsed?.geoConsistency?.breakdown) ? parsed.geoConsistency.breakdown.filter((b) => b && b.country) : [];
-    return [...raw].sort((a, b) => Number(b.count || 0) - Number(a.count || 0));
+    const raw = Array.isArray(parsed?.geoConsistency?.breakdown) ? parsed.geoConsistency.breakdown : [];
+    const mergedMap = new Map();
+    raw.forEach((entry) => {
+      if (!entry || !entry.country) return;
+      const normalizedCountry = normalizeCountryCode(entry.country);
+      if (!normalizedCountry) return;
+      const count = Math.max(0, Number(entry.count || 0));
+      mergedMap.set(normalizedCountry, (mergedMap.get(normalizedCountry) || 0) + count);
+    });
+    return Array.from(mergedMap.entries())
+      .map(([country, count]) => ({ country, count }))
+      .sort((a, b) => b.count - a.count);
   }, [parsed?.geoConsistency?.breakdown]);
 
   const geoTotalVotes = useMemo(() => geoBreakdown.reduce((sum, item) => sum + Math.max(0, Number(item.count || 0)), 0), [geoBreakdown]);
 
   const scamalyticsListedCount = useMemo(() => blacklistEntries.filter((item) => item.listed).length, [blacklistEntries]);
-  const totalThreatHits = cidrHits.length + dnsblHits.length + scamalyticsListedCount;
+  const computedThreatHits = cidrHits.length + dnsblHits.length + scamalyticsListedCount;
+  const totalThreatHits =
+    typeof parsed?.blacklistHits === 'number' && !Number.isNaN(parsed.blacklistHits) && parsed.blacklistHits >= 0
+      ? parsed.blacklistHits
+      : computedThreatHits;
 
   // ========== v1 旧版兼容源卡片 ==========
   const puritySources = Array.isArray(parsed?.sources) ? parsed.sources.filter(Boolean) : [];
@@ -459,11 +483,13 @@ export default function PurityReportCard({
     const proxyVotes = parsed.proxyVotes && parsed.proxyVotes.total > 0 ? parsed.proxyVotes : null;
     const asnProfile = parsed.asnProfile || null;
     const geoConsistency = parsed.geoConsistency || null;
+    const normalizedPrimaryCountry = normalizeCountryCode(geoConsistency?.primaryCountry || geoBreakdown[0]?.country || '');
+    const normalizedRegCountry = normalizeCountryCode(geoConsistency?.regCountry || '');
     const supportPct = normalizeSupportPercent(geoConsistency?.supportRatio);
     const hasGeoMismatch =
-      Boolean(geoConsistency?.regCountry) &&
-      Boolean(geoConsistency?.primaryCountry) &&
-      String(geoConsistency.regCountry).toUpperCase() !== String(geoConsistency.primaryCountry).toUpperCase();
+      Boolean(normalizedRegCountry) &&
+      Boolean(normalizedPrimaryCountry) &&
+      normalizedRegCountry.toUpperCase() !== normalizedPrimaryCountry.toUpperCase();
 
     const abuseMultiplier =
       typeof asnProfile?.abuseMultiplier === 'number' && !Number.isNaN(asnProfile.abuseMultiplier) ? asnProfile.abuseMultiplier : null;
@@ -674,10 +700,10 @@ export default function PurityReportCard({
           {geoBreakdown.length > 0 && (
             <Tooltip
               title={
-                geoConsistency?.regCountry
+                normalizedRegCountry
                   ? t('nodes.purity.v2.geoRegTooltip', {
-                      primary: geoConsistency.primaryCountry || geoBreakdown[0]?.country || '-',
-                      reg: geoConsistency.regCountry
+                      primary: normalizedPrimaryCountry || '-',
+                      reg: normalizedRegCountry
                     })
                   : ''
               }
@@ -689,7 +715,7 @@ export default function PurityReportCard({
                 label={`${t('nodes.purity.v2.geoSummaryPrefix')} ${geoBreakdown
                   .slice(0, 3)
                   .map((b) => `${formatCountryTag(b.country)} ×${b.count}`)
-                  .join(' · ')}${hasGeoMismatch ? ` (${t('nodes.purity.v2.regShort', { reg: geoConsistency.regCountry })})` : ''}`}
+                  .join(' · ')}${hasGeoMismatch ? ` (${t('nodes.purity.v2.regShort', { reg: normalizedRegCountry })})` : ''}`}
                 sx={{
                   height: 22,
                   fontSize: 10.5,
@@ -1263,17 +1289,17 @@ export default function PurityReportCard({
                       <Typography variant="caption" fontWeight={700} color="text.primary" sx={{ fontSize: 11.5 }}>
                         {t('nodes.purity.v2.geoConsistencyTitle')}
                       </Typography>
-                      {geoConsistency?.regCountry && (
+                      {normalizedRegCountry && (
                         <Chip
                           size="small"
                           variant="outlined"
                           label={
                             hasGeoMismatch
                               ? t('nodes.purity.v2.geoMismatchBadge', {
-                                  reg: geoConsistency.regCountry,
-                                  primary: geoConsistency.primaryCountry || '-'
+                                  reg: normalizedRegCountry,
+                                  primary: normalizedPrimaryCountry || '-'
                                 })
-                              : t('nodes.purity.v2.geoNativeMatchBadge', { reg: geoConsistency.regCountry })
+                              : t('nodes.purity.v2.geoNativeMatchBadge', { reg: normalizedRegCountry })
                           }
                           sx={{
                             height: 19,
@@ -1302,8 +1328,7 @@ export default function PurityReportCard({
                           const count = Math.max(0, Number(entry.count || 0));
                           const pct = geoTotalVotes > 0 ? Math.round((count / geoTotalVotes) * 100) : 0;
                           const isPrimary =
-                            String(entry.country).toUpperCase() ===
-                            String(geoConsistency?.primaryCountry || geoBreakdown[0]?.country || '').toUpperCase();
+                            entry.country.toUpperCase() === (normalizedPrimaryCountry || geoBreakdown[0]?.country || '').toUpperCase();
 
                           return (
                             <Box key={`geo-${entry.country}`}>

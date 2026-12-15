@@ -25,5 +25,7 @@ func Airport(r *gin.Engine) {
 		airportGroup.POST("/:id/pull", middlewares.DemoModeRestrict, api.AirportPull)
 		// 刷新用量信息
 		airportGroup.POST("/:id/refresh-usage", middlewares.DemoModeRestrict, api.AirportRefreshUsage)
+		// 手动解除熔断
+		airportGroup.POST("/:id/circuit-reset", middlewares.DemoModeRestrict, api.AirportResetCircuit)
 	}
 }

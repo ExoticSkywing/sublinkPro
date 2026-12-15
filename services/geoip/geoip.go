@@ -237,7 +237,7 @@ func GetLocation(ipStr string) (string, error) {
 		}
 		if geoCountry.Country.HasData() {
 			country = geoCountry.Country.Names.SimplifiedChinese
-			isocode = geoCountry.Country.ISOCode
+			isocode = strings.ToUpper(strings.TrimSpace(geoCountry.Country.ISOCode))
 		}
 
 		getCity, err := geoIP.City(ip)
@@ -265,7 +265,7 @@ func GetLocation(ipStr string) (string, error) {
 				rISO := parts[4]
 
 				if isocode == "" && rISO != "0" && len(rISO) == 2 {
-					isocode = rISO
+					isocode = strings.ToUpper(strings.TrimSpace(rISO))
 				}
 				if country == "" && rCountry != "0" && rCountry != "Reserved" {
 					country = rCountry
@@ -359,7 +359,7 @@ func GetCountryISOCode(ipStr string) (string, error) {
 		return "", fmt.Errorf("获取国家信息失败: %v", err)
 	}
 	if geoCountry.Country.HasData() {
-		return geoCountry.Country.ISOCode, nil
+		return strings.ToUpper(strings.TrimSpace(geoCountry.Country.ISOCode)), nil
 	}
 	return "", nil
 }
