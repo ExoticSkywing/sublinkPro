@@ -96,6 +96,7 @@ func servePublicHTML(c *gin.Context, data []byte, contentType string, basePath s
 		return
 	}
 	c.Header("X-Robots-Tag", api.RobotsNoIndexHeader)
+	c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
 	html := injectConfigToHTML(string(data), basePath)
 	c.Data(http.StatusOK, contentType, []byte(html))
 }
@@ -760,6 +761,7 @@ func Run() {
 				// Service Worker 特殊处理
 				if filePath == "sw.js" {
 					c.Header("Service-Worker-Allowed", "/")
+					c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
 				}
 				// 如果是 HTML 文件，注入配置
 				if strings.HasSuffix(filePath, ".html") {

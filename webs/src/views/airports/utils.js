@@ -111,14 +111,98 @@ export const formatDateTime = (dateTimeString) => {
   }
 };
 
-// User-Agent 预设选项
+// 真实主流客户端 User-Agent 预设（均支持拉取 Mihomo/Clash 全协议 YAML 或全协议 Base64 订阅及流量头）
 export const USER_AGENT_OPTIONS = [
-  { labelKey: 'airports.form.userAgentOptions.none', value: '' },
-  { label: 'clash.meta', value: 'clash.meta' },
-  { label: 'clash', value: 'clash' },
-  { label: 'v2ray', value: 'v2ray' },
-  { label: 'clash-verge/v1.5.1', value: 'clash-verge/v1.5.1' }
+  {
+    id: 'default',
+    labelKey: 'airports.form.userAgentOptions.none',
+    descKey: 'airports.form.userAgentOptions.noneDesc',
+    value: ''
+  },
+  {
+    id: 'clash_verge',
+    labelKey: 'airports.form.userAgentOptions.clashVerge',
+    descKey: 'airports.form.userAgentOptions.clashVergeDesc',
+    value: 'clash-verge/v2.2.3',
+    recommended: true,
+    quickKey: 'airports.form.userAgentOptions.quick.clashVerge'
+  },
+  {
+    id: 'flclash',
+    labelKey: 'airports.form.userAgentOptions.flclash',
+    descKey: 'airports.form.userAgentOptions.flclashDesc',
+    value: 'FlClash/v0.8.86 clash.meta',
+    quickKey: 'airports.form.userAgentOptions.quick.flclash'
+  },
+  {
+    id: 'mihomo_party',
+    labelKey: 'airports.form.userAgentOptions.mihomoParty',
+    descKey: 'airports.form.userAgentOptions.mihomoPartyDesc',
+    value: 'mihomo.party/v1.7.6 (clash.meta)',
+    quickKey: 'airports.form.userAgentOptions.quick.mihomoParty'
+  },
+  {
+    id: 'cmfa',
+    labelKey: 'airports.form.userAgentOptions.cmfa',
+    descKey: 'airports.form.userAgentOptions.cmfaDesc',
+    value: 'ClashMetaForAndroid/2.11.5.Meta',
+    quickKey: 'airports.form.userAgentOptions.quick.cmfa'
+  },
+  {
+    id: 'stash',
+    labelKey: 'airports.form.userAgentOptions.stash',
+    descKey: 'airports.form.userAgentOptions.stashDesc',
+    value: 'Stash/3.0.0 Clash/1.18.0',
+    quickKey: 'airports.form.userAgentOptions.quick.stash'
+  },
+  {
+    id: 'shadowrocket',
+    labelKey: 'airports.form.userAgentOptions.shadowrocket',
+    descKey: 'airports.form.userAgentOptions.shadowrocketDesc',
+    value: 'Shadowrocket/2556 CFNetwork/3826.400.120 Darwin/24.3.0',
+    quickKey: 'airports.form.userAgentOptions.quick.shadowrocket'
+  },
+  {
+    id: 'v2rayn',
+    labelKey: 'airports.form.userAgentOptions.v2rayn',
+    descKey: 'airports.form.userAgentOptions.v2raynDesc',
+    value: 'v2rayN/7.10.5',
+    quickKey: 'airports.form.userAgentOptions.quick.v2rayn'
+  },
+  {
+    id: 'mihomo',
+    labelKey: 'airports.form.userAgentOptions.mihomo',
+    descKey: 'airports.form.userAgentOptions.mihomoDesc',
+    value: 'mihomo/1.19.10'
+  },
+  {
+    id: 'clash_meta',
+    labelKey: 'airports.form.userAgentOptions.clashMeta',
+    descKey: 'airports.form.userAgentOptions.clashMetaDesc',
+    value: 'clash.meta'
+  }
 ];
+
+export const QUICK_USER_AGENT_OPTIONS = USER_AGENT_OPTIONS.filter((item) => Boolean(item.quickKey));
+
+// 当输入框等于当前已选值或精确命中某个预设值时展开完整预设列表，避免切换预设时必须先清空输入框
+export const filterUserAgentOptions = (options, inputValue, currentValue = '', translateText = (k) => k) => {
+  const query = `${inputValue ?? ''}`.trim();
+  const current = `${currentValue ?? ''}`.trim();
+  if (!query || query === current || options.some((opt) => opt.value === query)) {
+    return options;
+  }
+  const lower = query.toLowerCase();
+  return options.filter((opt) => {
+    const label = opt.labelKey ? `${translateText(opt.labelKey)}` : `${opt.label ?? ''}`;
+    const desc = opt.descKey ? `${translateText(opt.descKey)}` : `${opt.desc ?? ''}`;
+    return (
+      `${opt.value ?? ''}`.toLowerCase().includes(lower) ||
+      label.toLowerCase().includes(lower) ||
+      desc.toLowerCase().includes(lower)
+    );
+  });
+};
 
 // 格式化字节为人类可读格式
 export const formatBytes = (bytes, decimals = 2) => {

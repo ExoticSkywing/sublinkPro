@@ -608,7 +608,37 @@
     },
     "form": {
       "userAgentOptions": {
-        "none": "无 (空)"
+        "none": "默认留空（自动发送 clash.meta）",
+        "noneDesc": "未填写时使用系统默认标识 clash.meta",
+        "recommendedBadge": "推荐",
+        "quickPickLabel": "快捷预置：",
+        "clashVerge": "Clash Verge Rev（桌面首选）",
+        "clashVergeDesc": "真实桌面版版本号 UA，过机场 UA 风控最稳，拉取 Mihomo 全协议 YAML 与流量头",
+        "flclash": "FlClash（跨平台桌面 / Android）",
+        "flclashDesc": "主流跨平台 Mihomo 客户端真实 UA，完整支持 Hysteria2 / VLESS Reality / TUIC",
+        "mihomoParty": "Mihomo Party（桌面新版）",
+        "mihomoPartyDesc": "新一代桌面 Mihomo 客户端真实 UA，携带 clash.meta 兼容能力标记",
+        "cmfa": "Clash Meta for Android（安卓 CMFA）",
+        "cmfaDesc": "MetaCubeX 官方安卓客户端真实 UA，拉取完整 Mihomo YAML 订阅",
+        "stash": "Stash（iOS / macOS 正版客户端）",
+        "stashDesc": "Apple 商店付费正版客户端真实 UA，机场极少拦截，返回 YAML 与流量信息",
+        "shadowrocket": "Shadowrocket（iOS 小火箭 · Base64）",
+        "shadowrocketDesc": "iOS 小火箭真实 CFNetwork/Darwin UA，当机场限制 YAML 模板时可改拉纯净 Base64 全协议节点",
+        "v2rayn": "v2rayN（Windows · Base64）",
+        "v2raynDesc": "Windows 端主流 v2rayN 真实版本 UA，拉取标准 Base64 节点列表",
+        "mihomo": "Mihomo 内核原生",
+        "mihomoDesc": "Mihomo 核心标准版本号标识",
+        "clashMeta": "Clash.Meta（传统兼容标识）",
+        "clashMetaDesc": "通用无版本号 clash.meta 标识（部分严苛面板可能风控裸标识，建议优先选上方带版本号客户端）",
+        "quick": {
+          "clashVerge": "Clash Verge",
+          "flclash": "FlClash",
+          "mihomoParty": "Mihomo Party",
+          "cmfa": "CMFA 安卓",
+          "stash": "Stash (iOS)",
+          "shadowrocket": "小火箭",
+          "v2rayn": "v2rayN"
+        }
       },
       "title": {
         "add": "添加机场",
@@ -636,11 +666,11 @@
         "nodeGroup": "从此机场导入的节点将自动归属到此分组",
         "priority": "默认 0，整数越大越靠前。同值按 ID 升序排列。",
         "remark": "一些备注信息，方便你对机场和订阅进行管理",
-        "userAgent": "拉取订阅时使用的 User-Agent，可留空"
+        "userAgent": "应对上游机场 UA 风控：建议点选带真实版本号的主流客户端 UA（如 Clash Verge / FlClash / Stash），可自由输入"
       },
       "placeholders": {
         "remark": "可选，记录机场的备忘信息",
-        "userAgent": "选择或输入"
+        "userAgent": "选择预置真实客户端 UA 或手动输入（留空默认 clash.meta）"
       },
       "logoPicker": {
         "set": "点击设置 Logo",
@@ -827,6 +857,8 @@
         "group": "分组：",
         "clearGroup": "清空分组",
         "schedule": "调度：",
+        "userAgent": "User-Agent：",
+        "defaultUserAgent": "默认 (clash.meta)",
         "unset": "未设置"
       },
       "summarySeparator": "；",
@@ -847,6 +879,13 @@
           "fieldLabel": "更新 Cron 表达式",
           "description": "批量编辑仅会更新定时规则，不会改变已选机场当前的启用或禁用状态。",
           "helper": "可批量修改或清空 Cron 表达式；此处不会同步切换机场的定时更新开关状态。"
+        },
+        "userAgent": {
+          "title": "客户端 User-Agent",
+          "switch": "统一设置拉取订阅的客户端 User-Agent",
+          "fieldLabel": "User-Agent",
+          "placeholder": "选择预置真实客户端 UA 或手动输入（留空恢复默认 clash.meta）",
+          "helper": "批量将所选机场切换为真实带版本号客户端 UA，避免裸 UA 触发上游机场重置风控。"
         }
       },
       "actions": {

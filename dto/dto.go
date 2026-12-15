@@ -68,11 +68,13 @@ type AirportRequest struct {
 
 // AirportBatchUpdateRequest 机场批量更新请求体结构
 type AirportBatchUpdateRequest struct {
-	IDs           []int  `json:"ids" binding:"required"`
-	ApplyGroup    bool   `json:"applyGroup"`
-	Group         string `json:"group"`
-	ApplySchedule bool   `json:"applySchedule"`
-	CronExpr      string `json:"cronExpr"`
+	IDs            []int  `json:"ids" binding:"required"`
+	ApplyGroup     bool   `json:"applyGroup"`
+	Group          string `json:"group"`
+	ApplySchedule  bool   `json:"applySchedule"`
+	CronExpr       string `json:"cronExpr"`
+	ApplyUserAgent bool   `json:"applyUserAgent"`
+	UserAgent      string `json:"userAgent"`
 }
 
 // AirportPullAllRequest 机场批量拉取请求体结构（可选）

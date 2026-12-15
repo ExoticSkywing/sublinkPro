@@ -610,7 +610,37 @@
     },
     "form": {
       "userAgentOptions": {
-        "none": "None (empty)"
+        "none": "Default empty (sends clash.meta)",
+        "noneDesc": "Uses default clash.meta identifier when left blank",
+        "recommendedBadge": "Recommended",
+        "quickPickLabel": "Quick presets:",
+        "clashVerge": "Clash Verge Rev (Desktop Recommended)",
+        "clashVergeDesc": "Authentic versioned desktop UA; passes strict airport UA checks with full Mihomo YAML & usage headers",
+        "flclash": "FlClash (Cross-platform Desktop / Android)",
+        "flclashDesc": "Mainstream cross-platform Mihomo client UA supporting Hysteria2 / VLESS Reality / TUIC",
+        "mihomoParty": "Mihomo Party (Modern Desktop)",
+        "mihomoPartyDesc": "Modern desktop Mihomo client UA carrying clash.meta capability flag",
+        "cmfa": "Clash Meta for Android (CMFA)",
+        "cmfaDesc": "Official MetaCubeX Android client UA for full Mihomo YAML subscriptions",
+        "stash": "Stash (iOS / macOS App Store)",
+        "stashDesc": "Authentic paid iOS/macOS client UA; rarely blocked by airport panels",
+        "shadowrocket": "Shadowrocket (iOS · Base64)",
+        "shadowrocketDesc": "Authentic iOS CFNetwork/Darwin UA for clean full-protocol Base64 URI lists",
+        "v2rayn": "v2rayN (Windows · Base64)",
+        "v2raynDesc": "Authentic Windows v2rayN versioned UA for standard Base64 node lists",
+        "mihomo": "Mihomo Core Native",
+        "mihomoDesc": "Standard versioned Mihomo core identifier",
+        "clashMeta": "Clash.Meta (Legacy Compatible)",
+        "clashMetaDesc": "Generic unversioned clash.meta token (prefer versioned client UAs above for strict panels)",
+        "quick": {
+          "clashVerge": "Clash Verge",
+          "flclash": "FlClash",
+          "mihomoParty": "Mihomo Party",
+          "cmfa": "CMFA Android",
+          "stash": "Stash (iOS)",
+          "shadowrocket": "Shadowrocket",
+          "v2rayn": "v2rayN"
+        }
       },
       "title": {
         "add": "Add Airport",
@@ -638,11 +668,11 @@
         "nodeGroup": "Nodes imported from this airport will automatically belong to this group",
         "priority": "Defaults to 0. Higher numbers appear first. Ties are ordered by ID, lowest first.",
         "remark": "Optional notes to help you manage airports and subscriptions",
-        "userAgent": "User-Agent used when pulling subscriptions. Leave blank if not needed."
+        "userAgent": "For strict airport UA protection, pick an authentic versioned client UA (e.g. Clash Verge / FlClash / Stash) or type a custom one."
       },
       "placeholders": {
         "remark": "Optional memo for this airport",
-        "userAgent": "Select or enter"
+        "userAgent": "Pick a real client UA preset or enter custom (blank defaults to clash.meta)"
       },
       "logoPicker": {
         "set": "Click to set Logo",
@@ -829,6 +859,8 @@
         "group": "Group: ",
         "clearGroup": "Clear group",
         "schedule": "Schedule: ",
+        "userAgent": "User-Agent: ",
+        "defaultUserAgent": "Default (clash.meta)",
         "unset": "Not set"
       },
       "summarySeparator": "; ",
@@ -849,6 +881,13 @@
           "fieldLabel": "Update Cron expression",
           "description": "This only updates the schedule rule and does not change the selected airports’ enabled state.",
           "helper": "You can update or clear the Cron expression in bulk; this does not toggle the airports’ scheduled update switch."
+        },
+        "userAgent": {
+          "title": "Client User-Agent",
+          "switch": "Set subscription pull User-Agent for all selected airports",
+          "fieldLabel": "User-Agent",
+          "placeholder": "Pick an authentic client UA preset or type custom (blank resets to clash.meta)",
+          "helper": "Switch selected airports to a versioned real-client UA in bulk to avoid strict upstream UA resets."
         }
       },
       "actions": {

@@ -207,7 +207,9 @@ export default function AirportList() {
     applyGroup: false,
     group: '',
     applySchedule: false,
-    cronExpr: '0 */12 * * *'
+    cronExpr: '0 */12 * * *',
+    applyUserAgent: false,
+    userAgent: 'clash-verge/v2.2.3'
   });
 
   // 数据状态
@@ -467,7 +469,7 @@ export default function AirportList() {
       showMessage(t('airports.page.messages.selectAirportsFirst'), 'warning');
       return;
     }
-    if (!batchForm.applyGroup && !batchForm.applySchedule) {
+    if (!batchForm.applyGroup && !batchForm.applySchedule && !batchForm.applyUserAgent) {
       showMessage(t('airports.page.messages.selectFieldFirst'), 'warning');
       return;
     }
@@ -491,7 +493,9 @@ export default function AirportList() {
         applyGroup: batchForm.applyGroup,
         group: batchForm.applyGroup ? batchForm.group.trim() : '',
         applySchedule: batchForm.applySchedule,
-        cronExpr: batchForm.applySchedule ? cronExpr : ''
+        cronExpr: batchForm.applySchedule ? cronExpr : '',
+        applyUserAgent: Boolean(batchForm.applyUserAgent),
+        userAgent: batchForm.applyUserAgent ? (batchForm.userAgent || '').trim() : ''
       });
       const count = response.data?.count || selectedAirportIds.length;
       showMessage(t('airports.page.messages.batchUpdated', { count }));

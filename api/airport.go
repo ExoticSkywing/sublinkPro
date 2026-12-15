@@ -347,7 +347,7 @@ func AirportBatchUpdate(c *gin.Context) {
 		utils.FailWithMsg(c, "请选择要修改的机场")
 		return
 	}
-	if !req.ApplyGroup && !req.ApplySchedule {
+	if !req.ApplyGroup && !req.ApplySchedule && !req.ApplyUserAgent {
 		utils.FailWithMsg(c, "请至少选择一个要修改的字段")
 		return
 	}
@@ -364,10 +364,12 @@ func AirportBatchUpdate(c *gin.Context) {
 	}
 
 	updatedAirports, err := models.BatchUpdateAirports(req.IDs, models.AirportBatchUpdateParams{
-		ApplyGroup:    req.ApplyGroup,
-		Group:         req.Group,
-		ApplySchedule: req.ApplySchedule,
-		CronExpr:      req.CronExpr,
+		ApplyGroup:     req.ApplyGroup,
+		Group:          req.Group,
+		ApplySchedule:  req.ApplySchedule,
+		CronExpr:       req.CronExpr,
+		ApplyUserAgent: req.ApplyUserAgent,
+		UserAgent:      strings.TrimSpace(req.UserAgent),
 	})
 	if err != nil {
 		utils.FailWithMsg(c, "批量更新失败: "+err.Error())

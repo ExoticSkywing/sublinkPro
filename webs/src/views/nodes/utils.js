@@ -710,13 +710,18 @@ export const getUnlockTaskResultText = (taskResult, limit = 2) => {
   });
 };
 
-// User-Agent 预设选项
+// User-Agent 预设选项（与机场表单真实客户端 UA 预设保持一致）
 export const USER_AGENT_OPTIONS = [
-  { label: '无 (空)', value: '' },
-  { label: 'clash.meta', value: 'clash.meta' },
-  { label: 'clash', value: 'clash' },
-  { label: 'v2ray', value: 'v2ray' },
-  { label: 'clash-verge/v1.5.1', value: 'clash-verge/v1.5.1' }
+  { label: '默认留空 (clash.meta)', value: '' },
+  { label: 'Clash Verge Rev (推荐)', value: 'clash-verge/v2.2.3' },
+  { label: 'FlClash (桌面/安卓)', value: 'FlClash/v0.8.86 clash.meta' },
+  { label: 'Mihomo Party (桌面新版)', value: 'mihomo.party/v1.7.6 (clash.meta)' },
+  { label: 'Clash Meta for Android (CMFA)', value: 'ClashMetaForAndroid/2.11.5.Meta' },
+  { label: 'Stash (iOS/macOS 正版)', value: 'Stash/3.0.0 Clash/1.18.0' },
+  { label: 'Shadowrocket (iOS 小火箭)', value: 'Shadowrocket/2556 CFNetwork/3826.400.120 Darwin/24.3.0' },
+  { label: 'v2rayN (Windows)', value: 'v2rayN/7.10.5' },
+  { label: 'Mihomo 内核原生', value: 'mihomo/1.19.10' },
+  { label: 'clash.meta (传统兼容)', value: 'clash.meta' }
 ];
 
 // 格式化日期时间

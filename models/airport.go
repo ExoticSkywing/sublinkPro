@@ -401,10 +401,12 @@ func UpdateNodesByAirportID(airportID int, name string, group string) error {
 
 // AirportBatchUpdateParams 机场批量更新参数
 type AirportBatchUpdateParams struct {
-	ApplyGroup    bool
-	Group         string
-	ApplySchedule bool
-	CronExpr      string
+	ApplyGroup     bool
+	Group          string
+	ApplySchedule  bool
+	CronExpr       string
+	ApplyUserAgent bool
+	UserAgent      string
 }
 
 // BatchUpdateAirports 批量更新机场的分组和调度配置
@@ -445,6 +447,9 @@ func BatchUpdateAirports(ids []int, params AirportBatchUpdateParams) ([]Airport,
 			}
 			if params.ApplySchedule {
 				updates["cron_expr"] = params.CronExpr
+			}
+			if params.ApplyUserAgent {
+				updates["user_agent"] = strings.TrimSpace(params.UserAgent)
 			}
 			if len(updates) > 0 {
 				if err := tx.Model(&Airport{}).Where("id = ?", airport.ID).Updates(updates).Error; err != nil {

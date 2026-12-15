@@ -380,3 +380,41 @@ func TestMigration0050AirportCircuitAndPurityV21RecalibrationIdempotent(t *testi
 		t.Fatalf("resNode should preserve quality_check_at and TW, got %+v", resNode)
 	}
 }
+
+func TestBatchUpdateAirportsUserAgent(t *testing.T) {
+	setupAirportCircuitTestDB(t)
+
+	a1 := Airport{Name: "ua-ap-1", URL: "https://example.com/1", CronExpr: "0 */12 * * *", Enabled: true, Group: "G1"}
+	a2 := Airport{Name: "ua-ap-2", URL: "https://example.com/2", CronExpr: "0 */6 * * *", Enabled: true, Group: "G2", UserAgent: "clash"}
+	if err := a1.Add(); err != nil {
+		t.Fatalf("add a1: %v", err)
+	}
+	if err := a2.Add(); err != nil {
+		t.Fatalf("add a2: %v", err)
+	}
+
+	updated, err := BatchUpdateAirports([]int{a1.ID, a2.ID}, AirportBatchUpdateParams{
+		ApplyUserAgent: true,
+		UserAgent:      "  clash-verge/v2.2.3  ",
+	})
+	if err != nil {
+		t.Fatalf("BatchUpdateAirports ApplyUserAgent failed: %v", err)
+	}
+	if len(updated) != 2 {
+		t.Fatalf("expected 2 updated airports, got %d", len(updated))
+	}
+	for _, ap := range updated {
+		if ap.UserAgent != "clash-verge/v2.2.3" {
+			t.Fatalf("expected trimmed clash-verge/v2.2.3, got %q", ap.UserAgent)
+		}
+		cached, err := GetAirportByID(ap.ID)
+		if err != nil || cached.UserAgent != "clash-verge/v2.2.3" {
+			t.Fatalf("expected airportCache synced to clash-verge/v2.2.3, got %+v err=%v", cached, err)
+		}
+	}
+	// Group & CronExpr must stay untouched when only ApplyUserAgent=true
+	got1, _ := GetAirportByID(a1.ID)
+	if got1.Group != "G1" || got1.CronExpr != "0 */12 * * *" {
+		t.Fatalf("expected group/cron untouched, got %+v", got1)
+	}
+}

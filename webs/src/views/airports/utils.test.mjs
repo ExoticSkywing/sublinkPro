@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { getAirportTestState, parseAirportPriority } from './utils.js';
+import {
+  QUICK_USER_AGENT_OPTIONS,
+  USER_AGENT_OPTIONS,
+  filterUserAgentOptions,
+  getAirportTestState,
+  parseAirportPriority
+} from './utils.js';
 
 test('airport sort priority accepts signed integers and uses zero for a blank field', () => {
   assert.equal(parseAirportPriority(''), 0);
@@ -31,4 +37,26 @@ test('latency only, partial success and older successful responses retain pass c
   assert.equal(getAirportTestState({ hasTestedNodes: true, delayPassCount: 1, speedPassCount: 0 }, 4), 'tested');
   assert.equal(getAirportTestState({ delayPassCount: 42, speedPassCount: 0 }, 45), 'tested');
   assert.equal(getAirportTestState({ delayPassCount: 0, speedPassCount: 1 }, 2), 'tested');
+});
+
+test('user-agent presets expose authentic mainstream clients and filter without hiding presets on exact match', () => {
+  const values = USER_AGENT_OPTIONS.map((item) => item.value);
+  assert.ok(values.includes('clash-verge/v2.2.3'));
+  assert.ok(values.includes('FlClash/v0.8.86 clash.meta'));
+  assert.ok(values.includes('mihomo.party/v1.7.6 (clash.meta)'));
+  assert.ok(values.includes('ClashMetaForAndroid/2.11.5.Meta'));
+  assert.ok(values.includes('Stash/3.0.0 Clash/1.18.0'));
+  assert.ok(values.includes('Shadowrocket/2556 CFNetwork/3826.400.120 Darwin/24.3.0'));
+  assert.ok(values.includes('v2rayN/7.10.5'));
+  assert.ok(QUICK_USER_AGENT_OPTIONS.length >= 6);
+
+  // Exact match to selected preset returns full preset list so dropdown stays switchable
+  assert.equal(
+    filterUserAgentOptions(USER_AGENT_OPTIONS, 'clash-verge/v2.2.3', 'clash-verge/v2.2.3').length,
+    USER_AGENT_OPTIONS.length
+  );
+  // Typing partial custom query filters matching presets
+  const filtered = filterUserAgentOptions(USER_AGENT_OPTIONS, 'shadowrocket', '');
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].id, 'shadowrocket');
 });

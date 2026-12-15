@@ -7,6 +7,7 @@ import Alert from '@mui/material/Alert';
 import Autocomplete from '@mui/material/Autocomplete';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
+import Chip from '@mui/material/Chip';
 import Collapse from '@mui/material/Collapse';
 import Dialog from '@mui/material/Dialog';
 import DialogActions from '@mui/material/DialogActions';
@@ -38,7 +39,7 @@ import { withAlpha } from 'utils/colorUtils';
 import AirportDeduplicationConfig from './AirportDeduplicationConfig';
 import AirportDialogSection from './AirportDialogSection';
 
-import { USER_AGENT_OPTIONS } from '../utils';
+import { QUICK_USER_AGENT_OPTIONS, USER_AGENT_OPTIONS, filterUserAgentOptions } from '../utils';
 
 const createEmptyRequestHeader = () => ({ key: '', value: '' });
 
@@ -297,38 +298,98 @@ export default function AirportFormDialog({
             titleColor={primaryText}
           >
             <Stack spacing={2}>
-              <Autocomplete
-                freeSolo
-                size="small"
-                options={USER_AGENT_OPTIONS}
-                getOptionLabel={(option) => (typeof option === 'string' ? option : option.value)}
-                value={airportForm.userAgent}
-                onChange={(_, newValue) => {
-                  const value = typeof newValue === 'string' ? newValue : (newValue?.value ?? '');
-                  setAirportForm({ ...airportForm, userAgent: value });
-                }}
-                onInputChange={(_, newValue) => setAirportForm({ ...airportForm, userAgent: newValue ?? '' })}
-                renderOption={(props, option) => (
-                  <Box component="li" {...props} key={option.value}>
-                    <Box>
-                      <Typography variant="body2" sx={{ color: primaryText }}>
-                        {option.labelKey ? t(option.labelKey) : option.label}
-                      </Typography>
-                      <Typography variant="caption" sx={{ color: secondaryText }}>
-                        {option.value}
-                      </Typography>
+              <Box>
+                <Autocomplete
+                  freeSolo
+                  size="small"
+                  options={USER_AGENT_OPTIONS}
+                  filterOptions={(options, state) => filterUserAgentOptions(options, state.inputValue, airportForm.userAgent, t)}
+                  getOptionLabel={(option) => (typeof option === 'string' ? option : option.value)}
+                  value={airportForm.userAgent}
+                  onChange={(_, newValue) => {
+                    const value = typeof newValue === 'string' ? newValue : (newValue?.value ?? '');
+                    setAirportForm({ ...airportForm, userAgent: value });
+                  }}
+                  onInputChange={(_, newValue, reason) => {
+                    if (reason === 'input' || reason === 'clear') {
+                      setAirportForm({ ...airportForm, userAgent: newValue ?? '' });
+                    }
+                  }}
+                  renderOption={(props, option) => (
+                    <Box component="li" {...props} key={option.id || option.value || 'empty'} sx={{ py: 0.85 }}>
+                      <Box sx={{ width: '100%', minWidth: 0 }}>
+                        <Stack direction="row" spacing={0.75} alignItems="center" sx={{ flexWrap: 'wrap' }}>
+                          <Typography variant="body2" sx={{ color: primaryText, fontWeight: 600 }}>
+                            {option.labelKey ? t(option.labelKey) : option.label}
+                          </Typography>
+                          {option.recommended && (
+                            <Chip
+                              label={t('airports.form.userAgentOptions.recommendedBadge')}
+                              size="small"
+                              color="success"
+                              variant="outlined"
+                              sx={{ height: 18, fontSize: '0.65rem', fontWeight: 700 }}
+                            />
+                          )}
+                        </Stack>
+                        {option.descKey && (
+                          <Typography variant="caption" sx={{ display: 'block', color: secondaryText, lineHeight: 1.35 }}>
+                            {t(option.descKey)}
+                          </Typography>
+                        )}
+                        {option.value && (
+                          <Typography
+                            variant="caption"
+                            sx={{
+                              display: 'block',
+                              mt: 0.2,
+                              color: isDark ? palette.primary.light : palette.primary.main,
+                              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                              fontSize: '0.7rem',
+                              wordBreak: 'break-all'
+                            }}
+                          >
+                            {option.value}
+                          </Typography>
+                        )}
+                      </Box>
                     </Box>
-                  </Box>
-                )}
-                renderInput={(params) => (
-                  <TextField
-                    {...params}
-                    label="User-Agent"
-                    placeholder={t('airports.form.placeholders.userAgent')}
-                    helperText={t('airports.form.helpers.userAgent')}
-                  />
-                )}
-              />
+                  )}
+                  renderInput={(params) => (
+                    <TextField
+                      {...params}
+                      label="User-Agent"
+                      placeholder={t('airports.form.placeholders.userAgent')}
+                      helperText={t('airports.form.helpers.userAgent')}
+                    />
+                  )}
+                />
+
+                <Stack direction="row" spacing={0.6} useFlexGap sx={{ mt: 1, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <Typography variant="caption" sx={{ color: secondaryText, mr: 0.25 }}>
+                    {t('airports.form.userAgentOptions.quickPickLabel')}
+                  </Typography>
+                  {QUICK_USER_AGENT_OPTIONS.map((preset) => {
+                    const selected = (airportForm.userAgent || '').trim() === preset.value;
+                    return (
+                      <Chip
+                        key={preset.id}
+                        size="small"
+                        clickable
+                        label={t(preset.quickKey)}
+                        color={selected ? 'primary' : 'default'}
+                        variant={selected ? 'filled' : 'outlined'}
+                        onClick={() => setAirportForm({ ...airportForm, userAgent: preset.value })}
+                        sx={{
+                          height: 22,
+                          fontSize: '0.7rem',
+                          fontWeight: selected ? 700 : 500
+                        }}
+                      />
+                    );
+                  })}
+                </Stack>
+              </Box>
 
               <Box sx={requestHeaderPanelSx}>
                 <Stack spacing={1.5}>
