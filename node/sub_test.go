@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/glebarez/sqlite"
+	mihomoage "github.com/metacubex/mihomo/component/age"
 	"gopkg.in/yaml.v3"
 	"gorm.io/gorm"
 )
@@ -468,11 +469,13 @@ func TestExpandClashProxyProvidersRejectsTooManySelectedProviders(t *testing.T) 
 	}
 }
 
-func TestParseClashConfigDataKeepsTopLevelProxiesWithoutFetchingProviders(t *testing.T) {
+func TestParseClashConfigDataMergesTopLevelProxiesAndProvidersWhileStrippingPseudoProxies(t *testing.T) {
 	providerFetched := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		providerFetched = true
 		_, _ = w.Write([]byte(`proxies:
+  - name: provider-banner-direct
+    type: direct
   - name: provider-node
     type: trojan
     server: provider.example.com
@@ -483,6 +486,12 @@ func TestParseClashConfigDataKeepsTopLevelProxiesWithoutFetchingProviders(t *tes
 	defer server.Close()
 
 	config, errYaml, providerErr := parseClashConfigData(context.Background(), server.Client(), server.URL+"/root", []byte(`proxies:
+  - name: 直连|双栈
+    type: direct
+  - name: 拒绝|内置
+    type: reject
+  - name: DNS|内置
+    type: dns
   - name: inline-node
     type: trojan
     server: inline.example.com
@@ -502,16 +511,56 @@ proxy-groups:
 		t.Fatalf("yaml unmarshal failed: %v", errYaml)
 	}
 	if providerErr != nil {
-		t.Fatalf("provider expansion should be skipped, got error: %v", providerErr)
+		t.Fatalf("provider expansion failed: %v", providerErr)
+	}
+	if !providerFetched {
+		t.Fatal("expected provider URL to be fetched alongside top-level proxies")
+	}
+	if len(config.Proxies) != 2 {
+		t.Fatalf("proxy count = %d, want 2 (inline-node + provider-node without built-in pseudo proxies)", len(config.Proxies))
+	}
+	gotNames := []string{config.Proxies[0].Name, config.Proxies[1].Name}
+	wantNames := []string{"inline-node", "provider-node"}
+	if !reflect.DeepEqual(gotNames, wantNames) {
+		t.Fatalf("merged proxy names = %v, want %v", gotNames, wantNames)
+	}
+}
+
+func TestParseClashConfigDataSkipsSelfReferencingProviderURL(t *testing.T) {
+	providerFetched := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		providerFetched = true
+		http.Error(w, "should not recursively fetch root URL", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	secretKey, _, err := mihomoage.GenX25519KeyPair()
+	if err != nil {
+		t.Fatalf("GenX25519KeyPair: %v", err)
+	}
+	rootURL := server.URL + "/subscribe?token=abc"
+	config, errYaml, providerErr := parseClashConfigData(context.Background(), server.Client(), rootURL+"#"+secretKey, []byte(`proxies:
+  - name: inline-node
+    type: trojan
+    server: inline.example.com
+    port: 443
+    password: secret
+proxy-providers:
+  self-ref:
+    type: http
+    url: "`+rootURL+`"
+`), "", nil)
+	if errYaml != nil {
+		t.Fatalf("yaml unmarshal failed: %v", errYaml)
+	}
+	if providerErr != nil {
+		t.Fatalf("unexpected provider error: %v", providerErr)
 	}
 	if providerFetched {
-		t.Fatal("provider URL was fetched even though top-level proxies exist")
+		t.Fatal("self-referencing provider URL must not be fetched")
 	}
-	if len(config.Proxies) != 1 {
-		t.Fatalf("proxy count = %d, want 1", len(config.Proxies))
-	}
-	if config.Proxies[0].Name != "inline-node" {
-		t.Fatalf("proxy name = %q, want inline-node", config.Proxies[0].Name)
+	if len(config.Proxies) != 1 || config.Proxies[0].Name != "inline-node" {
+		t.Fatalf("proxies = %+v, want single inline-node", config.Proxies)
 	}
 }
 
@@ -939,4 +988,149 @@ func assertCachedNodeCountry(t *testing.T, sourceID int, nodeID int, want string
 		}
 	}
 	t.Fatalf("cached node %d not found", nodeID)
+}
+
+func TestParseClashConfigDataDecryptsAgeProviderAndTopLevelPayloads(t *testing.T) {
+	x25519Secret, x25519Pub, err := mihomoage.GenX25519KeyPair()
+	if err != nil {
+		t.Fatalf("GenX25519KeyPair: %v", err)
+	}
+	pqSecret, pqPub, err := mihomoage.GenHybridKeyPair()
+	if err != nil {
+		t.Fatalf("GenHybridKeyPair: %v", err)
+	}
+
+	plainProviderYAML := []byte(`proxies:
+  - name: 直连|双栈
+    type: direct
+  - name: age-x25519-trojan
+    type: trojan
+    server: age-x25519.example.com
+    port: 443
+    password: secret-x25519
+`)
+	encX25519Provider, err := mihomoage.EncryptBytes(plainProviderYAML, x25519Pub)
+	if err != nil {
+		t.Fatalf("EncryptBytes x25519: %v", err)
+	}
+
+	plainPQTopYAML := []byte(`proxies:
+  - name: age-pq-vless
+    type: vless
+    server: age-pq.example.com
+    port: 443
+    uuid: 12345678-1234-1234-1234-123456789abc
+    tls: true
+`)
+	encPQTop, err := mihomoage.EncryptBytes(plainPQTopYAML, pqPub)
+	if err != nil {
+		t.Fatalf("EncryptBytes pq: %v", err)
+	}
+
+	var leakedSecretHeader string
+	var gotProviderUA string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if v := r.Header.Get("X-Age-Secret-Key"); v != "" {
+			leakedSecretHeader = v
+		}
+		if v := r.Header.Get("Age-Secret-Key"); v != "" {
+			leakedSecretHeader = v
+		}
+		switch r.URL.Path {
+		case "/provider.age":
+			gotProviderUA = r.Header.Get("User-Agent")
+			_, _ = w.Write(encX25519Provider)
+		case "/top.age":
+			_, _ = w.Write(encPQTop)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	// 1. Direct-only top-level proxies + age-encrypted proxy-provider with YAML header & age-secret-key
+	outerYAML := []byte(`base-provider: &base-provider
+  type: http
+  header:
+    User-Agent:
+      - clash-verge/v2.2.3
+proxies:
+  - name: 直连|双栈
+    type: direct
+  - name: 直连|IPv4优先
+    type: direct
+proxy-providers:
+  encrypted-sub:
+    <<: *base-provider
+    url: "` + server.URL + `/provider.age"
+    age-secret-key: "` + x25519Secret + `"
+`)
+	config, errYaml, providerErr := parseClashConfigData(context.Background(), server.Client(), server.URL+"/outer.yaml", outerYAML, "", models.AirportRequestHeaders{
+		{Key: "X-Age-Secret-Key", Value: pqSecret},
+	})
+	if errYaml != nil || providerErr != nil {
+		t.Fatalf("parse outerYAML with age provider failed: yamlErr=%v providerErr=%v", errYaml, providerErr)
+	}
+	if leakedSecretHeader != "" {
+		t.Fatalf("X-Age-Secret-Key was leaked in outbound HTTP request: %q", leakedSecretHeader)
+	}
+	if gotProviderUA != "clash-verge/v2.2.3" {
+		t.Fatalf("provider User-Agent = %q, want clash-verge/v2.2.3 from provider header", gotProviderUA)
+	}
+	if len(config.Proxies) != 1 || config.Proxies[0].Name != "age-x25519-trojan" {
+		t.Fatalf("decrypted provider proxies = %+v, want [age-x25519-trojan]", config.Proxies)
+	}
+
+	// 2. Top-level age-encrypted subscription decrypted via X-Age-Secret-Key header (post-quantum hybrid key)
+	topCfg, topYamlErr, topProviderErr := parseClashConfigData(context.Background(), server.Client(), server.URL+"/top.age", encPQTop, "clash-verge/v2.2.3", models.AirportRequestHeaders{
+		{Key: "X-Age-Secret-Key", Value: pqSecret},
+	})
+	if topYamlErr != nil || topProviderErr != nil {
+		t.Fatalf("top-level age decryption failed: yamlErr=%v providerErr=%v", topYamlErr, topProviderErr)
+	}
+	if len(topCfg.Proxies) != 1 || topCfg.Proxies[0].Name != "age-pq-vless" {
+		t.Fatalf("top-level decrypted proxies = %+v, want [age-pq-vless]", topCfg.Proxies)
+	}
+
+	// 3. Top-level age-encrypted subscription decrypted via URL #fragment
+	fragCfg, fragYamlErr, fragProviderErr := parseClashConfigData(context.Background(), server.Client(), server.URL+"/top.age#"+pqSecret, encPQTop, "", nil)
+	if fragYamlErr != nil || fragProviderErr != nil || len(fragCfg.Proxies) != 1 {
+		t.Fatalf("fragment age decryption failed: yamlErr=%v providerErr=%v count=%d", fragYamlErr, fragProviderErr, len(fragCfg.Proxies))
+	}
+
+	// 4. Missing age-secret-key returns explicit guidance
+	_, missingErr, _ := parseClashConfigData(context.Background(), server.Client(), server.URL+"/top.age", encPQTop, "", nil)
+	if missingErr == nil || !strings.Contains(missingErr.Error(), "age-secret-key") {
+		t.Fatalf("expected explicit missing age-secret-key error, got: %v", missingErr)
+	}
+}
+
+func TestAirportSyncReportsUnsupportedProtocolSummaryWhenAllNodesFail(t *testing.T) {
+	setupSubscriptionCountryBackfillTestDB(t)
+	airport := newAirportSyncTestAirport(t, "masque-only", "https://example.test/masque")
+	var config ClashConfig
+	if err := yaml.Unmarshal([]byte(`proxies:
+  - name: 直连|双栈
+    type: direct
+  - name: MASQUE-01
+    type: masque
+    server: 162.159.198.1
+    port: 443
+  - name: MASQUE-02
+    type: masque
+    server: 162.159.198.2
+    port: 443
+`), &config); err != nil {
+		t.Fatalf("yaml unmarshal: %v", err)
+	}
+	if len(config.Proxies) != 2 {
+		t.Fatalf("expected direct pseudo-node stripped leaving 2 masque proxies, got %d", len(config.Proxies))
+	}
+	_, err := scheduleClashToNodeLinks(context.Background(), airport.ID, config.Proxies, airport.Name, nil, nil, false)
+	if err == nil {
+		t.Fatal("expected error when all remaining proxies use unsupported masque protocol")
+	}
+	if !strings.Contains(err.Error(), "masque×2") {
+		t.Fatalf("expected unsupported protocol summary masque×2 in error, got: %v", err)
+	}
 }

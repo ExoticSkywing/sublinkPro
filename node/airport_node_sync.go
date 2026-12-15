@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sublink/models"
@@ -30,6 +31,22 @@ func (names syncNodeNames) add(hash, name string) {
 	names[hash][name] = true
 }
 
+func formatFailedProtocolCounts(counts map[string]int) string {
+	if len(counts) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s×%d", k, counts[k]))
+	}
+	return strings.Join(parts, ", ")
+}
+
 func syncAirportNodes(ctx context.Context, airport *models.Airport, subName string, proxies []protocol.Proxy, reporter TaskReporter, incomplete bool, filterSummaryJSON ...string) (airportNodeSyncResult, error) {
 	result := airportNodeSyncResult{incomplete: incomplete}
 	// Use pre-numbering names to identify deliberately distinct names sharing a config.
@@ -40,20 +57,37 @@ func syncAirportNodes(ctx context.Context, airport *models.Airport, subName stri
 	proxies = applyAirportIntraNodeUniquify(airport, proxies)
 	requestedNames := make(syncNodeNames)
 	candidates := make([]models.Node, 0, len(proxies))
+	failedProtoCounts := make(map[string]int)
+	failedCount := 0
+	const maxPerNodeWarnLogs = 5
 	for index, proxy := range proxies {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
 		node, err := buildAirportSyncNode(airport, subName, proxy, index+1)
 		if err != nil {
-			utils.Warn("节点【%s】无法转换，保留可能受影响的旧节点: %v", proxy.Name, err)
+			failedCount++
+			protoName := strings.ToLower(strings.TrimSpace(proxy.Type))
+			if protoName == "" {
+				protoName = "unknown"
+			}
+			failedProtoCounts[protoName]++
+			if failedCount <= maxPerNodeWarnLogs {
+				utils.Warn("节点【%s】(type=%s) 无法转换，保留可能受影响的旧节点: %v", proxy.Name, protoName, err)
+			}
 			result.incomplete = true
 			continue
 		}
 		requestedNames.add(node.ContentHash, originalNames[index])
 		candidates = append(candidates, node)
 	}
+	if failedCount > maxPerNodeWarnLogs {
+		utils.Warn("订阅【%s】另有 %d 个节点无法转换（协议分布: %s）", subName, failedCount-maxPerNodeWarnLogs, formatFailedProtocolCounts(failedProtoCounts))
+	}
 	if len(candidates) == 0 && result.incomplete {
+		if summary := formatFailedProtocolCounts(failedProtoCounts); summary != "" {
+			return result, fmt.Errorf("订阅获取或转换不完整，未找到可导入的节点（包含暂不支持或无效的协议: %s）", summary)
+		}
 		return result, fmt.Errorf("订阅获取或转换不完整，未找到可导入的节点")
 	}
 

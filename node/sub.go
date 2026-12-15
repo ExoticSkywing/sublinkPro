@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +24,7 @@ import (
 	"sublink/utils"
 	"time"
 
+	mihomoage "github.com/metacubex/mihomo/component/age"
 	"gopkg.in/yaml.v3"
 )
 
@@ -154,9 +157,11 @@ type ClashConfig struct {
 }
 
 type ClashProxyProvider struct {
-	Type    string           `yaml:"type"`
-	URL     string           `yaml:"url"`
-	Proxies []protocol.Proxy `yaml:"proxies"`
+	Type         string              `yaml:"type"`
+	URL          string              `yaml:"url"`
+	Proxies      []protocol.Proxy    `yaml:"proxies"`
+	AgeSecretKey string              `yaml:"age-secret-key"`
+	Header       map[string][]string `yaml:"header"`
 }
 
 type ClashProxyGroup struct {
@@ -192,11 +197,123 @@ func (c *ClashConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 
-	c.Proxies = raw.Proxies
-	c.ProxyProviders = raw.ProxyProviders
+	c.Proxies = filterBuiltinPseudoProxies(raw.Proxies)
+	if len(raw.ProxyProviders) > 0 {
+		cleanedProviders := make(map[string]ClashProxyProvider, len(raw.ProxyProviders))
+		for name, provider := range raw.ProxyProviders {
+			provider.Proxies = filterBuiltinPseudoProxies(provider.Proxies)
+			cleanedProviders[name] = provider
+		}
+		c.ProxyProviders = cleanedProviders
+	} else {
+		c.ProxyProviders = nil
+	}
 	c.ProxyGroups = raw.ProxyGroups
 	c.ProxyProviderOrder = orderedClashProxyProviderNames(value)
 	return nil
+}
+
+// isBuiltinPseudoProxyType 判断是否为 Clash / Mihomo 内置伪出站类型（如 direct / reject / dns / pass 等非远端服务器节点）。
+func isBuiltinPseudoProxyType(proxyType string) bool {
+	switch strings.ToLower(strings.TrimSpace(proxyType)) {
+	case "direct", "dns", "reject", "reject-drop", "pass", "compatible", "rematch":
+		return true
+	default:
+		return false
+	}
+}
+
+func filterBuiltinPseudoProxies(proxies []protocol.Proxy) []protocol.Proxy {
+	if len(proxies) == 0 {
+		return nil
+	}
+	filtered := make([]protocol.Proxy, 0, len(proxies))
+	for _, proxy := range proxies {
+		if isBuiltinPseudoProxyType(proxy.Type) {
+			continue
+		}
+		filtered = append(filtered, proxy)
+	}
+	return filtered
+}
+
+func isLocalAgeSecretHeaderKey(key string) bool {
+	return strings.EqualFold(strings.TrimSpace(key), "X-Age-Secret-Key") ||
+		strings.EqualFold(strings.TrimSpace(key), "Age-Secret-Key")
+}
+
+func splitAgeSecretKeys(rawKeys ...string) []string {
+	seen := make(map[string]bool)
+	result := make([]string, 0)
+	for _, raw := range rawKeys {
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\r' || r == '\n'
+		}) {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") || seen[trimmed] {
+				continue
+			}
+			seen[trimmed] = true
+			result = append(result, trimmed)
+		}
+	}
+	return result
+}
+
+// collectLocalAgeSecretKeys 收集用于本地解密 age 订阅的私钥（URL #fragment、本地专用请求头 X-Age-Secret-Key、环境变量），这些私钥绝不随 HTTP 请求外发。
+func collectLocalAgeSecretKeys(rawURL string, requestHeaders models.AirportRequestHeaders) []string {
+	candidates := make([]string, 0, len(requestHeaders)+3)
+	if parsed, err := url.Parse(strings.TrimSpace(rawURL)); err == nil && parsed.Fragment != "" {
+		frag := strings.TrimSpace(parsed.Fragment)
+		if decodedFrag, errUnescape := url.QueryUnescape(frag); errUnescape == nil {
+			frag = strings.TrimSpace(decodedFrag)
+		}
+		lowerFrag := strings.ToLower(frag)
+		upperFrag := strings.ToUpper(frag)
+		switch {
+		case strings.HasPrefix(lowerFrag, "age-secret-key="):
+			candidates = append(candidates, frag[len("age-secret-key="):])
+		case strings.HasPrefix(upperFrag, "AGE-SECRET-KEY-1") || strings.HasPrefix(upperFrag, "AGE-SECRET-KEY-PQ-1"):
+			candidates = append(candidates, frag)
+		}
+	}
+	for _, header := range requestHeaders {
+		if isLocalAgeSecretHeaderKey(header.Key) && strings.TrimSpace(header.Value) != "" {
+			candidates = append(candidates, header.Value)
+		}
+	}
+	if envKey := strings.TrimSpace(os.Getenv("SUBLINK_AGE_SECRET_KEY")); envKey != "" {
+		candidates = append(candidates, envKey)
+	}
+	if envKey := strings.TrimSpace(os.Getenv("CLASH_AGE_SECRET_KEY")); envKey != "" {
+		candidates = append(candidates, envKey)
+	}
+	return splitAgeSecretKeys(candidates...)
+}
+
+// decryptAgePayloadIfNeeded 检测并解密 Mihomo 兼容的 age armor 加密订阅负载；若非 age 密文则原样返回。
+func decryptAgePayloadIfNeeded(data []byte, secretKeys ...string) ([]byte, error) {
+	keys := splitAgeSecretKeys(secretKeys...)
+	if len(keys) > 0 {
+		if err := mihomoage.VeritySecretKeys(keys...); err != nil {
+			return nil, fmt.Errorf("无效的 age-secret-key: %w", err)
+		}
+	}
+
+	trimmed := bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	trimmed = bytes.TrimLeft(trimmed, " \t\r\n")
+	if !bytes.HasPrefix(trimmed, []byte(mihomoage.FileHeader)) {
+		return data, nil
+	}
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("检测到 age 加密订阅内容，但未提供 age-secret-key（可在机场自定义请求头配置 X-Age-Secret-Key，或由 proxy-providers 声明 age-secret-key）")
+	}
+
+	decrypted, err := mihomoage.DecryptBytes(trimmed, keys...)
+	if err != nil {
+		return nil, fmt.Errorf("age 订阅解密失败: %w", err)
+	}
+	return decrypted, nil
 }
 
 func orderedClashProxyProviderNames(value *yaml.Node) []string {
@@ -259,15 +376,61 @@ func applyRequestHeaders(req *http.Request, userAgent string, requestHeaders mod
 	req.Header.Set("User-Agent", resolvedUserAgent)
 
 	for _, header := range requestHeaders {
-		if header.Key == "" || strings.EqualFold(header.Key, "User-Agent") {
+		if header.Key == "" || strings.EqualFold(header.Key, "User-Agent") || isLocalAgeSecretHeaderKey(header.Key) {
 			continue
 		}
 		req.Header.Add(header.Key, header.Value)
 	}
 }
 
+func applyProviderYAMLHeaders(req *http.Request, explicitUserAgent string, providerHeaders map[string][]string) {
+	if len(providerHeaders) == 0 {
+		return
+	}
+	for key, values := range providerHeaders {
+		trimmedKey := strings.TrimSpace(key)
+		if trimmedKey == "" || isLocalAgeSecretHeaderKey(trimmedKey) || len(values) == 0 {
+			continue
+		}
+		if strings.EqualFold(trimmedKey, "User-Agent") {
+			// 若用户在机场配置里显式指定了 UA，则优先尊重用户配置；否则采用 provider 声明的首个非空 UA。
+			if strings.TrimSpace(explicitUserAgent) != "" {
+				continue
+			}
+			for _, v := range values {
+				if ua := strings.TrimSpace(v); ua != "" {
+					req.Header.Set("User-Agent", ua)
+					break
+				}
+			}
+			continue
+		}
+		if req.Header.Get(trimmedKey) != "" {
+			continue
+		}
+		for _, v := range values {
+			if val := strings.TrimSpace(v); val != "" {
+				req.Header.Add(trimmedKey, val)
+			}
+		}
+	}
+}
+
+func canonicalSubscriptionURL(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	parsed.Fragment = ""
+	return parsed.String()
+}
+
 func expandClashProxyProviders(ctx context.Context, client *http.Client, rootSubscriptionURL string, config *ClashConfig, userAgent string, requestHeaders models.AirportRequestHeaders) error {
-	providers := selectClashProxyProviders(config)
+	providers := selectClashProxyProviders(config, rootSubscriptionURL)
 	if len(providers) == 0 {
 		return nil
 	}
@@ -276,10 +439,11 @@ func expandClashProxyProviders(ctx context.Context, client *http.Client, rootSub
 	}
 
 	rootHost := normalizedURLHost(rootSubscriptionURL)
+	extraAgeKeys := collectLocalAgeSecretKeys(rootSubscriptionURL, requestHeaders)
 	providerErrors := make([]string, 0)
 	for _, item := range providers {
 		if len(item.Provider.Proxies) > 0 {
-			config.Proxies = append(config.Proxies, item.Provider.Proxies...)
+			config.Proxies = append(config.Proxies, filterBuiltinPseudoProxies(item.Provider.Proxies)...)
 			continue
 		}
 
@@ -294,7 +458,13 @@ func expandClashProxyProviders(ctx context.Context, client *http.Client, rootSub
 			continue
 		}
 
-		providerProxies, err := fetchClashProxyProvider(ctx, client, item.Name, providerURL, rootHost, userAgent, requestHeaders)
+		providerAgeKeys := make([]string, 0, 1+len(extraAgeKeys))
+		if strings.TrimSpace(item.Provider.AgeSecretKey) != "" {
+			providerAgeKeys = append(providerAgeKeys, item.Provider.AgeSecretKey)
+		}
+		providerAgeKeys = append(providerAgeKeys, extraAgeKeys...)
+
+		providerProxies, err := fetchClashProxyProviderWithOptions(ctx, client, item.Name, providerURL, rootHost, userAgent, requestHeaders, item.Provider.Header, providerAgeKeys...)
 		config.Proxies = append(config.Proxies, providerProxies...)
 		if err != nil {
 			utils.Warn("proxy-provider【%s】获取或解析失败: %v", item.Name, err)
@@ -308,7 +478,7 @@ func expandClashProxyProviders(ctx context.Context, client *http.Client, rootSub
 	return nil
 }
 
-func selectClashProxyProviders(config *ClashConfig) []namedClashProxyProvider {
+func selectClashProxyProviders(config *ClashConfig, rootSubscriptionURL ...string) []namedClashProxyProvider {
 	if config == nil || len(config.ProxyProviders) == 0 {
 		return nil
 	}
@@ -333,21 +503,26 @@ func selectClashProxyProviders(config *ClashConfig) []namedClashProxyProvider {
 
 	providers := make([]namedClashProxyProvider, 0, len(referencedNames))
 	seenNames := make(map[string]bool, len(referencedNames))
-	seenURLs := make(map[string]bool, len(referencedNames))
+	seenURLs := make(map[string]bool, len(referencedNames)+1)
+	if len(rootSubscriptionURL) > 0 {
+		if rootCanonical := canonicalSubscriptionURL(rootSubscriptionURL[0]); rootCanonical != "" {
+			seenURLs[rootCanonical] = true
+		}
+	}
 	for _, providerName := range referencedNames {
 		provider, ok := config.ProxyProviders[providerName]
 		if !ok {
 			continue
 		}
 
-		providerURL := strings.TrimSpace(provider.URL)
-		// 同一 URL 的 provider 只拉取一次，保留首次声明，避免重复外呼和重复节点。
-		if seenNames[providerName] || (providerURL != "" && seenURLs[providerURL]) {
+		providerCanonicalURL := canonicalSubscriptionURL(provider.URL)
+		// 同一 URL 的 provider（或自引用根订阅 URL）只拉取一次，保留首次声明，避免递归/重复外呼和重复节点。
+		if seenNames[providerName] || (providerCanonicalURL != "" && seenURLs[providerCanonicalURL]) {
 			continue
 		}
 		seenNames[providerName] = true
-		if providerURL != "" {
-			seenURLs[providerURL] = true
+		if providerCanonicalURL != "" {
+			seenURLs[providerCanonicalURL] = true
 		}
 
 		providers = append(providers, namedClashProxyProvider{Name: providerName, Provider: provider})
@@ -377,7 +552,11 @@ func orderedClashProviderNames(config *ClashConfig) []string {
 	return providerNames
 }
 
-func fetchClashProxyProvider(ctx context.Context, client *http.Client, providerName string, providerURL string, rootSubscriptionHost string, userAgent string, requestHeaders models.AirportRequestHeaders) ([]protocol.Proxy, error) {
+func fetchClashProxyProvider(ctx context.Context, client *http.Client, providerName string, providerURL string, rootSubscriptionHost string, userAgent string, requestHeaders models.AirportRequestHeaders, ageSecretKeys ...string) ([]protocol.Proxy, error) {
+	return fetchClashProxyProviderWithOptions(ctx, client, providerName, providerURL, rootSubscriptionHost, userAgent, requestHeaders, nil, ageSecretKeys...)
+}
+
+func fetchClashProxyProviderWithOptions(ctx context.Context, client *http.Client, providerName string, providerURL string, rootSubscriptionHost string, userAgent string, requestHeaders models.AirportRequestHeaders, providerHeaders map[string][]string, ageSecretKeys ...string) ([]protocol.Proxy, error) {
 	parsedProviderURL, err := validateClashProviderURL(providerURL)
 	if err != nil {
 		return nil, err
@@ -392,6 +571,7 @@ func fetchClashProxyProvider(ctx context.Context, client *http.Client, providerN
 	} else {
 		applyRequestHeaders(req, userAgent, nil)
 	}
+	applyProviderYAMLHeaders(req, userAgent, providerHeaders)
 
 	providerClient := newClashProviderHTTPClient(client, rootSubscriptionHost, userAgent, requestHeaders)
 	resp, err := providerClient.Do(req)
@@ -412,7 +592,7 @@ func fetchClashProxyProvider(ctx context.Context, client *http.Client, providerN
 		return nil, fmt.Errorf("provider 响应超过大小限制 %d bytes", providerResponseSizeLimit)
 	}
 
-	proxies, err := parseClashProviderPayload(data)
+	proxies, err := parseClashProviderPayload(data, ageSecretKeys...)
 	if err != nil && len(proxies) == 0 {
 		return nil, err
 	}
@@ -470,7 +650,13 @@ func removeCustomAirportHeaders(req *http.Request, requestHeaders models.Airport
 	}
 }
 
-func parseClashProviderPayload(data []byte) ([]protocol.Proxy, error) {
+func parseClashProviderPayload(data []byte, ageSecretKeys ...string) ([]protocol.Proxy, error) {
+	decrypted, ageErr := decryptAgePayloadIfNeeded(data, ageSecretKeys...)
+	if ageErr != nil {
+		return nil, ageErr
+	}
+	data = decrypted
+
 	var config ClashConfig
 	errYaml := yaml.Unmarshal(data, &config)
 	if errYaml == nil && len(config.Proxies) > 0 {
@@ -524,16 +710,23 @@ func parsePlainSubscriptionLinkProxies(data []byte) ([]protocol.Proxy, bool) {
 }
 
 func parseClashConfigData(ctx context.Context, client *http.Client, rootSubscriptionURL string, data []byte, userAgent string, requestHeaders models.AirportRequestHeaders) (ClashConfig, error, error) {
+	extraAgeKeys := collectLocalAgeSecretKeys(rootSubscriptionURL, requestHeaders)
+	decrypted, ageErr := decryptAgePayloadIfNeeded(data, extraAgeKeys...)
+	if ageErr != nil {
+		return ClashConfig{}, ageErr, ageErr
+	}
+	data = decrypted
+
 	var config ClashConfig
 	// 尝试解析 YAML
 	errYaml := yaml.Unmarshal(data, &config)
 	var providerErr error
-	if errYaml == nil && len(config.Proxies) == 0 && len(config.ProxyProviders) > 0 {
+	if errYaml == nil && len(config.ProxyProviders) > 0 {
 		providerErr = expandClashProxyProviders(ctx, client, rootSubscriptionURL, &config, userAgent, requestHeaders)
 	}
 
-	// 如果 YAML 解析失败或没有代理节点，尝试 Base64/明文链接解析，兼容 V2Ray 订阅。
-	if errYaml != nil || len(config.Proxies) == 0 {
+	// 如果 YAML 解析失败，或 YAML 中未解析出任何代理节点且未发生明确的 provider 错误，尝试 Base64/明文链接解析，兼容 V2Ray 订阅。
+	if errYaml != nil || (len(config.Proxies) == 0 && providerErr == nil) {
 		proxies, incomplete := parseSubscriptionLinkProxies(data)
 		config.Proxies = append(config.Proxies, proxies...)
 		config.incompleteLinks = incomplete

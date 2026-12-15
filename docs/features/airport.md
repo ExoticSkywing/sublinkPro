@@ -19,10 +19,10 @@ SublinkPro provides complete airport subscription management. It can convert sub
 
 ### Clash / mihomo `proxy-providers` compatibility
 
-- Airport subscription import supports `proxy-providers` in Clash / mihomo YAML. If top level `proxies` is missing but providers contain nodes, those provider nodes are expanded and imported as normal nodes.
+- Airport subscription import supports `proxy-providers` in Clash / mihomo YAML alongside top-level `proxies` (automatically ignoring built-in pseudo-outbounds such as `direct`, `reject`, `dns`, `pass`, `compatible`, and `rematch`, and skipping self-referencing provider URLs).
 - The system currently fetches remote providers with `type: http`, reusing the airport subscription's proxy download and ignore TLS certificate verification behavior. Provider requests always carry User-Agent. Custom Header values are inherited only when the provider URL and root subscription URL have the same host. Cross host providers and cross host redirects do not carry custom Header values.
 - The system first expands providers referenced by `proxy-groups[].use`. If groups enable `include-all` / `include-all-providers`, or if no group references any provider, all HTTP providers are expanded in declared order.
-- Provider responses support standard YAML top level `proxies`. If a provider returns base64 or plaintext URI line lists, they are parsed with normal subscription link compatibility.
+- Both top-level subscription payloads and provider responses natively support Mihomo `age` armor decryption (`age-secret-key` on `proxy-providers`, local-only `X-Age-Secret-Key` custom header, URL `#AGE-SECRET-KEY-...` fragment, or `CLASH_AGE_SECRET_KEY`), including `X25519` and post-quantum hybrid `MLKEM768-X25519` keys, as well as standard YAML top-level `proxies`, base64, or plaintext URI line lists.
 - Local `file` providers, provider cache, scheduled health checks, full mihomo override semantics, and a provider's own `proxy` routing are not implemented. These runtime features should still be handled by Clash / mihomo clients.
 
 ### VLESS / XHTTP compatibility
