@@ -41,9 +41,9 @@ var defaultDNSBLZones = []dnsblZoneDef{
 	{ID: "backscatterer", Name: "Backscatterer", Zone: "ips.backscatterer.org", Kind: "mail"},
 	{ID: "lashback", Name: "LashBack UBL", Zone: "ubl.unsubscore.com", Kind: "mail"},
 	{ID: "sorbs", Name: "SORBS", Zone: "dnsbl.sorbs.net", Kind: "mail"},
-	{ID: "interserver", Name: "InterServer", Zone: "rbl.interserver.net", Kind: "abuse"},
+	{ID: "interserver", Name: "InterServer", Zone: "rbl.interserver.net", Kind: "mail"},
+	{ID: "s5h", Name: "S5H", Zone: "all.s5h.net", Kind: "mail"},
 	{ID: "blocklistde", Name: "blocklist.de", Zone: "bl.blocklist.de", Kind: "abuse"},
-	{ID: "s5h", Name: "S5H", Zone: "all.s5h.net", Kind: "abuse"},
 	{ID: "dronebl", Name: "DroneBL", Zone: "dnsbl.dronebl.org", Kind: "abuse", ProxyCodes: []int{8, 9, 10, 11, 14, 19}},
 	{ID: "dantor", Name: "dan.me.uk Tor", Zone: "tor.dan.me.uk", Kind: "tor"},
 }

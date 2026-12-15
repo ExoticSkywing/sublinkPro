@@ -513,6 +513,13 @@ func RunMigrations() error {
 		utils.Error("执行迁移 0050_add_airport_circuit_breaker_and_recalibrate_v21 失败: %v", err)
 	}
 
+	// 0051_recalibrate_purity_v22_de_paranoia - 修复旧版负分缓存占位、清洗 S5H 单表误杀 D·75 / B·34 硬天花板扎堆 / RIR 空注册国与 1~2 邻居断层缓存
+	if err := database.RunCustomMigration("0051_recalibrate_purity_v22_de_paranoia", func() error {
+		return migrateRecalibratePurityV22DeParanoia(db)
+	}); err != nil {
+		utils.Error("执行迁移 0051_recalibrate_purity_v22_de_paranoia 失败: %v", err)
+	}
+
 	if err := database.RunCustomMigration("0024_migrate_legacy_webhook_settings", func() error {
 		legacyURL, _ := GetSetting("webhook_url")
 		legacyMethod, _ := GetSetting("webhook_method")
@@ -1905,5 +1912,74 @@ func migrateAirportCircuitBreakerAndRecalibrateV21(db *gorm.DB) error {
 	}
 
 	utils.Info("迁移 0050 完成：清理机房纯净度缓存 %d 条，重置待 v2.1 重算机房节点 %d 个，归一化国家码 %d 个", deletedCaches, resetNodes, normalizedCountry)
+	return nil
+}
+
+// migrateRecalibratePurityV22DeParanoia 执行 Purity v2.2 去玄学化迁移：
+// 1. 修正早期 v1 缓存外层遗留的 purity_score < 0（如 S · -1）为 0；
+// 2. 定向清除受 S5H/InterServer/Barracuda 邮件表一票死刑、B·34 硬封顶扎堆、RIR 429 空注册国及 /24 1~2 邻居断层影响的缓存，并重置对应节点免测时间戳以触发 v2.2 重刷。
+func migrateRecalibratePurityV22DeParanoia(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+
+	var fixedNegCache, fixedNegNodes int64
+	if db.Migrator().HasTable(&LandingIPPurityCache{}) {
+		res := db.Table("landing_ip_purity_caches").
+			Where("purity_score < 0 AND COALESCE(purity_tier, '') != ''").
+			UpdateColumn("purity_score", 0)
+		if res.Error != nil {
+			return fmt.Errorf("迁移 0051 修复负分缓存失败: %w", res.Error)
+		}
+		fixedNegCache = res.RowsAffected
+	}
+	if db.Migrator().HasTable(&Node{}) && db.Migrator().HasColumn(&Node{}, "purity_score") && db.Migrator().HasColumn(&Node{}, "purity_tier") {
+		res := db.Table("nodes").
+			Where("purity_score < 0 AND COALESCE(purity_tier, '') != ''").
+			UpdateColumn("purity_score", 0)
+		if res.Error != nil {
+			return fmt.Errorf("迁移 0051 修复节点负分失败: %w", res.Error)
+		}
+		fixedNegNodes = res.RowsAffected
+	}
+
+	affectedIPs := make([]string, 0, 128)
+	if db.Migrator().HasTable(&LandingIPPurityCache{}) {
+		const cond = `(purity_tier = 'B' AND purity_score = 34)
+			OR COALESCE(report_json, '') LIKE '%"S5H"%'
+			OR COALESCE(report_json, '') LIKE '%"InterServer"%'
+			OR COALESCE(report_json, '') LIKE '%"Barracuda"%'
+			OR COALESCE(report_json, '') LIKE '%"regCountry":""%'
+			OR COALESCE(report_json, '') LIKE '%"cidrHitsIn24":1%'
+			OR COALESCE(report_json, '') LIKE '%"cidrHitsIn24":2%'`
+
+		if err := db.Table("landing_ip_purity_caches").
+			Where(cond).
+			Pluck("landing_ip", &affectedIPs).Error; err != nil {
+			return fmt.Errorf("迁移 0051 查询受影响缓存 IP 失败: %w", err)
+		}
+
+		if len(affectedIPs) > 0 {
+			if err := db.Table("landing_ip_purity_caches").
+				Where("landing_ip IN ?", affectedIPs).
+				Delete(&LandingIPPurityCache{}).Error; err != nil {
+				return fmt.Errorf("迁移 0051 删除受影响缓存失败: %w", err)
+			}
+		}
+	}
+
+	var resetNodes int64
+	if len(affectedIPs) > 0 && db.Migrator().HasTable(&Node{}) && db.Migrator().HasColumn(&Node{}, "landing_ip") && db.Migrator().HasColumn(&Node{}, "quality_check_at") {
+		res := db.Table("nodes").
+			Where("landing_ip IN ? AND COALESCE(quality_check_at, '') != ''", affectedIPs).
+			UpdateColumn("quality_check_at", "")
+		if res.Error != nil {
+			return fmt.Errorf("迁移 0051 重置受影响节点免测时间失败: %w", res.Error)
+		}
+		resetNodes = res.RowsAffected
+	}
+
+	utils.Info("迁移 0051 完成：修复负分缓存 %d 条/节点 %d 个，定向清洗待 v2.2 重算缓存 %d 条，重置对应节点 %d 个",
+		fixedNegCache, fixedNegNodes, len(affectedIPs), resetNodes)
 	return nil
 }

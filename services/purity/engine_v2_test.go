@@ -727,4 +727,188 @@ func TestPurityV21BenchmarksDO1386816149AndOVH1671142081(t *testing.T) {
 			t.Fatalf("167.114.20.81 with proxy+DroneBL must NOT get clean /24 ASN buffer, got %+v", f)
 		}
 	})
+
+	t.Run("v2.2 de-paranoia: 163.61.74.156 residential/ISP with S5H historical DNSBL is ~77 good (not D·75) while 165.227.0.116 DO + S5H lands ~53 B/C", func(t *testing.T) {
+		bFalse, bTrue := false, true
+
+		// 1. 163.61.74.156 (VNPT AS45899 residential/ISP + S5H mail/policy DNSBL + Scamalytics 50)
+		vnpt := FusePurityReport(PurityInput{
+			IP:             "163.61.74.156",
+			HasIPQuery:     true,
+			IPQuery:        IPQueryDetail{RiskScore: 0, IsDatacenter: false, IsProxy: false, Country: "VN", ASN: "AS45899", Org: "VNPT Corp"},
+			HasProxyCheck:  true,
+			ProxyCheck:     ProxyCheckDetail{Risk: 0, IsProxy: false, Type: "Business", Provider: "VNPT Corp", Country: "VN", ASN: "AS45899"},
+			HasScamalytics: true,
+			Scamalytics:    ScamalyticsDetail{Score: 50},
+			Observations: []models.PurityProviderObservation{
+				{ID: "ipapiis", Label: "ipapi.is", Status: "ok", Weight: 0.9, RiskWeight: 0.8, GeoFamily: "ipapiis", GeoVote: true, Country: "VN", IsDatacenter: &bFalse, IsMobile: &bTrue, IsProxy: &bFalse, RiskScore: intPtr(40), ASN: "AS45899", ASNType: "isp"},
+				{ID: "iplocate", Label: "IPLocate", Status: "ok", Weight: 0.9, GeoFamily: "iplocate", GeoVote: true, Country: "VN", IsDatacenter: &bFalse, IsProxy: &bFalse},
+				{ID: "ipapi", Label: "ip-api.com", Status: "ok", Weight: 0.8, GeoFamily: "ipapi", GeoVote: true, Country: "VN", IsDatacenter: &bFalse, IsMobile: &bTrue, IsProxy: &bFalse},
+				{ID: "riperir", Label: "RIPEstat RIR", Status: "ok", RegCountry: "VN", RegWeight: 0.9},
+			},
+			CIDR: &models.PurityCIDRInput{
+				LoadedLists:        17,
+				LoadedAddressLists: 7,
+				X4BDatacenter:      &bFalse,
+				X4BVPN:             &bFalse,
+				NeighborsIn24:      0,
+			},
+			ASN: &models.PurityASNInput{
+				ASN:             "AS45899",
+				Name:            "VNPT Corp",
+				Type:            "isp",
+				KnownISP:        true,
+				AbusePer10k:     0.2,
+				AbuseMultiplier: 1.2,
+			},
+			DNSBL: &models.PurityDNSBLInput{
+				Checked:  14,
+				Hits:     []string{"S5H"},
+				MailHits: 1, // S5H in v2.2 is classified as mail/policy, NOT Tier-1 abuse
+			},
+			CheckedAt: time.Now().UTC(),
+		})
+		if vnpt.BlacklistHits != 0 || vnpt.Tier == models.PurityTierD || vnpt.Tier == models.PurityTierS {
+			t.Fatalf("163.61.74.156 should have 0 hard blacklistHits and land in A/B (neither S nor D), got tier=%s score=%d clean=%d bl=%d",
+				vnpt.Tier, vnpt.Score, vnpt.CleanScore, vnpt.BlacklistHits)
+		}
+		if vnpt.CleanScore < 72 || vnpt.CleanScore > 83 {
+			t.Fatalf("163.61.74.156 cleanScore=%d (want ~77 matching IPPure), factors=%+v", vnpt.CleanScore, vnpt.Factors)
+		}
+
+		// 2. 165.227.0.116 (DigitalOcean AS14061 + S5H): datacenter + S5H resonance keeps it out of A/<30 (~48..60 cleanScore, matching IPPure 53), without D·75 clamp
+		doS5H := FusePurityReport(PurityInput{
+			IP:            "165.227.0.116",
+			HasIPPure:     true,
+			IPPure:        IPPureDetail{FraudScore: 47, IsResidential: false, IsBroadcast: false},
+			HasIPQuery:    true,
+			IPQuery:       IPQueryDetail{RiskScore: 0, IsDatacenter: true, IsProxy: false, Country: "US", ASN: "AS14061"},
+			HasProxyCheck: true,
+			ProxyCheck:    ProxyCheckDetail{Risk: 33, IsProxy: false, Type: "Hosting", Country: "US", ASN: "AS14061"},
+			Observations: []models.PurityProviderObservation{
+				{ID: "blackbox", Label: "Blackbox v3", Status: "ok", Weight: 0.5, IsDatacenter: &bTrue, IsProxy: &bFalse},
+				{ID: "iplocate", Label: "IPLocate", Status: "ok", Weight: 0.9, GeoFamily: "iplocate", GeoVote: true, Country: "US", IsDatacenter: &bTrue, IsProxy: &bFalse},
+				{ID: "riperir", Label: "RIPEstat RIR", Status: "ok", RegCountry: "US", RegWeight: 0.9},
+				{ID: "ipwhois", Label: "ipwho.is", Status: "ok", GeoFamily: "ipwhois", GeoVote: true, Country: "US"},
+			},
+			CIDR: &models.PurityCIDRInput{
+				LoadedLists:        17,
+				LoadedAddressLists: 7,
+				X4BDatacenter:      &bTrue,
+				NeighborsIn24:      0,
+			},
+			ASN: &models.PurityASNInput{
+				ASN:             "AS14061",
+				Name:            "DigitalOcean, LLC",
+				Type:            "hosting",
+				KnownHosting:    true,
+				AbusePer10k:     9.7,
+				AbuseMultiplier: 25.1,
+			},
+			DNSBL: &models.PurityDNSBLInput{
+				Checked:  14,
+				Hits:     []string{"S5H"},
+				MailHits: 1,
+			},
+			CheckedAt: time.Now().UTC(),
+		})
+		if doS5H.Tier == models.PurityTierA || doS5H.Tier == models.PurityTierS || doS5H.Tier == models.PurityTierD {
+			t.Fatalf("165.227.0.116 should land in B/C (barred from A/<30, not D·75), got tier=%s score=%d clean=%d",
+				doS5H.Tier, doS5H.Score, doS5H.CleanScore)
+		}
+		if doS5H.CleanScore < 45 || doS5H.CleanScore > 60 || doS5H.Score < 40 {
+			t.Fatalf("165.227.0.116 cleanScore=%d score=%d, want cleanScore 45..60 (~53 IPPure), factors=%+v",
+				doS5H.CleanScore, doS5H.Score, doS5H.Factors)
+		}
+	})
+
+	t.Run("v2.2 de-paranoia: 138.68.29.103 clean native DO with 1 neighbor in /24 gets graduated buffer into A (<30) and broadcast DCs spread naturally", func(t *testing.T) {
+		bTrue, bFalse := true, false
+		do29 := FusePurityReport(PurityInput{
+			IP:            "138.68.29.103",
+			HasIPQuery:    true,
+			IPQuery:       IPQueryDetail{RiskScore: 0, IsDatacenter: true, IsProxy: false, Country: "US", ASN: "AS14061"},
+			HasProxyCheck: true,
+			ProxyCheck:    ProxyCheckDetail{Risk: 33, IsProxy: false, Type: "Hosting", Country: "US", ASN: "AS14061"},
+			Observations: []models.PurityProviderObservation{
+				{ID: "blackbox", Label: "Blackbox v3", Status: "ok", Weight: 0.5, IsDatacenter: &bTrue, IsProxy: &bFalse},
+				{ID: "iplocate", Label: "IPLocate", Status: "ok", Weight: 0.9, GeoFamily: "iplocate", GeoVote: true, Country: "US", IsDatacenter: &bTrue, IsProxy: &bFalse},
+				{ID: "ipapi", Label: "ip-api.com", Status: "ok", Weight: 0.8, GeoFamily: "ipapi", GeoVote: true, Country: "US", IsDatacenter: &bTrue, IsProxy: &bFalse},
+				{ID: "riperir", Label: "RIPEstat RIR", Status: "ok", RegCountry: "US", RegWeight: 0.9},
+				{ID: "ipwhois", Label: "ipwho.is", Status: "ok", GeoFamily: "ipwhois", GeoVote: true, Country: "US"},
+			},
+			CIDR: &models.PurityCIDRInput{
+				LoadedLists:        17,
+				LoadedAddressLists: 7,
+				X4BDatacenter:      &bTrue,
+				NeighborsIn24:      1,
+			},
+			ASN: &models.PurityASNInput{
+				ASN:             "AS14061",
+				Name:            "DigitalOcean, LLC",
+				Type:            "hosting",
+				KnownHosting:    true,
+				AbusePer10k:     9.7,
+				AbuseMultiplier: 25.1,
+			},
+			DNSBL:     &models.PurityDNSBLInput{Checked: 14},
+			CheckedAt: time.Now().UTC(),
+		})
+		if do29.Tier != models.PurityTierA || do29.Score >= 30 {
+			t.Fatalf("138.68.29.103 with 1 /24 neighbor should enter Tier A (<30), got tier=%s score=%d clean=%d factors=%+v",
+				do29.Tier, do29.Score, do29.CleanScore, do29.Factors)
+		}
+
+		// Broadcast datacenter differentiation: ultra-clean AWS broadcast vs noisy broadcast must NOT pile onto identical B·34
+		cleanBC := FusePurityReport(PurityInput{
+			IP:            "13.214.195.95",
+			HasIPQuery:    true,
+			IPQuery:       IPQueryDetail{RiskScore: 0, IsDatacenter: true, IsProxy: false, Country: "SG", ASN: "AS16509"},
+			HasProxyCheck: true,
+			ProxyCheck:    ProxyCheckDetail{Risk: 15, IsProxy: false, Type: "Hosting", Country: "SG", ASN: "AS16509"},
+			Observations: []models.PurityProviderObservation{
+				{ID: "iplocate", Label: "IPLocate", Status: "ok", Weight: 0.9, GeoFamily: "iplocate", GeoVote: true, Country: "SG", IsDatacenter: &bTrue, IsProxy: &bFalse},
+				{ID: "ipapi", Label: "ip-api.com", Status: "ok", Weight: 0.8, GeoFamily: "ipapi", GeoVote: true, Country: "SG", IsDatacenter: &bTrue, IsProxy: &bFalse},
+				{ID: "ipwhois", Label: "ipwho.is", Status: "ok", GeoFamily: "ipwhois", GeoVote: true, Country: "SG"},
+				{ID: "riperir", Label: "RIPEstat RIR", Status: "ok", RegCountry: "US", RegWeight: 0.9},
+			},
+			CIDR:      &models.PurityCIDRInput{LoadedLists: 17, LoadedAddressLists: 7, X4BDatacenter: &bTrue, NeighborsIn24: 0},
+			ASN:       &models.PurityASNInput{ASN: "AS16509", Name: "Amazon.com", Type: "hosting", KnownHosting: true, AbuseMultiplier: 1.4},
+			DNSBL:     &models.PurityDNSBLInput{Checked: 14},
+			CheckedAt: time.Now().UTC(),
+		})
+		noisyBC := FusePurityReport(PurityInput{
+			IP:            "139.162.114.13",
+			HasIPQuery:    true,
+			IPQuery:       IPQueryDetail{RiskScore: 0, IsDatacenter: true, IsProxy: false, Country: "JP", ASN: "AS63949"},
+			HasProxyCheck: true,
+			ProxyCheck:    ProxyCheckDetail{Risk: 33, IsProxy: false, Type: "Hosting", Country: "JP", ASN: "AS63949"},
+			Observations: []models.PurityProviderObservation{
+				{ID: "iplocate", Label: "IPLocate", Status: "ok", Weight: 0.9, GeoFamily: "iplocate", GeoVote: true, Country: "JP", IsDatacenter: &bTrue, IsProxy: &bFalse},
+				{ID: "ipapi", Label: "ip-api.com", Status: "ok", Weight: 0.8, GeoFamily: "ipapi", GeoVote: true, Country: "JP", IsDatacenter: &bTrue, IsProxy: &bFalse},
+				{ID: "ipwhois", Label: "ipwho.is", Status: "ok", GeoFamily: "ipwhois", GeoVote: true, Country: "JP"},
+				{ID: "riperir", Label: "RIPEstat RIR", Status: "ok", RegCountry: "NL", RegWeight: 0.9},
+			},
+			CIDR:      &models.PurityCIDRInput{LoadedLists: 17, LoadedAddressLists: 7, X4BDatacenter: &bTrue, NeighborsIn24: 5},
+			ASN:       &models.PurityASNInput{ASN: "AS63949", Name: "Akamai Connected Cloud", Type: "hosting", KnownHosting: true, AbuseMultiplier: 12.0},
+			DNSBL:     &models.PurityDNSBLInput{Checked: 14},
+			CheckedAt: time.Now().UTC(),
+		})
+		if cleanBC.Tier != models.PurityTierB || noisyBC.Tier != models.PurityTierB {
+			t.Fatalf("expected both broadcast DCs in Tier B, got clean=%s(%d) noisy=%s(%d)",
+				cleanBC.Tier, cleanBC.Score, noisyBC.Tier, noisyBC.Score)
+		}
+		if noisyBC.Score-cleanBC.Score < 5 {
+			t.Fatalf("expected clear gradient between clean broadcast (%d) and noisy broadcast (%d)", cleanBC.Score, noisyBC.Score)
+		}
+
+		// RIR CIDR prefix cache verification
+		ResetV2SourceCacheForTest()
+		storeCachedRIRCountry("138.68.0.0/16", "us")
+		cc, res, ok := lookupCachedRIRCountry("138.68.29.103")
+		if !ok || cc != "US" || res != "138.68.0.0/16" {
+			t.Fatalf("expected RIR prefix cache hit US for 138.68.29.103, got ok=%v cc=%q res=%q", ok, cc, res)
+		}
+		ResetV2SourceCacheForTest()
+	})
 }

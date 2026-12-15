@@ -420,6 +420,11 @@ func InspectTargetIP(ctx context.Context, targetIP string, deep bool, force bool
 		FromCache:          false,
 		CheckedAt:          now,
 	}
+	// 直连按目标 IP 观测/重刷无法直调 IPPure；若既有 v2 缓存或同落地 IP 兄弟节点已存有经真实代理采集的 L1 IPPure，予以无损继承避免冲掉
+	if preservedL1 := lookupGenuineV2IPPure(ip); preservedL1 != nil {
+		input.HasIPPure = true
+		input.IPPure = *preservedL1
+	}
 	if ipQueryDetail != nil {
 		input.HasIPQuery = true
 		input.IPQuery = *ipQueryDetail
@@ -470,6 +475,33 @@ func InspectTargetIP(ctx context.Context, targetIP string, deep bool, force bool
 		Report:           report,
 		MatchedNodeCount: matched,
 	}, nil
+}
+
+// lookupGenuineV2IPPure 从既有 v2 缓存或同落地 IP 节点报告中提取经真实代理采集过的 L1 IPPure 明细（仅限 Version>=2，杜绝旧版自中毒数据）。
+func lookupGenuineV2IPPure(ip string) *IPPureDetail {
+	ip = strings.TrimSpace(ip)
+	if ip == "" || database.DB == nil {
+		return nil
+	}
+	if cachedEntry, err := models.GetValidLandingIPPurityCache(ip, 30*24*time.Hour); err == nil && cachedEntry != nil {
+		if rep, ok := parseCachedReport(cachedEntry.ReportJSON); ok && rep.Version >= 2 && rep.IPPure != nil {
+			cp := *rep.IPPure
+			return &cp
+		}
+	}
+	var details []string
+	if err := database.DB.Model(&models.Node{}).
+		Where("landing_ip = ? AND COALESCE(purity_detail, '') != ''", ip).
+		Limit(5).
+		Pluck("purity_detail", &details).Error; err == nil {
+		for _, raw := range details {
+			if rep, ok := parseCachedReport(raw); ok && rep.Version >= 2 && rep.IPPure != nil {
+				cp := *rep.IPPure
+				return &cp
+			}
+		}
+	}
+	return nil
 }
 
 // RecheckPoisonedNodes 查找库内所有无 v2 报告或 quality_check_at 为空的唯一公网落地 IP，

@@ -671,3 +671,97 @@ func TestIsPublicUnicastIPSSRFGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestMigration0051RecalibratePurityV22DeParanoia(t *testing.T) {
+	oldDB := database.DB
+	oldDialect := database.Dialect
+	oldInitialized := database.IsInitialized
+
+	db, err := gorm.Open(sqlite.Open(testutil.UniqueMemoryDSN(t, "migration_0051_test")), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	if err := db.AutoMigrate(&Node{}, &LandingIPPurityCache{}); err != nil {
+		t.Fatalf("auto migrate: %v", err)
+	}
+	database.DB = db
+	database.Dialect = database.DialectSQLite
+	database.IsInitialized = false
+	t.Cleanup(func() {
+		database.DB = oldDB
+		database.Dialect = oldDialect
+		database.IsInitialized = oldInitialized
+		testutil.CloseDB(t, db)
+	})
+
+	now := time.Now().UTC()
+	seedCaches := []LandingIPPurityCache{
+		{LandingIP: "211.20.18.215", HasL2: true, PurityScore: -1, PurityTier: "S", ReportJSON: `{"version":1,"score":0,"tier":"S"}`, CheckedAt: now},
+		{LandingIP: "163.61.74.156", HasL2: true, PurityScore: 75, PurityTier: "D", ReportJSON: `{"version":2,"score":75,"tier":"D","dnsbl":{"checked":14,"hits":["S5H"]}}`, CheckedAt: now},
+		{LandingIP: "13.214.195.95", HasL2: true, PurityScore: 34, PurityTier: "B", ReportJSON: `{"version":2,"score":34,"tier":"B","isBroadcast":true}`, CheckedAt: now},
+		{LandingIP: "138.68.29.103", HasL2: true, PurityScore: 36, PurityTier: "B", ReportJSON: `{"version":2,"score":36,"tier":"B","geoConsistency":{"primaryCountry":"US","regCountry":""},"asnProfile":{"cidrHitsIn24":1}}`, CheckedAt: now},
+		{LandingIP: "138.68.16.149", HasL2: true, PurityScore: 24, PurityTier: "A", ReportJSON: `{"version":2,"score":24,"tier":"A","geoConsistency":{"primaryCountry":"US","regCountry":"US"},"asnProfile":{"cidrHitsIn24":0}}`, CheckedAt: now},
+		{LandingIP: "167.114.20.81", HasL2: true, PurityScore: 75, PurityTier: "D", ReportJSON: `{"version":2,"score":75,"tier":"D","dnsbl":{"checked":14,"hits":["DroneBL"]}}`, CheckedAt: now},
+	}
+	for _, c := range seedCaches {
+		if err := db.Create(&c).Error; err != nil {
+			t.Fatalf("seed cache %s: %v", c.LandingIP, err)
+		}
+	}
+
+	seedNodes := []Node{
+		{Name: "neg-s", LinkHash: "m1", Link: "ss://1", LandingIP: "211.20.18.215", PurityScore: -1, PurityTier: "S", QualityCheckAt: "2026-12-15 00:00:00"},
+		{Name: "s5h-d", LinkHash: "m2", Link: "ss://2", LandingIP: "163.61.74.156", PurityScore: 75, PurityTier: "D", QualityCheckAt: "2026-12-15 00:00:00"},
+		{Name: "b34", LinkHash: "m3", Link: "ss://3", LandingIP: "13.214.195.95", PurityScore: 34, PurityTier: "B", QualityCheckAt: "2026-12-15 00:00:00"},
+		{Name: "do29", LinkHash: "m4", Link: "ss://4", LandingIP: "138.68.29.103", PurityScore: 36, PurityTier: "B", QualityCheckAt: "2026-12-15 00:00:00"},
+		{Name: "do16-clean", LinkHash: "m5", Link: "ss://5", LandingIP: "138.68.16.149", PurityScore: 24, PurityTier: "A", QualityCheckAt: "2026-12-15 00:00:00"},
+		{Name: "ovh-dronebl", LinkHash: "m6", Link: "ss://6", LandingIP: "167.114.20.81", PurityScore: 75, PurityTier: "D", QualityCheckAt: "2026-12-15 00:00:00"},
+	}
+	for _, n := range seedNodes {
+		if err := db.Create(&n).Error; err != nil {
+			t.Fatalf("seed node %s: %v", n.Name, err)
+		}
+	}
+
+	if err := migrateRecalibratePurityV22DeParanoia(db); err != nil {
+		t.Fatalf("migration 0051 failed: %v", err)
+	}
+	if err := migrateRecalibratePurityV22DeParanoia(db); err != nil {
+		t.Fatalf("idempotent migration 0051 failed: %v", err)
+	}
+
+	var remCaches []LandingIPPurityCache
+	if err := db.Order("landing_ip ASC").Find(&remCaches).Error; err != nil {
+		t.Fatalf("query caches: %v", err)
+	}
+	if len(remCaches) != 3 {
+		t.Fatalf("expected 3 untouched caches (138.68.16.149, 167.114.20.81, 211.20.18.215), got %+v", remCaches)
+	}
+	for _, c := range remCaches {
+		if c.LandingIP == "211.20.18.215" && c.PurityScore != 0 {
+			t.Fatalf("expected legacy S·-1 cache fixed to 0, got %d", c.PurityScore)
+		}
+	}
+
+	var nodesAfter []Node
+	if err := db.Find(&nodesAfter).Error; err != nil {
+		t.Fatalf("query nodes: %v", err)
+	}
+	nodeByName := make(map[string]Node, len(nodesAfter))
+	for _, n := range nodesAfter {
+		nodeByName[n.Name] = n
+	}
+	if nodeByName["neg-s"].PurityScore != 0 || nodeByName["neg-s"].QualityCheckAt == "" {
+		t.Fatalf("expected neg-s score fixed to 0 and timestamp preserved, got %+v", nodeByName["neg-s"])
+	}
+	for _, resetName := range []string{"s5h-d", "b34", "do29"} {
+		if nodeByName[resetName].QualityCheckAt != "" {
+			t.Fatalf("expected %s quality_check_at cleared for v2.2 recheck, got %q", resetName, nodeByName[resetName].QualityCheckAt)
+		}
+	}
+	for _, keptName := range []string{"do16-clean", "ovh-dronebl"} {
+		if nodeByName[keptName].QualityCheckAt == "" {
+			t.Fatalf("expected %s quality_check_at preserved, got empty", keptName)
+		}
+	}
+}

@@ -1299,7 +1299,7 @@ func FusePurityReport(input PurityInput) PurityReport {
 		}
 	} else if input.HasIPPure {
 		isBroadcast = input.IPPure.IsBroadcast
-		if !isBroadcast && !isDatacenter {
+		if !isBroadcast && (!isDatacenter || geoSupport >= 0.90) {
 			isNative = true
 		}
 	} else {
@@ -1558,9 +1558,27 @@ func FusePurityReport(input PurityInput) PurityReport {
 			blParts = append(blParts, fmt.Sprintf("威胁列表 %d 项", cidrThreatHits))
 		}
 		if dnsblAbuseHits > 0 || dnsblMailHits > 0 {
-			dnsblPts := math.Min(20.0, float64(dnsblAbuseHits*6+dnsblMailHits*4))
-			blPts += dnsblPts
-			blParts = append(blParts, fmt.Sprintf("DNSBL %d 项", dnsblAbuseHits+dnsblMailHits))
+			dnsblPts := 0.0
+			if dnsblAbuseHits > 0 {
+				dnsblPts += float64(dnsblAbuseHits * 8)
+			}
+			if dnsblMailHits > 0 {
+				if isDatacenter {
+					// 机房 IP 命中反滥用/垃圾邮件策略表（如 S5H / Barracuda）代表前任租户存在历史滥用共振，软扣分加重但不触发 D·75 一票死刑
+					dnsblPts += 10.0 + 5.0*float64(dnsblMailHits-1)
+				} else {
+					// 住宅 / 运营商宽带命中单一历史邮件表（如动态拨号残留记录）作温和软扣分
+					dnsblPts += 8.0 + 4.0*float64(dnsblMailHits-1)
+				}
+			}
+			blPts += math.Min(22.0, dnsblPts)
+			if dnsblAbuseHits > 0 && dnsblMailHits == 0 {
+				blParts = append(blParts, fmt.Sprintf("高危 DNSBL %d 项", dnsblAbuseHits))
+			} else if dnsblAbuseHits == 0 {
+				blParts = append(blParts, fmt.Sprintf("历史信誉 DNSBL %d 项", dnsblMailHits))
+			} else {
+				blParts = append(blParts, fmt.Sprintf("DNSBL %d 项", dnsblAbuseHits+dnsblMailHits))
+			}
 		}
 		if report.Scamalytics != nil {
 			scamHits := 0
@@ -1583,7 +1601,7 @@ func FusePurityReport(input PurityInput) PurityReport {
 		}
 	}
 
-	// 2.4 邻居与 ASN 滥用密度（上限 25；对齐原版 3/6/9/12 档位，并对干净 /24 + 零黑名单 + 零代理子网启用 0.35 公平缓冲上限 4 分）
+	// 2.4 邻居与 ASN 滥用密度（上限 25；对 0 邻居与 1~2 极低邻居干净子网启用阶梯缓冲，消除单邻居 10.8 分断层）
 	if asnAbuseMult >= 2.0 {
 		pts := 3.0
 		switch {
@@ -1594,15 +1612,17 @@ func FusePurityReport(input PurityInput) PurityReport {
 		case asnAbuseMult >= 5:
 			pts = 6.0
 		}
-		buffered := false
-		if cidrCleanNeigh && blacklistHits == 0 && anonE == 0 {
-			pts = math.Min(4.0, pts*0.35)
-			buffered = true
+		bufferNote := ""
+		if blacklistHits == 0 && dnsblMailHits == 0 && anonE == 0 && abuserE == 0 {
+			if cidrCleanNeigh {
+				pts = math.Min(4.0, pts*0.35)
+				bufferNote = " · 干净 /24 缓冲"
+			} else if hasCIDR && !cidrWhole24Listed && cidrNeighborsIn24 > 0 && cidrNeighborsIn24 <= 2 {
+				pts = math.Min(5.5, pts*0.50)
+				bufferNote = " · 低噪 /24 阶梯缓冲"
+			}
 		}
-		detail := fmt.Sprintf("全网平均 %.1fx（%.1f / 万 IP）", asnAbuseMult, asnAbusePer10k)
-		if buffered {
-			detail += " · 干净 /24 缓冲"
-		}
+		detail := fmt.Sprintf("全网平均 %.1fx（%.1f / 万 IP）%s", asnAbuseMult, asnAbusePer10k, bufferNote)
 		if asnCode != "" {
 			detail = fmt.Sprintf("%s · %s", asnCode, detail)
 		}
@@ -1611,7 +1631,7 @@ func FusePurityReport(input PurityInput) PurityReport {
 	if cidrWhole24Listed {
 		addPenalty(&penNeighbours, "blacklist_hit", 15.0, "所属 /24 整段列入威胁黑名单")
 	} else if cidrNeighborsIn24 > 0 {
-		nbPts := 3.0
+		nbPts := 1.5
 		switch {
 		case cidrNeighborsIn24 >= 30:
 			nbPts = 14.0
@@ -1619,17 +1639,23 @@ func FusePurityReport(input PurityInput) PurityReport {
 			nbPts = 10.0
 		case cidrNeighborsIn24 >= 3:
 			nbPts = 6.0
+		case cidrNeighborsIn24 == 2:
+			nbPts = 3.0
 		}
 		addPenalty(&penNeighbours, "asn_abuse", nbPts, fmt.Sprintf("同 /24 邻居 %d 个地址近期上榜", cidrNeighborsIn24))
 	}
 
-	// 2.5 原生与定位一致性（上限 8）
+	// 2.5 原生与定位一致性（上限 10）
 	if isBroadcast {
 		detail := "广播 / 跨区宣告 IP"
 		if regCountry != "" && primaryCountry != "" {
 			detail = fmt.Sprintf("RIR 注册国 %s 与多库定位 %s 不一致", regCountry, primaryCountry)
 		}
-		addPenalty(&penGeo, "geo_mismatch", 6.0, detail)
+		bcPts := 6.0
+		if isDatacenter {
+			bcPts = 9.0
+		}
+		addPenalty(&penGeo, "geo_mismatch", bcPts, detail)
 	} else if len(geoBreakdown) > 1 && geoSupport > 0 && geoSupport < 0.85 {
 		pts := clampFloat(6.0*(0.85-geoSupport)/0.35, 0.5, 5.0)
 		parts := make([]string, 0, len(geoBreakdown))
@@ -1649,7 +1675,7 @@ func FusePurityReport(input PurityInput) PurityReport {
 		detail := fmt.Sprintf("地址设备估计 %d · 同段 %d", *devicesAddr, *devicesSub)
 		addBonus("exclusive_ip", 2.0, detail)
 	}
-	if !isDatacenter && blacklistHits == 0 && !isTor && anonE < 0.15 {
+	if !isDatacenter && blacklistHits == 0 && dnsblMailHits == 0 && !isTor && anonE < 0.15 {
 		if asnAbuseMult > 0 && asnAbuseMult < 0.5 {
 			pts := round1(2.0 + 1.0*clampFloat((0.5-asnAbuseMult)/0.4, 0, 1))
 			addBonus("clean_asn", pts, fmt.Sprintf("低滥用运营商网络（全网 %.1fx）", asnAbuseMult))
@@ -1670,28 +1696,42 @@ func FusePurityReport(input PurityInput) PurityReport {
 		totalActiveSources++
 	}
 
-	// ---------- 3. 合成 cleanScore 与 risk score（精细机房门禁 + 高危托底） ----------
+	// ---------- 3. 合成 cleanScore 与 risk score（去一刀切 66 硬封顶 + 风险信号渐进压缩 + 高危托底） ----------
 	totalPenalty := math.Min(50.0, penAnon) +
 		math.Min(55.0, penAbuse) +
 		math.Min(25.0, penNeighbours) +
 		math.Min(28.0, penNetwork) +
-		math.Min(8.0, penGeo)
+		math.Min(10.0, penGeo)
 	cappedBonus := math.Min(bonusCap, totalBonus)
 
 	cleanScore := clampPurityScore(int(math.Round(baseCleanScore + cappedBonus - totalPenalty)))
-	// 分层精细门禁：广播机房、有任何代理票/黑名单、定位分歧或信源不足的机房严格封顶 <= 66（score >= 34）；
-	// 同时满足 100% RIR 原生定位一致 + 0 代理票 + 0 黑名单 + >=8 源高置信验证的极净独享原生机房允许突破 66（可达 B 良好 / <30 原生 A 档）
+	// 极净高置信原生机房准入：原生非广播 + 定位一致 >= 90% + 0 代理票 + 0 一级黑名单 + 0 历史 DNSBL + 0 滥用标记 + >= 6 源验证
 	cleanNativeDatacenter := isDatacenter &&
 		isNative &&
 		!isBroadcast &&
 		geoSupport >= 0.90 &&
 		report.ProxyVotes.Hit == 0 &&
 		blacklistHits == 0 &&
+		dnsblMailHits == 0 &&
+		abuserE == 0 &&
 		!isTor &&
 		!isAnonOrPublicProxy &&
-		totalActiveSources >= 8
-	if isDatacenter && !cleanNativeDatacenter && cleanScore > 66 {
-		cleanScore = 66
+		totalActiveSources >= 6
+	// 彻底移除旧版所有非原生机房全部硬拍平在 cleanScore=66（93 个节点同分 B·34 扎堆）的一刀切常数封顶：
+	// - 信源不足（<6 源，未跑完 CIDR/DNSBL/RIR 多源验证）的低置信机房维持 <=66（score >= 34）防漏入高纯池；
+	// - 多源高置信（>=6 源）的非原生/广播/有瑕疵机房在 >56 区间按 0.50 斜率单调平滑映射至 56..69（score 自然分布在 31..44 梯度），既完整保留优劣区分度，又严防跨区广播或瑕疵机房混入 <30 AI/TikTok 精选池。
+	if isDatacenter && !cleanNativeDatacenter {
+		if totalActiveSources < 6 {
+			if cleanScore > 66 {
+				cleanScore = 66
+			}
+		} else if cleanScore > 56 {
+			compressed := 56 + int(math.Round(0.50*float64(cleanScore-56)))
+			if compressed > 69 {
+				compressed = 69
+			}
+			cleanScore = compressed
+		}
 	}
 	// 当仅有一个 L1 IPPure 源时（如初测或迁移回填），避免 92 基准把低分/中分拉偏，与 L1 分数平滑对齐
 	if input.HasIPPure && okObsCount == 0 && !hasCIDR && !hasASN && !hasDNSBL {
@@ -1734,12 +1774,12 @@ func FusePurityReport(input PurityInput) PurityReport {
 	score = clampPurityScore(score)
 	cleanScore = clampPurityScore(100 - score)
 
-	// 互斥五档判定（机房严禁入 S 档；仅极净高置信原生机房且 score < 30 允许入 A 档）
+	// 互斥五档判定（机房严禁入 S 档；存在历史 DNSBL 记录不入 S 档；仅极净高置信原生机房且 score < 30 允许入 A 档）
 	tier := PurityTierD
 	switch {
 	case score >= 75 || blacklistHits >= 1 || compromisedServer || isTor:
 		tier = PurityTierD
-	case !isDatacenter && isResidential && !isBroadcast && blacklistHits == 0 && !isTor && !isAnonOrPublicProxy && score <= 15:
+	case !isDatacenter && isResidential && !isBroadcast && blacklistHits == 0 && dnsblMailHits == 0 && !isTor && !isAnonOrPublicProxy && score <= 15:
 		tier = PurityTierS
 	case blacklistHits == 0 && !isTor && !isAnonOrPublicProxy &&
 		((!isDatacenter && ((isResidential && score <= 30) || (!isResidential && !isBroadcast && score < 30))) ||

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -228,11 +230,90 @@ var defaultV2SourceCache = &v2SourceCacheStore{
 	entries: make(map[string]v2SourceCacheEntry, 256),
 }
 
+type rirPrefixEntry struct {
+	prefix    netip.Prefix
+	country   string
+	resource  string
+	fetchedAt time.Time
+}
+
+var (
+	rirPrefixCacheMu sync.RWMutex
+	rirPrefixCache   = make([]rirPrefixEntry, 0, 128)
+)
+
+func lookupCachedRIRCountry(ipStr string) (country string, resource string, ok bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
+	if err != nil {
+		return "", "", false
+	}
+	now := time.Now()
+	rirPrefixCacheMu.RLock()
+	defer rirPrefixCacheMu.RUnlock()
+	bestBits := -1
+	for _, entry := range rirPrefixCache {
+		if now.Sub(entry.fetchedAt) >= 24*time.Hour {
+			continue
+		}
+		if entry.prefix.Contains(addr) && entry.prefix.Bits() > bestBits {
+			bestBits = entry.prefix.Bits()
+			country = entry.country
+			resource = entry.resource
+			ok = true
+		}
+	}
+	return country, resource, ok
+}
+
+func storeCachedRIRCountry(resourceRaw, country string) {
+	country = strings.ToUpper(strings.TrimSpace(country))
+	if len(country) != 2 {
+		return
+	}
+	res := strings.TrimSpace(resourceRaw)
+	var pfx netip.Prefix
+	if parsed, err := netip.ParsePrefix(res); err == nil {
+		pfx = parsed.Masked()
+	} else if parsedIP := net.ParseIP(res); parsedIP != nil {
+		if addr, ok := netip.AddrFromSlice(parsedIP); ok {
+			addr = addr.Unmap()
+			pfx = netip.PrefixFrom(addr, addr.BitLen())
+		}
+	}
+	if !pfx.IsValid() {
+		return
+	}
+	now := time.Now()
+	rirPrefixCacheMu.Lock()
+	defer rirPrefixCacheMu.Unlock()
+	for i := range rirPrefixCache {
+		if rirPrefixCache[i].prefix == pfx {
+			rirPrefixCache[i].country = country
+			rirPrefixCache[i].resource = res
+			rirPrefixCache[i].fetchedAt = now
+			return
+		}
+	}
+	if len(rirPrefixCache) >= 2048 {
+		rirPrefixCache = rirPrefixCache[512:]
+	}
+	rirPrefixCache = append(rirPrefixCache, rirPrefixEntry{
+		prefix:    pfx,
+		country:   country,
+		resource:  res,
+		fetchedAt: now,
+	})
+}
+
 // ResetV2SourceCacheForTest 清空单源内存缓存（仅用于单测隔离）。
 func ResetV2SourceCacheForTest() {
 	defaultV2SourceCache.mu.Lock()
 	defaultV2SourceCache.entries = make(map[string]v2SourceCacheEntry, 64)
 	defaultV2SourceCache.mu.Unlock()
+
+	rirPrefixCacheMu.Lock()
+	rirPrefixCache = make([]rirPrefixEntry, 0, 64)
+	rirPrefixCacheMu.Unlock()
 }
 
 func evictV2SourceCacheByProvider(providerID string) {
@@ -376,8 +457,11 @@ func (c *Client) newV2HTTPClient(timeout time.Duration) (*http.Client, func()) {
 	return httpClient, func() { utils.CloseHTTPClient(httpClient) }
 }
 
-func (c *Client) doV2JSON(ctx context.Context, client *http.Client, endpoint string, headers map[string]string) ([]byte, int, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, v2PerSourceTimeout)
+func (c *Client) doV2JSONWithTimeout(ctx context.Context, client *http.Client, endpoint string, headers map[string]string, timeout time.Duration) ([]byte, int, error) {
+	if timeout <= 0 {
+		timeout = v2PerSourceTimeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
@@ -385,7 +469,7 @@ func (c *Client) doV2JSON(ctx context.Context, client *http.Client, endpoint str
 		return nil, 0, err
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "SublinkPro-PurityEngine/2.0")
+	req.Header.Set("User-Agent", "SublinkPro-PurityEngine/2.2")
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -402,6 +486,10 @@ func (c *Client) doV2JSON(ctx context.Context, client *http.Client, endpoint str
 		return body, resp.StatusCode, fmt.Errorf("http_%d", resp.StatusCode)
 	}
 	return body, resp.StatusCode, nil
+}
+
+func (c *Client) doV2JSON(ctx context.Context, client *http.Client, endpoint string, headers map[string]string) ([]byte, int, error) {
+	return c.doV2JSONWithTimeout(ctx, client, endpoint, headers, v2PerSourceTimeout)
 }
 
 // FetchV2Observations 并发拉取所有免 Key 公开源 + 已配置的可选 API Key 源。
@@ -978,8 +1066,41 @@ func (c *Client) fetchIPAPI(ctx context.Context, client *http.Client, ip string)
 }
 
 func (c *Client) fetchRIPERIR(ctx context.Context, client *http.Client, ip string) (models.PurityProviderObservation, error) {
+	if c.v2Transport == nil {
+		if cachedCC, cachedRes, ok := lookupCachedRIRCountry(ip); ok {
+			note := "RIR 注册国: " + cachedCC
+			if cachedRes != "" {
+				note += " (" + cachedRes + ")"
+			}
+			return models.PurityProviderObservation{
+				ID:         "riperir",
+				Label:      "RIPEstat RIR",
+				Status:     "ok",
+				GeoVote:    false,
+				RegCountry: cachedCC,
+				RegWeight:  0.9,
+				Note:       note,
+			}, nil
+		}
+	}
+
+	rirClient := client
+	if c.v2Transport == nil && c.directTransport == nil {
+		rc, cleanup := c.newV2HTTPClient(5500 * time.Millisecond)
+		defer cleanup()
+		rirClient = rc
+	}
+
 	endpoint := fmt.Sprintf("https://stat.ripe.net/data/rir-stats-country/data.json?resource=%s&sourceapp=sublinkpro", url.QueryEscape(ip))
-	body, _, err := c.doV2JSON(ctx, client, endpoint, nil)
+	body, status, err := c.doV2JSONWithTimeout(ctx, rirClient, endpoint, nil, 5500*time.Millisecond)
+	if err != nil && ctx.Err() == nil && (status == 0 || status == http.StatusTooManyRequests || status >= 500) {
+		select {
+		case <-ctx.Done():
+			return models.PurityProviderObservation{}, ctx.Err()
+		case <-time.After(180 * time.Millisecond):
+		}
+		body, _, err = c.doV2JSONWithTimeout(ctx, rirClient, endpoint, nil, 5500*time.Millisecond)
+	}
 	if err != nil {
 		return models.PurityProviderObservation{}, err
 	}
@@ -998,8 +1119,16 @@ func (c *Client) fetchRIPERIR(ctx context.Context, client *http.Client, ip strin
 		return models.PurityProviderObservation{}, errors.New("no_rir_record")
 	}
 	rc := strings.ToUpper(strings.TrimSpace(data.Data.LocatedResources[0].Location))
+	resPrefix := strings.TrimSpace(data.Data.LocatedResources[0].Resource)
 	if len(rc) != 2 {
 		return models.PurityProviderObservation{}, errors.New("invalid_rir_country")
+	}
+	if c.v2Transport == nil && resPrefix != "" {
+		storeCachedRIRCountry(resPrefix, rc)
+	}
+	note := "RIR 注册国: " + rc
+	if resPrefix != "" {
+		note += " (" + resPrefix + ")"
 	}
 	return models.PurityProviderObservation{
 		ID:         "riperir",
@@ -1008,13 +1137,19 @@ func (c *Client) fetchRIPERIR(ctx context.Context, client *http.Client, ip strin
 		GeoVote:    false,
 		RegCountry: rc,
 		RegWeight:  0.9,
-		Note:       "RIR 注册国: " + rc,
+		Note:       note,
 	}, nil
 }
 
 func (c *Client) fetchRDAP(ctx context.Context, client *http.Client, ip string) (models.PurityProviderObservation, error) {
+	rdapHeaders := map[string]string{"Accept": "application/rdap+json"}
 	endpoint := fmt.Sprintf("https://rdap.org/ip/%s", url.PathEscape(ip))
-	body, _, err := c.doV2JSON(ctx, client, endpoint, map[string]string{"Accept": "application/rdap+json"})
+	body, status, err := c.doV2JSON(ctx, client, endpoint, rdapHeaders)
+	// rdap.org 公共聚合跳转在高并发批量重刷时易返回 429，自动回退 ARIN IANA 官方 RDAP 引导节点（自动 302 跳转全球 5 大 RIR）
+	if err != nil && c.v2Transport == nil && ctx.Err() == nil && (status == http.StatusTooManyRequests || status >= 500 || status == 0) {
+		fallbackURL := fmt.Sprintf("https://rdap.arin.net/registry/ip/%s", url.PathEscape(ip))
+		body, _, err = c.doV2JSONWithTimeout(ctx, client, fallbackURL, rdapHeaders, 5*time.Second)
+	}
 	if err != nil {
 		return models.PurityProviderObservation{}, err
 	}
