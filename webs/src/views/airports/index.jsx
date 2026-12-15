@@ -69,7 +69,7 @@ import {
 
 // utils
 import { withAlpha } from 'utils/colorUtils';
-import { parseAirportPriority, validateCronExpression } from './utils';
+import { CN_DOMESTIC_PROXY_LINK, parseAirportPriority, validateCronExpression } from './utils';
 
 // ==============================|| 机场管理 ||============================== //
 
@@ -209,7 +209,10 @@ export default function AirportList() {
     applySchedule: false,
     cronExpr: '0 */12 * * *',
     applyUserAgent: false,
-    userAgent: 'clash-verge/v2.2.3'
+    userAgent: 'clash-verge/v2.2.3',
+    applyProxy: false,
+    downloadWithProxy: true,
+    proxyLink: CN_DOMESTIC_PROXY_LINK
   });
 
   // 数据状态
@@ -469,7 +472,7 @@ export default function AirportList() {
       showMessage(t('airports.page.messages.selectAirportsFirst'), 'warning');
       return;
     }
-    if (!batchForm.applyGroup && !batchForm.applySchedule && !batchForm.applyUserAgent) {
+    if (!batchForm.applyGroup && !batchForm.applySchedule && !batchForm.applyUserAgent && !batchForm.applyProxy) {
       showMessage(t('airports.page.messages.selectFieldFirst'), 'warning');
       return;
     }
@@ -495,7 +498,10 @@ export default function AirportList() {
         applySchedule: batchForm.applySchedule,
         cronExpr: batchForm.applySchedule ? cronExpr : '',
         applyUserAgent: Boolean(batchForm.applyUserAgent),
-        userAgent: batchForm.applyUserAgent ? (batchForm.userAgent || '').trim() : ''
+        userAgent: batchForm.applyUserAgent ? (batchForm.userAgent || '').trim() : '',
+        applyProxy: Boolean(batchForm.applyProxy),
+        downloadWithProxy: batchForm.applyProxy ? Boolean(batchForm.downloadWithProxy) : false,
+        proxyLink: batchForm.applyProxy && batchForm.downloadWithProxy ? (batchForm.proxyLink || '').trim() : ''
       });
       const count = response.data?.count || selectedAirportIds.length;
       showMessage(t('airports.page.messages.batchUpdated', { count }));

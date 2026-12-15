@@ -347,7 +347,7 @@ func AirportBatchUpdate(c *gin.Context) {
 		utils.FailWithMsg(c, "请选择要修改的机场")
 		return
 	}
-	if !req.ApplyGroup && !req.ApplySchedule && !req.ApplyUserAgent {
+	if !req.ApplyGroup && !req.ApplySchedule && !req.ApplyUserAgent && !req.ApplyProxy {
 		utils.FailWithMsg(c, "请至少选择一个要修改的字段")
 		return
 	}
@@ -364,12 +364,15 @@ func AirportBatchUpdate(c *gin.Context) {
 	}
 
 	updatedAirports, err := models.BatchUpdateAirports(req.IDs, models.AirportBatchUpdateParams{
-		ApplyGroup:     req.ApplyGroup,
-		Group:          req.Group,
-		ApplySchedule:  req.ApplySchedule,
-		CronExpr:       req.CronExpr,
-		ApplyUserAgent: req.ApplyUserAgent,
-		UserAgent:      strings.TrimSpace(req.UserAgent),
+		ApplyGroup:        req.ApplyGroup,
+		Group:             req.Group,
+		ApplySchedule:     req.ApplySchedule,
+		CronExpr:          req.CronExpr,
+		ApplyUserAgent:    req.ApplyUserAgent,
+		UserAgent:         strings.TrimSpace(req.UserAgent),
+		ApplyProxy:        req.ApplyProxy,
+		DownloadWithProxy: req.DownloadWithProxy,
+		ProxyLink:         strings.TrimSpace(req.ProxyLink),
 	})
 	if err != nil {
 		utils.FailWithMsg(c, "批量更新失败: "+err.Error())
@@ -568,4 +571,21 @@ func AirportResetCircuit(c *gin.Context) {
 		Airport:   *airport,
 		NodeStats: models.GetAirportNodeStats(airport.ID),
 	})
+}
+
+// AirportTestProxy 实测订阅拉取代理通道的真实出口 IP 与归属地（用于核验国内家宽隧道是否直出大陆 IP）
+func AirportTestProxy(c *gin.Context) {
+	var req dto.AirportProxyTestRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.FailWithMsg(c, "参数错误: "+err.Error())
+		return
+	}
+
+	res, err := node.TestSubscriptionProxyEgress(c.Request.Context(), strings.TrimSpace(req.ProxyLink))
+	if err != nil {
+		utils.FailWithMsg(c, err.Error())
+		return
+	}
+
+	utils.OkDetailed(c, "代理出口检测成功", res)
 }

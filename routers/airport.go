@@ -27,5 +27,7 @@ func Airport(r *gin.Engine) {
 		airportGroup.POST("/:id/refresh-usage", middlewares.DemoModeRestrict, api.AirportRefreshUsage)
 		// 手动解除熔断
 		airportGroup.POST("/:id/circuit-reset", middlewares.DemoModeRestrict, api.AirportResetCircuit)
+		// 实测下载代理真实出口 IP
+		airportGroup.POST("/test-proxy", middlewares.DemoModeRestrict, api.AirportTestProxy)
 	}
 }

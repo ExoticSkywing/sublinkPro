@@ -417,4 +417,29 @@ func TestBatchUpdateAirportsUserAgent(t *testing.T) {
 	if got1.Group != "G1" || got1.CronExpr != "0 */12 * * *" {
 		t.Fatalf("expected group/cron untouched, got %+v", got1)
 	}
+
+	// Batch enable domestic proxy download
+	updatedProxy, err := BatchUpdateAirports([]int{a1.ID, a2.ID}, AirportBatchUpdateParams{
+		ApplyProxy:        true,
+		DownloadWithProxy: true,
+		ProxyLink:         "  socks5://cn-exit-proxy:18661  ",
+	})
+	if err != nil || len(updatedProxy) != 2 {
+		t.Fatalf("BatchUpdateAirports ApplyProxy enable failed: %v", err)
+	}
+	for _, ap := range updatedProxy {
+		if !ap.DownloadWithProxy || ap.ProxyLink != "socks5://cn-exit-proxy:18661" {
+			t.Fatalf("expected domestic proxy enabled, got %+v", ap)
+		}
+	}
+
+	// Batch disable proxy download clears proxy_link
+	disabledProxy, err := BatchUpdateAirports([]int{a1.ID}, AirportBatchUpdateParams{
+		ApplyProxy:        true,
+		DownloadWithProxy: false,
+		ProxyLink:         "socks5://cn-exit-proxy:18661",
+	})
+	if err != nil || len(disabledProxy) != 1 || disabledProxy[0].DownloadWithProxy || disabledProxy[0].ProxyLink != "" {
+		t.Fatalf("expected proxy disabled and proxy_link cleared, got %+v err=%v", disabledProxy, err)
+	}
 }

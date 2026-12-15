@@ -716,10 +716,22 @@
       },
       "proxyDownload": {
         "enable": "Use proxy download",
-        "description": "Pull subscriptions through a proxy node",
-        "proxyNode": "Proxy node",
-        "placeholder": "Leave blank to automatically choose the best node",
-        "helper": "Select any existing node or manually enter an external proxy link. Leave blank for automatic best-node selection."
+        "description": "Pull subscriptions via proxy or domestic home-broadband tunnel (fail-closed to prevent host IP leak)",
+        "proxyNode": "Proxy tunnel / node",
+        "placeholder": "Leave blank for auto-best node, or pick Domestic Home Exit below",
+        "helper": "For Mainland-China-only airports, pick '🇨🇳 Domestic Home Exit' below, select an existing node, or enter a socks5:// / http:// URL.",
+        "quickPickLabel": "Quick channel:",
+        "testButton": "Check Exit IP",
+        "testingButton": "Checking...",
+        "testDomesticOk": "Mainland China exit verified: {{ip}} ({{detail}} · {{latency}}ms)",
+        "testOverseasOk": "Current exit is non-Mainland IP: {{ip}} ({{detail}} · {{latency}}ms)",
+        "testFailed": "Proxy exit check failed: {{message}}",
+        "presets": {
+          "cnHomeChip": "🇨🇳 Domestic Home Exit (Wuhan Pad)",
+          "cnHomeOptionName": "🇨🇳 Domestic Home Exit (Wuhan Pad Direct)",
+          "cnHomeGroup": "Built-in CN Gateway",
+          "autoBestChip": "⚡ Auto Best Node"
+        }
       },
       "advanced": {
         "fetchUsage": "Fetch usage information",
@@ -861,6 +873,10 @@
         "schedule": "Schedule: ",
         "userAgent": "User-Agent: ",
         "defaultUserAgent": "Default (clash.meta)",
+        "proxy": "Download Proxy: ",
+        "proxyDisabled": "Off (Direct)",
+        "proxyCnHome": "Domestic Home Exit",
+        "proxyAutoBest": "Auto Best Node",
         "unset": "Not set"
       },
       "summarySeparator": "; ",
@@ -888,6 +904,15 @@
           "fieldLabel": "User-Agent",
           "placeholder": "Pick an authentic client UA preset or type custom (blank resets to clash.meta)",
           "helper": "Switch selected airports to a versioned real-client UA in bulk to avoid strict upstream UA resets."
+        },
+        "proxy": {
+          "title": "Subscription Download Proxy (Domestic Exit)",
+          "switch": "Set download proxy switch and channel for all selected airports",
+          "enableLabel": "Enable proxy download",
+          "enableDescription": "Route strict Mainland-only airports through the domestic home-broadband tunnel in bulk",
+          "fieldLabel": "Proxy channel / external proxy URL",
+          "placeholder": "Pick Domestic Home Exit below, or enter socks5:// / http:// URL (blank = auto-best node)",
+          "helper": "Fail-closed when proxy download is enabled: never falls back to direct server IP on error."
         }
       },
       "actions": {

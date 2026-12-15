@@ -2,11 +2,9 @@ package node
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"net/http"
 	"sublink/models"
-	"sublink/services/mihomo"
 	"sublink/utils"
 	"sync"
 	"time"
@@ -23,35 +21,11 @@ func FetchAirportUsageInfo(airport *models.Airport) (*UsageInfo, error) {
 		return nil, fmt.Errorf("机场未开启用量信息获取")
 	}
 
-	client := utils.NewHTTPClientWithAdapter(nil, 10*time.Second, &tls.Config{InsecureSkipVerify: airport.SkipTLSVerify})
-
-	// 配置代理（如果启用）
-	if airport.DownloadWithProxy {
-		var proxyNodeLink string
-
-		if airport.ProxyLink != "" {
-			proxyNodeLink = airport.ProxyLink
-			utils.Info("用量获取使用指定代理")
-		} else {
-			// 自动选择最佳代理
-			if bestNode, err := models.GetBestProxyNode(); err == nil && bestNode != nil {
-				utils.Info("用量获取自动选择代理节点: %s", bestNode.Name)
-				proxyNodeLink = bestNode.Link
-			}
-		}
-
-		if proxyNodeLink != "" {
-			proxyAdapter, err := mihomo.GetMihomoAdapter(proxyNodeLink)
-			if err != nil {
-				utils.Error("创建代理适配器失败: %v，将直接请求", err)
-			} else {
-				defer func() { _ = proxyAdapter.Close() }()
-				client = utils.NewHTTPClientWithAdapter(proxyAdapter, 10*time.Second, &tls.Config{InsecureSkipVerify: airport.SkipTLSVerify})
-			}
-		}
+	client, _, cleanupClient, proxyErr := BuildSubscriptionHTTPClient(airport.DownloadWithProxy, airport.ProxyLink, 10*time.Second, airport.SkipTLSVerify)
+	if proxyErr != nil {
+		return nil, proxyErr
 	}
-
-	defer utils.CloseHTTPClient(client)
+	defer cleanupClient()
 
 	// 设置通用 User-Agent
 	userAgent := "clash.meta"

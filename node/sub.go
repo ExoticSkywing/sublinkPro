@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -541,6 +542,255 @@ func parseClashConfigData(ctx context.Context, client *http.Client, rootSubscrip
 	return config, errYaml, providerErr
 }
 
+// ProxyEgressTestResult 描述订阅拉取代理通道的实时出口 IP 核验结果。
+type ProxyEgressTestResult struct {
+	IP         string `json:"ip"`
+	Country    string `json:"country"`
+	Location   string `json:"location"`
+	ISP        string `json:"isp"`
+	IsDomestic bool   `json:"isDomestic"`
+	LatencyMs  int64  `json:"latencyMs"`
+	ProxyLabel string `json:"proxyLabel"`
+	ProbeUsed  string `json:"probeUsed"`
+}
+
+// BuildSubscriptionHTTPClient 构建订阅拉取与用量刷新专用的 HTTP 客户端。
+// 当 downloadWithProxy=true 时严格 Fail-Closed：若未找到优选节点或代理初始化失败，直接返回错误，绝不静默回退本机直连导致宿主机 IP 暴露给严苛上游机场。
+func BuildSubscriptionHTTPClient(downloadWithProxy bool, proxyLink string, timeout time.Duration, skipTLSVerify bool) (*http.Client, string, func(), error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	tlsCfg := &tls.Config{InsecureSkipVerify: skipTLSVerify} // #nosec G402 -- 机场订阅按需兼容自签证书
+	if !downloadWithProxy {
+		client := utils.NewHTTPClientWithAdapter(nil, timeout, tlsCfg)
+		return client, "direct", func() { utils.CloseHTTPClient(client) }, nil
+	}
+
+	resolvedLink := strings.TrimSpace(proxyLink)
+	proxyLabel := resolvedLink
+	if resolvedLink == "" {
+		bestNode, err := models.GetBestProxyNode()
+		if err != nil || bestNode == nil || strings.TrimSpace(bestNode.Link) == "" {
+			return nil, "", func() {}, fmt.Errorf("已开启代理下载但当前没有可用的测速通过节点（已阻止本机直连以防泄露服务器 IP）")
+		}
+		utils.Info("自动选择最佳代理节点: %s 节点延迟：%dms 节点速度：%.2fMB/s", bestNode.Name, bestNode.DelayTime, bestNode.Speed)
+		resolvedLink = strings.TrimSpace(bestNode.Link)
+		proxyLabel = bestNode.Name
+	} else {
+		utils.Info("使用指定代理通道下载订阅")
+	}
+
+	proxyAdapter, err := mihomo.GetMihomoAdapter(resolvedLink)
+	if err != nil {
+		return nil, "", func() {}, fmt.Errorf("创建下载代理适配器失败（已阻止本机直连以防泄露服务器 IP）: %w", err)
+	}
+	client := utils.NewHTTPClientWithAdapter(proxyAdapter, timeout, tlsCfg)
+	cleanup := func() {
+		utils.CloseHTTPClient(client)
+		_ = proxyAdapter.Close()
+	}
+	return client, proxyLabel, cleanup, nil
+}
+
+// TestSubscriptionProxyEgress 实测指定代理链接（或留空自动优选节点）的真实出口 IP、国家地区与往返耗时。
+// 仅访问固定受信任的公网 IP 回显端点，杜绝任意 URL SSRF。
+func TestSubscriptionProxyEgress(ctx context.Context, proxyLink string) (*ProxyEgressTestResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	client, proxyLabel, cleanup, err := BuildSubscriptionHTTPClient(true, proxyLink, 8*time.Second, false)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	// 1. 首选国内/海外双通极速端点 myip.ipip.net（中国大陆电信/联通/移动直连毫秒级返回 IP + 省市运营商）
+	if res, ok := probeEgressViaIPIP(ctx, client, proxyLabel); ok {
+		return res, nil
+	}
+	// 2. 次选 Cloudflare speed meta（返回 JSON clientIp / country / region / city / asOrganization）
+	if res, ok := probeEgressViaCloudflareMeta(ctx, client, proxyLabel); ok {
+		return res, nil
+	}
+	// 3. 兜底 Cloudflare 1.1.1.1 cdn-cgi/trace
+	if res, ok := probeEgressViaCFTrace(ctx, client, proxyLabel); ok {
+		return res, nil
+	}
+	return nil, fmt.Errorf("无法经所选代理连通出口检测服务，请检查代理节点或国内网关隧道是否在线")
+}
+
+func probeEgressViaIPIP(ctx context.Context, client *http.Client, proxyLabel string) (*ProxyEgressTestResult, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://myip.ipip.net", nil)
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("User-Agent", "curl/8.5.0")
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	if err != nil {
+		return nil, false
+	}
+	// 示例格式: "当前 IP：58.48.204.240  来自于：中国 湖北 武汉  电信\n"
+	text := strings.TrimSpace(string(body))
+	var foundIP string
+	for _, token := range strings.FieldsFunc(text, func(r rune) bool {
+		return r == '：' || r == ':' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	}) {
+		if parsed := net.ParseIP(strings.TrimSpace(token)); parsed != nil {
+			foundIP = parsed.String()
+			break
+		}
+	}
+	if foundIP == "" {
+		return nil, false
+	}
+	loc := ""
+	isp := ""
+	if idx := strings.Index(text, "来自于："); idx >= 0 {
+		tail := strings.TrimSpace(text[idx+len("来自于："):])
+		parts := strings.Split(tail, "  ")
+		loc = strings.TrimSpace(parts[0])
+		if len(parts) > 1 {
+			isp = strings.TrimSpace(parts[len(parts)-1])
+		}
+	}
+	isCN := strings.HasPrefix(loc, "中国") &&
+		!strings.Contains(loc, "香港") &&
+		!strings.Contains(loc, "台湾") &&
+		!strings.Contains(loc, "澳门")
+	cc := ""
+	if isCN {
+		cc = "CN"
+	} else if strings.Contains(loc, "香港") {
+		cc = "HK"
+	} else if strings.Contains(loc, "台湾") {
+		cc = "TW"
+	} else if strings.Contains(loc, "澳门") {
+		cc = "MO"
+	}
+	return &ProxyEgressTestResult{
+		IP:         foundIP,
+		Country:    cc,
+		Location:   loc,
+		ISP:        isp,
+		IsDomestic: isCN,
+		LatencyMs:  time.Since(start).Milliseconds(),
+		ProxyLabel: proxyLabel,
+		ProbeUsed:  "ipip.net",
+	}, true
+}
+
+func probeEgressViaCloudflareMeta(ctx context.Context, client *http.Client, proxyLabel string) (*ProxyEgressTestResult, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://speed.cloudflare.com/meta", nil)
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Accept", "application/json")
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if err != nil {
+		return nil, false
+	}
+	var meta struct {
+		ClientIP       string `json:"clientIp"`
+		Country        string `json:"country"`
+		Region         string `json:"region"`
+		City           string `json:"city"`
+		ASOrganization string `json:"asOrganization"`
+	}
+	if err := json.Unmarshal(body, &meta); err != nil {
+		return nil, false
+	}
+	parsed := net.ParseIP(strings.TrimSpace(meta.ClientIP))
+	if parsed == nil {
+		return nil, false
+	}
+	cc := strings.ToUpper(strings.TrimSpace(meta.Country))
+	locParts := make([]string, 0, 3)
+	if cc != "" {
+		locParts = append(locParts, cc)
+	}
+	if strings.TrimSpace(meta.Region) != "" {
+		locParts = append(locParts, strings.TrimSpace(meta.Region))
+	}
+	if strings.TrimSpace(meta.City) != "" && !strings.EqualFold(strings.TrimSpace(meta.City), strings.TrimSpace(meta.Region)) {
+		locParts = append(locParts, strings.TrimSpace(meta.City))
+	}
+	return &ProxyEgressTestResult{
+		IP:         parsed.String(),
+		Country:    cc,
+		Location:   strings.Join(locParts, " · "),
+		ISP:        strings.TrimSpace(meta.ASOrganization),
+		IsDomestic: cc == "CN",
+		LatencyMs:  time.Since(start).Milliseconds(),
+		ProxyLabel: proxyLabel,
+		ProbeUsed:  "cloudflare-meta",
+	}, true
+}
+
+func probeEgressViaCFTrace(ctx context.Context, client *http.Client, proxyLabel string) (*ProxyEgressTestResult, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://1.1.1.1/cdn-cgi/trace", nil)
+	if err != nil {
+		return nil, false
+	}
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return nil, false
+	}
+	var ipStr, cc string
+	for _, line := range strings.Split(string(body), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "ip=") {
+			ipStr = strings.TrimSpace(strings.TrimPrefix(line, "ip="))
+		} else if strings.HasPrefix(line, "loc=") {
+			cc = strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(line, "loc=")))
+		}
+	}
+	if net.ParseIP(ipStr) == nil {
+		return nil, false
+	}
+	return &ProxyEgressTestResult{
+		IP:         ipStr,
+		Country:    cc,
+		Location:   cc,
+		IsDomestic: cc == "CN",
+		LatencyMs:  time.Since(start).Milliseconds(),
+		ProxyLabel: proxyLabel,
+		ProbeUsed:  "cloudflare-trace",
+	}, true
+}
+
 // LoadClashConfigFromURLWithReporter 从指定 URL 加载 Clash 配置（带任务报告器）
 // reporter: 任务进度报告器，用于TaskManager集成
 // fetchUsageInfo: 是否获取用量信息
@@ -553,42 +803,22 @@ func LoadClashConfigFromURLWithReporter(ctx context.Context, id int, urlStr stri
 	default:
 	}
 
-	// 创建 HTTP 客户端，配置 TLS
-	client := utils.NewHTTPClientWithAdapter(nil, 30*time.Second, &tls.Config{InsecureSkipVerify: skipTLSVerify})
-
-	if downloadWithProxy {
-		var proxyNodeLink string
-
-		if proxyLink != "" {
-			// 使用指定的代理链接
-			proxyNodeLink = proxyLink
-			utils.Info("使用指定代理下载订阅")
-		} else {
-			// 如果没有指定代理，尝试自动选择最佳代理
-			// 获取最近测速成功的节点（延迟最低且速度大于0）
-			if bestNode, err := models.GetBestProxyNode(); err == nil && bestNode != nil {
-				utils.Info("自动选择最佳代理节点: %s 节点延迟：%dms  节点速度：%2fMB/s", bestNode.Name, bestNode.DelayTime, bestNode.Speed)
-				proxyNodeLink = bestNode.Link
-			}
-		}
-
-		if proxyNodeLink != "" {
-			// 使用 mihomo 内核创建代理适配器
-			proxyAdapter, err := mihomo.GetMihomoAdapter(proxyNodeLink)
-			if err != nil {
-				utils.Error("创建 mihomo 代理适配器失败: %v，将直接下载", err)
-			} else {
-				utils.Info("使用 mihomo 内核代理下载订阅")
-				// 创建自定义 Transport，使用 mihomo adapter 进行代理连接
-				defer func() { _ = proxyAdapter.Close() }()
-				client = utils.NewHTTPClientWithAdapter(proxyAdapter, 30*time.Second, &tls.Config{InsecureSkipVerify: skipTLSVerify})
-			}
-		} else {
-			utils.Warn("未找到可用代理，将直接下载")
-		}
+	client, _, cleanupClient, proxyErr := BuildSubscriptionHTTPClient(downloadWithProxy, proxyLink, 30*time.Second, skipTLSVerify)
+	if proxyErr != nil {
+		utils.Error("订阅【%s】下载代理不可用: %v", subName, proxyErr)
+		notifications.Publish("subscription.sync_failed", notifications.Payload{
+			Title:   "订阅更新失败 - 下载代理不可用",
+			Message: fmt.Sprintf("❌订阅【%s】%v", subName, proxyErr),
+			Data: map[string]any{
+				"id":     id,
+				"name":   subName,
+				"status": "error",
+				"error":  proxyErr.Error(),
+			},
+		})
+		return nil, nil, proxyErr
 	}
-
-	defer utils.CloseHTTPClient(client)
+	defer cleanupClient()
 
 	// 创建请求并设置 User-Agent（使用传入的 context）
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)

@@ -185,6 +185,25 @@ export const USER_AGENT_OPTIONS = [
 
 export const QUICK_USER_AGENT_OPTIONS = USER_AGENT_OPTIONS.filter((item) => Boolean(item.quickKey));
 
+// 内置国内家宽出口隧道代理地址（由同内网 cn-exit-proxy 经 Tailscale 转发至国内 Android KSU 网关物理 wlan0 直出）
+export const CN_DOMESTIC_PROXY_LINK = 'socks5://cn-exit-proxy:18661';
+
+export const PROXY_DOWNLOAD_PRESETS = [
+  {
+    id: 'cn_home',
+    labelKey: 'airports.form.proxyDownload.presets.cnHomeChip',
+    optionNameKey: 'airports.form.proxyDownload.presets.cnHomeOptionName',
+    groupKey: 'airports.form.proxyDownload.presets.cnHomeGroup',
+    value: CN_DOMESTIC_PROXY_LINK,
+    domestic: true
+  },
+  {
+    id: 'auto_best',
+    labelKey: 'airports.form.proxyDownload.presets.autoBestChip',
+    value: ''
+  }
+];
+
 // 当输入框等于当前已选值或精确命中某个预设值时展开完整预设列表，避免切换预设时必须先清空输入框
 export const filterUserAgentOptions = (options, inputValue, currentValue = '', translateText = (k) => k) => {
   const query = `${inputValue ?? ''}`.trim();

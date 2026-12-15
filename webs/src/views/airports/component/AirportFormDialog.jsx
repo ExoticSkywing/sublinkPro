@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useState } from 'react';
 import PropTypes from 'prop-types';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
@@ -8,6 +9,7 @@ import Autocomplete from '@mui/material/Autocomplete';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Chip from '@mui/material/Chip';
+import CircularProgress from '@mui/material/CircularProgress';
 import Collapse from '@mui/material/Collapse';
 import Dialog from '@mui/material/Dialog';
 import DialogActions from '@mui/material/DialogActions';
@@ -25,6 +27,9 @@ import Typography from '@mui/material/Typography';
 import AddIcon from '@mui/icons-material/Add';
 import DeleteIcon from '@mui/icons-material/Delete';
 import InfoIcon from '@mui/icons-material/Info';
+import NetworkCheckIcon from '@mui/icons-material/NetworkCheck';
+
+import { testAirportProxy } from 'api/airports';
 
 import SearchableNodeSelect from 'components/SearchableNodeSelect';
 import CronExpressionGenerator from 'components/CronExpressionGenerator';
@@ -39,7 +44,13 @@ import { withAlpha } from 'utils/colorUtils';
 import AirportDeduplicationConfig from './AirportDeduplicationConfig';
 import AirportDialogSection from './AirportDialogSection';
 
-import { QUICK_USER_AGENT_OPTIONS, USER_AGENT_OPTIONS, filterUserAgentOptions } from '../utils';
+import {
+  CN_DOMESTIC_PROXY_LINK,
+  PROXY_DOWNLOAD_PRESETS,
+  QUICK_USER_AGENT_OPTIONS,
+  USER_AGENT_OPTIONS,
+  filterUserAgentOptions
+} from '../utils';
 
 const createEmptyRequestHeader = () => ({ key: '', value: '' });
 
@@ -85,6 +96,48 @@ export default function AirportFormDialog({
     isDark
   );
   const { primaryText, secondaryText } = getReadableTextTokens(theme, isDark);
+
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTestState, setProxyTestState] = useState(null);
+
+  useEffect(() => {
+    setProxyTestState(null);
+  }, [open, airportForm.proxyLink, airportForm.downloadWithProxy]);
+
+  const enrichedProxyNodeOptions = useMemo(() => {
+    const builtInCnOption = {
+      ID: -1,
+      Name: t('airports.form.proxyDownload.presets.cnHomeOptionName'),
+      Link: CN_DOMESTIC_PROXY_LINK,
+      Group: t('airports.form.proxyDownload.presets.cnHomeGroup')
+    };
+    const rest = Array.isArray(proxyNodeOptions) ? proxyNodeOptions.filter((n) => n?.Link !== CN_DOMESTIC_PROXY_LINK) : [];
+    return [builtInCnOption, ...rest];
+  }, [proxyNodeOptions, t]);
+
+  const handleTestProxyEgress = async () => {
+    setTestingProxy(true);
+    setProxyTestState(null);
+    try {
+      const response = await testAirportProxy({ proxyLink: (airportForm.proxyLink || '').trim() });
+      const data = response?.data || {};
+      const detailParts = [data.location, data.isp].filter(Boolean);
+      setProxyTestState({
+        ok: true,
+        isDomestic: Boolean(data.isDomestic),
+        ip: data.ip || '-',
+        detail: detailParts.join(' · ') || data.country || '-',
+        latency: data.latencyMs ?? 0
+      });
+    } catch (error) {
+      setProxyTestState({
+        ok: false,
+        message: error?.response?.data?.msg || error?.message || 'Error'
+      });
+    } finally {
+      setTestingProxy(false);
+    }
+  };
 
   const controlRowSx = {
     display: 'flex',
@@ -505,25 +558,100 @@ export default function AirportFormDialog({
                   />
                 </Box>
                 <Collapse in={airportForm.downloadWithProxy}>
-                  <SearchableNodeSelect
-                    nodes={proxyNodeOptions}
-                    loading={loadingProxyNodes}
-                    value={
-                      proxyNodeOptions.find((n) => n.Link === airportForm.proxyLink) ||
-                      (airportForm.proxyLink ? { Link: airportForm.proxyLink, Name: '', ID: 0 } : null)
-                    }
-                    onChange={(newValue) =>
-                      setAirportForm({ ...airportForm, proxyLink: typeof newValue === 'string' ? newValue : newValue?.Link || '' })
-                    }
-                    displayField="Name"
-                    valueField="Link"
-                    label={t('airports.form.proxyDownload.proxyNode')}
-                    placeholder={t('airports.form.proxyDownload.placeholder')}
-                    helperText={t('airports.form.proxyDownload.helper')}
-                    freeSolo={true}
-                    limit={50}
-                    size="small"
-                  />
+                  <Stack spacing={1}>
+                    <SearchableNodeSelect
+                      nodes={enrichedProxyNodeOptions}
+                      loading={loadingProxyNodes}
+                      value={
+                        enrichedProxyNodeOptions.find((n) => n.Link === airportForm.proxyLink) ||
+                        (airportForm.proxyLink ? { Link: airportForm.proxyLink, Name: airportForm.proxyLink, ID: 0 } : null)
+                      }
+                      onChange={(newValue) =>
+                        setAirportForm({ ...airportForm, proxyLink: typeof newValue === 'string' ? newValue : newValue?.Link || '' })
+                      }
+                      displayField="Name"
+                      valueField="Link"
+                      label={t('airports.form.proxyDownload.proxyNode')}
+                      placeholder={t('airports.form.proxyDownload.placeholder')}
+                      helperText={t('airports.form.proxyDownload.helper')}
+                      freeSolo={true}
+                      limit={50}
+                      size="small"
+                    />
+
+                    <Stack
+                      direction="row"
+                      spacing={0.75}
+                      useFlexGap
+                      justifyContent="space-between"
+                      alignItems="center"
+                      sx={{ flexWrap: 'wrap' }}
+                    >
+                      <Stack direction="row" spacing={0.6} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                        <Typography variant="caption" sx={{ color: secondaryText, mr: 0.25 }}>
+                          {t('airports.form.proxyDownload.quickPickLabel')}
+                        </Typography>
+                        {PROXY_DOWNLOAD_PRESETS.map((preset) => {
+                          const currentLink = (airportForm.proxyLink || '').trim();
+                          const selected = currentLink === preset.value;
+                          return (
+                            <Chip
+                              key={preset.id}
+                              size="small"
+                              clickable
+                              label={t(preset.labelKey)}
+                              color={selected ? (preset.domestic ? 'success' : 'primary') : 'default'}
+                              variant={selected ? 'filled' : 'outlined'}
+                              onClick={() => setAirportForm({ ...airportForm, proxyLink: preset.value })}
+                              sx={{ height: 23, fontSize: '0.71rem', fontWeight: selected ? 700 : 500 }}
+                            />
+                          );
+                        })}
+                      </Stack>
+
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        disabled={testingProxy}
+                        onClick={handleTestProxyEgress}
+                        startIcon={testingProxy ? <CircularProgress size={12} color="inherit" /> : <NetworkCheckIcon sx={{ fontSize: 15 }} />}
+                        sx={{
+                          minHeight: 24,
+                          px: 1,
+                          py: 0.2,
+                          borderRadius: 1.5,
+                          fontSize: '0.72rem',
+                          fontWeight: 600,
+                          textTransform: 'none'
+                        }}
+                      >
+                        {testingProxy ? t('airports.form.proxyDownload.testingButton') : t('airports.form.proxyDownload.testButton')}
+                      </Button>
+                    </Stack>
+
+                    {proxyTestState && (
+                      <Alert
+                        severity={!proxyTestState.ok ? 'error' : proxyTestState.isDomestic ? 'success' : 'info'}
+                        sx={{ py: 0.25, px: 1.25 }}
+                      >
+                        <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                          {!proxyTestState.ok
+                            ? t('airports.form.proxyDownload.testFailed', { message: proxyTestState.message })
+                            : proxyTestState.isDomestic
+                              ? t('airports.form.proxyDownload.testDomesticOk', {
+                                  ip: proxyTestState.ip,
+                                  detail: proxyTestState.detail,
+                                  latency: proxyTestState.latency
+                                })
+                              : t('airports.form.proxyDownload.testOverseasOk', {
+                                  ip: proxyTestState.ip,
+                                  detail: proxyTestState.detail,
+                                  latency: proxyTestState.latency
+                                })}
+                        </Typography>
+                      </Alert>
+                    )}
+                  </Stack>
                 </Collapse>
               </Box>
             </Stack>

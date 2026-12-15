@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import PropTypes from 'prop-types';
 
 import { useTheme } from '@mui/material/styles';
@@ -7,6 +8,7 @@ import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Checkbox from '@mui/material/Checkbox';
 import Chip from '@mui/material/Chip';
+import CircularProgress from '@mui/material/CircularProgress';
 import Collapse from '@mui/material/Collapse';
 import Dialog from '@mui/material/Dialog';
 import DialogActions from '@mui/material/DialogActions';
@@ -19,11 +21,19 @@ import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import { useTranslation } from 'react-i18next';
 
+import NetworkCheckIcon from '@mui/icons-material/NetworkCheck';
+import { testAirportProxy } from 'api/airports';
 import CronExpressionGenerator from 'components/CronExpressionGenerator';
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 import { getReadableTextTokens, getSurfaceTokens } from 'themes/surfaceTokens';
 import { withAlpha } from 'utils/colorUtils';
-import { QUICK_USER_AGENT_OPTIONS, USER_AGENT_OPTIONS, filterUserAgentOptions } from '../utils';
+import {
+  CN_DOMESTIC_PROXY_LINK,
+  PROXY_DOWNLOAD_PRESETS,
+  QUICK_USER_AGENT_OPTIONS,
+  USER_AGENT_OPTIONS,
+  filterUserAgentOptions
+} from '../utils';
 import AirportDialogSection from './AirportDialogSection';
 
 export default function AirportBatchEditDialog({
@@ -45,6 +55,37 @@ export default function AirportBatchEditDialog({
   const { primaryText, secondaryText } = getReadableTextTokens(theme, isDark);
   const { t } = useTranslation();
 
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTestState, setProxyTestState] = useState(null);
+
+  useEffect(() => {
+    setProxyTestState(null);
+  }, [open, batchForm.proxyLink, batchForm.downloadWithProxy, batchForm.applyProxy]);
+
+  const handleTestProxyEgress = async () => {
+    setTestingProxy(true);
+    setProxyTestState(null);
+    try {
+      const response = await testAirportProxy({ proxyLink: (batchForm.proxyLink || '').trim() });
+      const data = response?.data || {};
+      const detailParts = [data.location, data.isp].filter(Boolean);
+      setProxyTestState({
+        ok: true,
+        isDomestic: Boolean(data.isDomestic),
+        ip: data.ip || '-',
+        detail: detailParts.join(' · ') || data.country || '-',
+        latency: data.latencyMs ?? 0
+      });
+    } catch (error) {
+      setProxyTestState({
+        ok: false,
+        message: error?.response?.data?.msg || error?.message || 'Error'
+      });
+    } finally {
+      setTestingProxy(false);
+    }
+  };
+
   const summaryItems = [];
 
   if (batchForm.applyGroup) {
@@ -63,6 +104,18 @@ export default function AirportBatchEditDialog({
     summaryItems.push({
       label: t('airports.batchEdit.summary.userAgent'),
       value: (batchForm.userAgent || '').trim() || t('airports.batchEdit.summary.defaultUserAgent')
+    });
+  }
+  if (batchForm.applyProxy) {
+    const rawProxy = (batchForm.proxyLink || '').trim();
+    const proxyDesc = !batchForm.downloadWithProxy
+      ? t('airports.batchEdit.summary.proxyDisabled')
+      : rawProxy === CN_DOMESTIC_PROXY_LINK
+        ? t('airports.batchEdit.summary.proxyCnHome')
+        : rawProxy || t('airports.batchEdit.summary.proxyAutoBest');
+    summaryItems.push({
+      label: t('airports.batchEdit.summary.proxy'),
+      value: proxyDesc
     });
   }
 
@@ -294,6 +347,131 @@ export default function AirportBatchEditDialog({
               </Stack>
             </Collapse>
           </AirportDialogSection>
+
+          <AirportDialogSection
+            title={t('airports.batchEdit.sections.proxy.title')}
+            surface={nestedPanelSurface}
+            borderColor={panelBorder}
+            titleColor={primaryText}
+          >
+            <FormControlLabel
+              control={
+                <Checkbox
+                  checked={Boolean(batchForm.applyProxy)}
+                  onChange={(e) => setBatchForm({ ...batchForm, applyProxy: e.target.checked })}
+                />
+              }
+              label={t('airports.batchEdit.sections.proxy.switch')}
+              sx={{ color: primaryText, alignItems: 'flex-start', m: 0 }}
+            />
+            <Collapse in={Boolean(batchForm.applyProxy)}>
+              <Stack spacing={1.25} sx={{ mt: 1.5 }}>
+                <Box sx={controlRowSx}>
+                  <Box sx={{ pr: 2 }}>
+                    <Typography variant="body2" sx={{ color: primaryText }}>
+                      {t('airports.batchEdit.sections.proxy.enableLabel')}
+                    </Typography>
+                    <Typography variant="caption" sx={{ color: secondaryText }}>
+                      {t('airports.batchEdit.sections.proxy.enableDescription')}
+                    </Typography>
+                  </Box>
+                  <Switch
+                    checked={Boolean(batchForm.downloadWithProxy)}
+                    onChange={(e) => setBatchForm({ ...batchForm, downloadWithProxy: e.target.checked })}
+                  />
+                </Box>
+
+                <Collapse in={Boolean(batchForm.downloadWithProxy)}>
+                  <Stack spacing={1}>
+                    <TextField
+                      fullWidth
+                      size="small"
+                      label={t('airports.batchEdit.sections.proxy.fieldLabel')}
+                      placeholder={t('airports.batchEdit.sections.proxy.placeholder')}
+                      value={batchForm.proxyLink || ''}
+                      onChange={(e) => setBatchForm({ ...batchForm, proxyLink: e.target.value })}
+                    />
+
+                    <Stack
+                      direction="row"
+                      spacing={0.75}
+                      useFlexGap
+                      justifyContent="space-between"
+                      alignItems="center"
+                      sx={{ flexWrap: 'wrap' }}
+                    >
+                      <Stack direction="row" spacing={0.6} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                        <Typography variant="caption" sx={{ color: secondaryText, mr: 0.25 }}>
+                          {t('airports.form.proxyDownload.quickPickLabel')}
+                        </Typography>
+                        {PROXY_DOWNLOAD_PRESETS.map((preset) => {
+                          const selected = (batchForm.proxyLink || '').trim() === preset.value;
+                          return (
+                            <Chip
+                              key={preset.id}
+                              size="small"
+                              clickable
+                              label={t(preset.labelKey)}
+                              color={selected ? (preset.domestic ? 'success' : 'primary') : 'default'}
+                              variant={selected ? 'filled' : 'outlined'}
+                              onClick={() => setBatchForm({ ...batchForm, proxyLink: preset.value })}
+                              sx={{ height: 23, fontSize: '0.71rem', fontWeight: selected ? 700 : 500 }}
+                            />
+                          );
+                        })}
+                      </Stack>
+
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        disabled={testingProxy}
+                        onClick={handleTestProxyEgress}
+                        startIcon={testingProxy ? <CircularProgress size={12} color="inherit" /> : <NetworkCheckIcon sx={{ fontSize: 15 }} />}
+                        sx={{
+                          minHeight: 24,
+                          px: 1,
+                          py: 0.2,
+                          borderRadius: 1.5,
+                          fontSize: '0.72rem',
+                          fontWeight: 600,
+                          textTransform: 'none'
+                        }}
+                      >
+                        {testingProxy ? t('airports.form.proxyDownload.testingButton') : t('airports.form.proxyDownload.testButton')}
+                      </Button>
+                    </Stack>
+
+                    {proxyTestState && (
+                      <Alert
+                        severity={!proxyTestState.ok ? 'error' : proxyTestState.isDomestic ? 'success' : 'info'}
+                        sx={{ py: 0.25, px: 1.25 }}
+                      >
+                        <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                          {!proxyTestState.ok
+                            ? t('airports.form.proxyDownload.testFailed', { message: proxyTestState.message })
+                            : proxyTestState.isDomestic
+                              ? t('airports.form.proxyDownload.testDomesticOk', {
+                                  ip: proxyTestState.ip,
+                                  detail: proxyTestState.detail,
+                                  latency: proxyTestState.latency
+                                })
+                              : t('airports.form.proxyDownload.testOverseasOk', {
+                                  ip: proxyTestState.ip,
+                                  detail: proxyTestState.detail,
+                                  latency: proxyTestState.latency
+                                })}
+                        </Typography>
+                      </Alert>
+                    )}
+                  </Stack>
+                </Collapse>
+
+                <Typography variant="caption" sx={{ color: secondaryText }}>
+                  {t('airports.batchEdit.sections.proxy.helper')}
+                </Typography>
+              </Stack>
+            </Collapse>
+          </AirportDialogSection>
         </Stack>
       </DialogContent>
       <DialogActions
@@ -325,7 +503,10 @@ AirportBatchEditDialog.propTypes = {
     applySchedule: PropTypes.bool.isRequired,
     cronExpr: PropTypes.string.isRequired,
     applyUserAgent: PropTypes.bool,
-    userAgent: PropTypes.string
+    userAgent: PropTypes.string,
+    applyProxy: PropTypes.bool,
+    downloadWithProxy: PropTypes.bool,
+    proxyLink: PropTypes.string
   }).isRequired,
   setBatchForm: PropTypes.func.isRequired,
   groupOptions: PropTypes.array.isRequired,

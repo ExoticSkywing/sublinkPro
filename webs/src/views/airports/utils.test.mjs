@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  CN_DOMESTIC_PROXY_LINK,
+  PROXY_DOWNLOAD_PRESETS,
   QUICK_USER_AGENT_OPTIONS,
   USER_AGENT_OPTIONS,
   filterUserAgentOptions,
@@ -59,4 +61,12 @@ test('user-agent presets expose authentic mainstream clients and filter without 
   const filtered = filterUserAgentOptions(USER_AGENT_OPTIONS, 'shadowrocket', '');
   assert.equal(filtered.length, 1);
   assert.equal(filtered[0].id, 'shadowrocket');
+});
+
+test('proxy download presets expose domestic Wuhan home-broadband gateway tunnel and auto-best option', () => {
+  assert.equal(CN_DOMESTIC_PROXY_LINK, 'socks5://cn-exit-proxy:18661');
+  assert.equal(PROXY_DOWNLOAD_PRESETS.length, 2);
+  assert.equal(PROXY_DOWNLOAD_PRESETS[0].value, 'socks5://cn-exit-proxy:18661');
+  assert.equal(PROXY_DOWNLOAD_PRESETS[0].domestic, true);
+  assert.equal(PROXY_DOWNLOAD_PRESETS[1].value, '');
 });

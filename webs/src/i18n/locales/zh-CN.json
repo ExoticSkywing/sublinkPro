@@ -714,10 +714,22 @@
       },
       "proxyDownload": {
         "enable": "使用代理下载",
-        "description": "通过代理节点拉取订阅",
-        "proxyNode": "代理节点",
-        "placeholder": "留空则自动选择最佳节点",
-        "helper": "可选择任意现有节点，也可手动输入外部代理链接；留空时系统会自动选择最佳节点。"
+        "description": "通过代理或国内家宽隧道拉取订阅（开启后若代理离线将自动阻断直连，严防暴露服务器 IP）",
+        "proxyNode": "代理通道 / 节点",
+        "placeholder": "留空自动优选现有节点，或点下方「国内家宽出口」",
+        "helper": "锁大陆 IP 的机场请点选下方「🇨🇳 国内家宽出口」；也可选择现有节点或手输 socks5:// / http:// 代理地址。",
+        "quickPickLabel": "快捷通道：",
+        "testButton": "检测出口 IP",
+        "testingButton": "检测中...",
+        "testDomesticOk": "国内出口核验通过：{{ip}}（{{detail}} · {{latency}}ms）",
+        "testOverseasOk": "当前出口为非大陆 IP：{{ip}}（{{detail}} · {{latency}}ms）",
+        "testFailed": "代理出口检测失败：{{message}}",
+        "presets": {
+          "cnHomeChip": "🇨🇳 国内家宽出口 (武汉平板)",
+          "cnHomeOptionName": "🇨🇳 国内家宽出口 (武汉平板物理直连)",
+          "cnHomeGroup": "内置国内网关",
+          "autoBestChip": "⚡ 自动优选节点"
+        }
       },
       "advanced": {
         "fetchUsage": "获取用量信息",
@@ -859,6 +871,10 @@
         "schedule": "调度：",
         "userAgent": "User-Agent：",
         "defaultUserAgent": "默认 (clash.meta)",
+        "proxy": "下载代理：",
+        "proxyDisabled": "关闭（服务器直连）",
+        "proxyCnHome": "国内家宽出口",
+        "proxyAutoBest": "自动优选节点",
         "unset": "未设置"
       },
       "summarySeparator": "；",
@@ -886,6 +902,15 @@
           "fieldLabel": "User-Agent",
           "placeholder": "选择预置真实客户端 UA 或手动输入（留空恢复默认 clash.meta）",
           "helper": "批量将所选机场切换为真实带版本号客户端 UA，避免裸 UA 触发上游机场重置风控。"
+        },
+        "proxy": {
+          "title": "订阅下载代理（国内出口）",
+          "switch": "统一设置订阅下载代理开关与通道",
+          "enableLabel": "开启代理下载",
+          "enableDescription": "对锁大陆 IP 的上游机场可批量切换至国内家宽出口隧道",
+          "fieldLabel": "代理通道 / 外部代理链接",
+          "placeholder": "点选下方国内家宽出口，或输入 socks5:// / http:// 地址（留空自动优选节点）",
+          "helper": "开启代理下载后若隧道不可用将安全失败，绝不回退美西服务器直连防暴露 IP。"
         }
       },
       "actions": {

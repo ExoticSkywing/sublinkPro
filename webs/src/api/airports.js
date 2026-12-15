@@ -86,3 +86,12 @@ export function resetAirportCircuit(id) {
     method: 'post'
   });
 }
+
+// 实测订阅拉取代理通道的真实出口 IP 与归属地
+export function testAirportProxy(data) {
+  return request({
+    url: '/v1/airports/test-proxy',
+    method: 'post',
+    data
+  });
+}
