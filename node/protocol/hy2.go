@@ -16,6 +16,7 @@ func init() {
 		FieldMeta{Name: "Host", Label: "服务器地址", Type: "string", Group: "basic"},
 		FieldMeta{Name: "Port", Label: "端口", Type: "int", Group: "basic"},
 		FieldMeta{Name: "MPort", Label: "端口跳跃", Type: "string", Group: "basic", Advanced: true},
+		FieldMeta{Name: "HopInterval", Label: "跳跃间隔(秒)", Type: "int", Group: "basic", Advanced: true},
 		FieldMeta{Name: "Password", Label: "密码", Type: "string", Group: "auth", Secret: true},
 		FieldMeta{Name: "Auth", Label: "认证", Type: "string", Group: "auth", Secret: true, Advanced: true},
 		FieldMeta{Name: "UpMbps", Label: "上行 Mbps", Type: "int", Group: "transport", Advanced: true},
@@ -117,7 +118,12 @@ func DecodeHY2URL(s string) (HY2, error) {
 		rawPort = "443"
 	}
 	port, _ := strconv.Atoi(rawPort)
-	insecure, _ := strconv.Atoi(u.Query().Get("insecure"))
+	rawInsecure := strings.TrimSpace(u.Query().Get("insecure"))
+	insecure, _ := strconv.Atoi(rawInsecure)
+	if strings.EqualFold(rawInsecure, "true") {
+		insecure = 1
+	}
+	peer := u.Query().Get("peer")
 	auth := u.Query().Get("auth")
 	if auth == "" {
 		auth = password
@@ -168,6 +174,7 @@ func DecodeHY2URL(s string) (HY2, error) {
 		MPort:             mport,
 		HopInterval:       hopInterval,
 		Insecure:          insecure,
+		Peer:              peer,
 		Auth:              auth,
 		UpMbps:            upMbps,
 		DownMbps:          downMbps,
@@ -184,15 +191,31 @@ func DecodeHY2URL(s string) (HY2, error) {
 // ConvertProxyToHy2 将 Proxy 结构体转换为 HY2 结构体
 // 用于从 Clash 格式的代理配置生成 Hysteria2 链接
 func ConvertProxyToHy2(proxy Proxy) HY2 {
+	upMbps := int(proxy.Up)
+	if upMbps == 0 && proxy.Up_Speed > 0 {
+		upMbps = int(proxy.Up_Speed)
+	}
+	downMbps := int(proxy.Down)
+	if downMbps == 0 && proxy.Down_Speed > 0 {
+		downMbps = int(proxy.Down_Speed)
+	}
+	auth := proxy.Auth_str
+	if auth == "" {
+		auth = proxy.Auth
+	}
+	port := int(proxy.Port)
+	if (port < 1 || port > 65535) && strings.TrimSpace(proxy.Ports) != "" {
+		port = resolveHY2MainPort(port, proxy.Ports)
+	}
 	hy2 := HY2{
 		Password:          proxy.Password,
 		Host:              proxy.Server,
-		Port:              int(proxy.Port),
+		Port:              port,
 		MPort:             proxy.Ports,
 		HopInterval:       proxy.HopInterval,
-		Auth:              proxy.Auth_str,
-		UpMbps:            int(proxy.Up),
-		DownMbps:          int(proxy.Down),
+		Auth:              auth,
+		UpMbps:            upMbps,
+		DownMbps:          downMbps,
 		ALPN:              proxy.Alpn,
 		Name:              proxy.Name,
 		Sni:               proxy.Sni,
@@ -216,8 +239,22 @@ func ConvertProxyToHy2(proxy Proxy) HY2 {
 	return hy2
 }
 
+// resolveHY2MainPort 为 Hysteria2 产出合法主端口（1-65535）。
+// 已有合法端口时原样保留；否则若存在合法端口跳跃配置则取其首段起始端口，最终回退 443。
+func resolveHY2MainPort(port int, mport string) int {
+	if port >= 1 && port <= 65535 {
+		return port
+	}
+	if mphop := surgePortHopping(mport); mphop != "" {
+		if first := mportFirstPort(mphop); first >= 1 && first <= 65535 {
+			return first
+		}
+	}
+	return 443
+}
+
 // buildHY2Proxy 将 Hysteria2 链接转换为 Clash Proxy。
-// 当 mport 存在时优先输出端口跳跃配置，否则回退为单端口字段，并合并输出阶段证书校验策略。
+// 主端口始终保留合法端口（供 Mihomo、Sub-Store 与 Loon 消费），当 mport 存在时同步输出端口跳跃与 hop-interval。
 func buildHY2Proxy(link Urls, config OutputConfig) (Proxy, error) {
 	hy2, err := DecodeHY2URL(link.Url)
 	if err != nil {
@@ -227,7 +264,31 @@ func buildHY2Proxy(link Urls, config OutputConfig) (Proxy, error) {
 		hy2.Name = fmt.Sprintf("%s:%s", hy2.Host, utils.GetPortString(hy2.Port))
 	}
 	skipCert := config.Cert || hy2.Insecure == 1
-	proxy := Proxy{Name: hy2.Name, Type: "hysteria2", Server: hy2.Host, Auth: hy2.Auth, Sni: hy2.Sni, Alpn: hy2.ALPN, Obfs: hy2.Obfs, Password: hy2.Password, Obfs_password: hy2.ObfsPassword, Client_fingerprint: hy2.ClientFingerprint, Fingerprint: hy2.Fingerprint, Up: Mbps(hy2.UpMbps), Down: Mbps(hy2.DownMbps), Up_Speed: Mbps(hy2.UpMbps), Down_Speed: Mbps(hy2.DownMbps), Udp: true, Skip_cert_verify: skipCert, Dialer_proxy: link.DialerProxyName}
+	sni := hy2.Sni
+	if sni == "" {
+		sni = hy2.Peer
+	}
+	proxy := Proxy{
+		Name:               hy2.Name,
+		Type:               "hysteria2",
+		Server:             hy2.Host,
+		Port:               FlexPort(resolveHY2MainPort(utils.GetPortInt(hy2.Port), hy2.MPort)),
+		Auth:               hy2.Auth,
+		Sni:                sni,
+		Alpn:               hy2.ALPN,
+		Obfs:               hy2.Obfs,
+		Password:           hy2.Password,
+		Obfs_password:      hy2.ObfsPassword,
+		Client_fingerprint: hy2.ClientFingerprint,
+		Fingerprint:        hy2.Fingerprint,
+		Up:                 Mbps(hy2.UpMbps),
+		Down:               Mbps(hy2.DownMbps),
+		Up_Speed:           Mbps(hy2.UpMbps),
+		Down_Speed:         Mbps(hy2.DownMbps),
+		Udp:                true,
+		Skip_cert_verify:   skipCert,
+		Dialer_proxy:       link.DialerProxyName,
+	}
 	if hy2.MPort != "" {
 		proxy.Ports = hy2.MPort
 		if hy2.HopInterval > 0 {
@@ -235,8 +296,6 @@ func buildHY2Proxy(link Urls, config OutputConfig) (Proxy, error) {
 		} else {
 			proxy.HopInterval = 30
 		}
-	} else {
-		proxy.Port = FlexPort(utils.GetPortInt(hy2.Port))
 	}
 	return proxy, nil
 }
@@ -250,21 +309,11 @@ func buildHY2SurgeLine(link string, config OutputConfig) (string, string, error)
 	}
 	server := replaceSurgeHost(hy2.Host, config)
 	skipCert := config.Cert || hy2.Insecure == 1
-	port := utils.GetPortInt(hy2.Port)
-	// 端口跳跃：hy2:// 的 mport 透传为 Surge hysteria2 的 port-hopping。
-	// 先统一做白名单校验并规范化分隔符；非法或空串则本行不输出 port-hopping。
 	mphop := surgePortHopping(hy2.MPort)
 	// 主端口必须为 1-65535：显式 :0 或越界值会被 Surge 判为
 	// "The value of port is invalid"。此时若配置了合法端口跳跃则取 mport 首段作占位端口，
 	// 否则回退 443（与协议层 hysteria2 无端口时的默认端口一致）。
-	if port < 1 || port > 65535 {
-		if mphop != "" {
-			port = mportFirstPort(mphop)
-		}
-		if port < 1 || port > 65535 {
-			port = 443
-		}
-	}
+	port := resolveHY2MainPort(utils.GetPortInt(hy2.Port), hy2.MPort)
 	line := fmt.Sprintf("%s = hysteria2, %s, %d, password=%s, udp-relay=%t, skip-cert-verify=%t", hy2.Name, server, port, hy2.Password, true, skipCert)
 	if hy2.Sni != "" {
 		line = fmt.Sprintf("%s, sni=%s", line, hy2.Sni)

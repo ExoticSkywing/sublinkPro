@@ -289,16 +289,15 @@ func distributionExpiryUserinfo(cred distribution.Credential) string {
 	return ""
 }
 func distributionClientType(c *gin.Context) string {
-	if c.Query("client") != "" {
-		return normalizeDistributionClient(resolveSubscriptionClient(c))
+	if explicit := resolveExplicitSubscriptionClient(c); explicit != "" {
+		return normalizeDistributionClient(explicit)
 	}
 	ua := strings.ToLower(c.GetHeader("User-Agent"))
-	for _, name := range []string{"shadowrocket", "loon", "stash", "quantumult", "surge", "mihomo", "clash", "flclash", "bettbox", "sing-box"} {
+	for _, name := range []string{"clash", "mihomo", "flclash", "bettbox", "stash", "surge", "shadowrocket", "loon", "quantumult", "sing-box"} {
 		if strings.HasPrefix(ua, name) {
 			switch name {
-			case "shadowrocket", "loon":
-				// Like legacy auto shares, these clients accept the native URI
-				// list. Only an explicit client=loon requests Sub-Store conversion.
+			case "shadowrocket":
+				// Shadowrocket accepts the native URI list with full parameters.
 				return "v2ray"
 			case "quantumult":
 				return "quanx"
@@ -308,6 +307,17 @@ func distributionClientType(c *gin.Context) string {
 				return name
 			}
 		}
+	}
+	for _, client := range []string{"clash", "mihomo", "flclash", "bettbox"} {
+		if strings.Contains(ua, client) {
+			return "clash"
+		}
+	}
+	if strings.Contains(ua, "surge") {
+		return "surge"
+	}
+	if strings.Contains(ua, "loon") {
+		return "loon"
 	}
 	return "v2ray"
 }
@@ -751,8 +761,10 @@ func validDistributionOutput(body []byte, client string) bool {
 		return err == nil && distributionHasLink(decoded)
 	case "uri", "v2ray-uri":
 		return distributionHasLink(body)
-	case "surge", "surfboard", "loon":
+	case "surge", "surfboard":
 		return regexp.MustCompile(`(?im)^[^\r\n=]+?=\s*(?:ss|shadowsocks|vmess|vless|trojan|socks5|http|snell|hysteria2|tuic)\s*,\s*[^,\s]+\s*,\s*\d+`).Match(body)
+	case "loon":
+		return regexp.MustCompile(`(?im)^[^\r\n=]+?=\s*(?:(?:ss|shadowsocks|shadowsocksr|vmess|vless|trojan|socks5(?:-tls)?|https?|snell|hysteria2|tuic|anytls)\s*,\s*[^,\s]+\s*,\s*\d+|wireguard\s*,)`).Match(body)
 	case "quanx":
 		return regexp.MustCompile(`(?im)^(?:shadowsocks|vmess|vless|trojan|socks5|http)\s*=\s*[^,\s]+:\d+\s*,`).Match(body)
 	case "sing-box":

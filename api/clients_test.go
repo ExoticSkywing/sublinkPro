@@ -1099,7 +1099,7 @@ func TestGetClientExpandedTargetRequiresConfiguredSubStore(t *testing.T) {
 	surgeTemplatePath := writeTestSurgeTemplate(t)
 	createClientSubscriptionFixture(t, clashTemplatePath, surgeTemplatePath, "expanded-sub", "expanded-token", "Expanded Node")
 
-	recorder := performClientRequest(t, http.MethodGet, "/c/?token=expanded-token&client=loon")
+	recorder := performClientRequest(t, http.MethodGet, "/c/?token=expanded-token&client=quanx")
 
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when Sub-Store is not configured, got %d body=%q", recorder.Code, recorder.Body.String())

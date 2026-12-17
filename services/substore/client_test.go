@@ -140,3 +140,25 @@ func TestClientConvertRejectsOversizedResponse(t *testing.T) {
 		t.Fatalf("expected oversized response error, got %v", err)
 	}
 }
+
+func TestConfigAllowsTarget(t *testing.T) {
+	unconfigured := Config{AllowedTargets: []string{"loon"}}
+	if unconfigured.AllowsTarget("loon") {
+		t.Fatal("unconfigured config without BaseURL must not allow any target")
+	}
+
+	cfg := Config{
+		BaseURL:        "http://substore:3000",
+		AllowedTargets: []string{"Loon", "uri", "singbox"},
+	}
+	for _, allowed := range []string{"loon", "LOON", " v2ray-uri ", "uri", "sing-box", "singbox"} {
+		if !cfg.AllowsTarget(allowed) {
+			t.Errorf("expected target %q to be allowed", allowed)
+		}
+	}
+	for _, denied := range []string{"", "quanx", "stash", "unknown"} {
+		if cfg.AllowsTarget(denied) {
+			t.Errorf("expected target %q to be denied", denied)
+		}
+	}
+}

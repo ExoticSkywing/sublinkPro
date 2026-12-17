@@ -59,6 +59,26 @@ func distributionTestNodes(t *testing.T, response *httptest.ResponseRecorder, cl
 				nodes = append(nodes, protocol.Proxy{Name: name, Server: strings.Split(value, ",")[0]})
 			}
 		}
+	case "loon":
+		for _, line := range strings.Split(response.Body.String(), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
+				continue
+			}
+			name, value, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			fields := strings.Split(value, ",")
+			if len(fields) < 3 {
+				continue
+			}
+			nodes = append(nodes, protocol.Proxy{
+				Name:   strings.TrimSpace(name),
+				Type:   strings.ToLower(strings.TrimSpace(fields[0])),
+				Server: strings.TrimSpace(fields[1]),
+			})
+		}
 	}
 	return nodes
 }
@@ -460,6 +480,10 @@ func TestDistributionOutputValidationAndAliases(t *testing.T) {
 		{"clash", "proxies:\n- {name: x, type: ss, server: example.com, port: 443}\n", true},
 		{"surge", "[Proxy]\nDIRECT = direct\n", false},
 		{"surge", "[Proxy]\nx = ss, example.com, 443, encrypt-method=aes-128-gcm, password=p\n", true},
+		{"loon", "[Proxy]\nDIRECT = direct\n", false},
+		{"loon", `ycy-us-hy2 = Hysteria2,198.51.100.220,443,"secret",sni=www.bing.com,skip-cert-verify=true,server-ports="20000-40000",download-bandwidth=150`, true},
+		{"loon", `wg = wireguard,interface-ip=10.0.0.2,private-key="key"`, true},
+		{"loon", `any = AnyTLS,example.com,443,"secret",sni=example.com`, true},
 		{"singbox", `{"outbounds":[{"type":"direct"}]}`, false},
 		{"singbox", `{"outbounds":[{"type":"shadowsocks","server":"example.com"}]}`, true},
 		{"qx", "shadowsocks=example.com:443, password=p, method=aes-128-gcm", true},
@@ -742,7 +766,7 @@ func TestDistributionStripsCachedAirportUsageWithoutChangingLegacyRenderer(t *te
 	prepared.Subscription.RefreshUsageOnRequest = false
 	prepared.Subscription.Nodes[0].Source = airport.Name
 	prepared.Subscription.Nodes[0].SourceID = airport.ID
-	for _, _ = range []string{"upload=1024; download=2048; total=4096; expire=0", "upload=0; download=0; total=0; expire=0"} {
+	for range []string{"upload=1024; download=2048; total=4096; expire=0", "upload=0; download=0; total=0; expire=0"} {
 		legacy, _ := gin.CreateTestContext(httptest.NewRecorder())
 		legacy.Request = c.Request
 		dispatchPreparedClientResponse(legacy, prepared)

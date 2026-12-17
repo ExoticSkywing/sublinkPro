@@ -22,7 +22,7 @@ func init() {
 		FieldMeta{Name: "Peer", Label: "Peer", Type: "string", Group: "tls", Advanced: true},
 		FieldMeta{Name: "ALPN", Label: "ALPN", Type: "string", Group: "tls", Advanced: true, Multiline: true},
 		FieldMeta{Name: "Insecure", Label: "跳过证书校验", Type: "int", Group: "tls", Advanced: true, Options: []string{"0", "1"}},
-	)
+	).WithClientSupport(ClientClash, ClientMihomo, ClientV2ray)
 	MustRegisterProtocol(newProxyProtocolSpec(base, buildHYProxy, func(proxy Proxy) bool {
 		return proxyTypeMatches(proxy, "hysteria")
 	}, ConvertProxyToHy, EncodeHYURL))

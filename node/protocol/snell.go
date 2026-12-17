@@ -25,7 +25,7 @@ func init() {
 		FieldMeta{Name: "InterfaceName", Label: "绑定网卡", Type: "string", Group: "transport", Advanced: true},
 		FieldMeta{Name: "RoutingMark", Label: "路由标记", Type: "int", Group: "transport", Advanced: true},
 		FieldMeta{Name: "IPVersion", Label: "IP 版本", Type: "string", Group: "transport", Advanced: true, Options: []string{"", "dual", "ipv4", "ipv6", "ipv4-prefer", "ipv6-prefer"}},
-	).WithClientSupport(ClientClash, ClientMihomo, ClientSurge)
+	).WithClientSupport(ClientClash, ClientMihomo, ClientSurge, ClientLoon)
 	MustRegisterProtocol(newProxySurgeProtocolSpec(base, buildSnellProxy, func(proxy Proxy) bool {
 		return proxyTypeMatches(proxy, "snell")
 	}, ConvertProxyToSnell, EncodeSnellURL, buildSnellSurgeLine))

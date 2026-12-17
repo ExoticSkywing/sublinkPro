@@ -27,7 +27,7 @@ func init() {
 		FieldMeta{Name: "Alpn", Label: "ALPN", Type: "string", Group: "tls", Advanced: true, Multiline: true},
 		FieldMeta{Name: "ClientFingerprint", Label: "指纹", Type: "string", Group: "tls", Advanced: true},
 		FieldMeta{Name: "Insecure", Label: "跳过证书校验", Type: "int", Group: "tls", Advanced: true, Options: []string{"0", "1"}},
-	)
+	).WithClientSupport(ClientClash, ClientMihomo, ClientV2ray, ClientSurge)
 	MustRegisterProtocol(newProxySurgeProtocolSpec(base, buildTuicProxy, func(proxy Proxy) bool {
 		return proxyTypeMatches(proxy, "tuic")
 	}, ConvertProxyToTuic, EncodeTuicURL, buildTuicSurgeLine))

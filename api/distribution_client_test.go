@@ -17,7 +17,7 @@ const loonTestUA = "Loon/975 CFNetwork/1402.0.4 Darwin/22.2.0"
 
 func TestDistributionOneCityLimitAcrossClients(t *testing.T) {
 	for _, client := range []struct{ ua, format string }{
-		{loonTestUA, "v2ray"}, {"Clash/1.0", "clash"}, {"Shadowrocket/1.0", "v2ray"},
+		{loonTestUA, "loon"}, {"Clash/1.0", "clash"}, {"Shadowrocket/1.0", "v2ray"},
 	} {
 		t.Run(client.ua, func(t *testing.T) {
 			s, cred := distributionFixture(t)
@@ -58,11 +58,11 @@ func TestDistributionLoonAutoMatchesLegacyAndExplicitConversion(t *testing.T) {
 	s, cred := distributionFixture(t)
 	ctx := context.Background()
 	city := geoip.CityLocation{Key: "CN:1", Country: "CN", City: "南京"}
-	// An explicitly requested Loon config still requires the converter; failure
+	// An explicitly requested external-only target still requires Sub-Store; failure
 	// must not activate a trial or reserve a city.
-	response := pullDistribution(s, cred.Token, "GET", loonTestUA, "loon", city)
+	response := pullDistribution(s, cred.Token, "GET", loonTestUA, "quanx", city)
 	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("explicit Loon unexpectedly skipped conversion: %d", response.Code)
+		t.Fatalf("explicit QuanX unexpectedly skipped Sub-Store conversion: %d", response.Code)
 	}
 	stored, err := s.ByID(ctx, cred.ID)
 	if err != nil || stored.ActivatedAt != nil || len(stored.Regions) != 0 {
@@ -75,22 +75,25 @@ func TestDistributionLoonAutoMatchesLegacyAndExplicitConversion(t *testing.T) {
 	req.Header.Set("User-Agent", loonTestUA)
 	legacy := httptest.NewRecorder()
 	r.ServeHTTP(legacy, req)
-	oldNodes := distributionTestNodes(t, legacy, "v2ray")
-	newNodes := distributionTestNodes(t, pullDistribution(s, cred.Token, "GET", loonTestUA, "", city), "v2ray")
-	if len(oldNodes) != 1 || len(newNodes) != 1 || newNodes[0].Name != oldNodes[0].Name || newNodes[0].Server != oldNodes[0].Server {
-		t.Fatal("Loon auto did not preserve the legacy native node list")
+	oldNodes := distributionTestNodes(t, legacy, "loon")
+	autoNodes := distributionTestNodes(t, pullDistribution(s, cred.Token, "GET", loonTestUA, "", city), "loon")
+	explicitNodes := distributionTestNodes(t, pullDistribution(s, cred.Token, "GET", loonTestUA, "loon", city), "loon")
+	if len(oldNodes) != 1 || len(autoNodes) != 1 || len(explicitNodes) != 1 ||
+		autoNodes[0].Name != oldNodes[0].Name || autoNodes[0].Server != oldNodes[0].Server ||
+		explicitNodes[0].Name != oldNodes[0].Name || explicitNodes[0].Server != oldNodes[0].Server {
+		t.Fatalf("Loon auto/explicit mismatch: legacy=%+v auto=%+v explicit=%+v", oldNodes, autoNodes, explicitNodes)
 	}
 }
 
 func TestDistributionLoonAutoAndNativeOverridesEnforcePolicy(t *testing.T) {
-	for _, client := range []string{"", "clash", "mihomo", "surge", "v2ray"} {
+	for _, client := range []string{"", "loon", "clash", "mihomo", "surge", "v2ray"} {
 		t.Run("client="+client, func(t *testing.T) {
 			s, cred := distributionFixture(t)
 			ctx := context.Background()
 			city := geoip.CityLocation{Key: "CN:1", Country: "CN", City: "南京"}
 			output := client
 			if output == "" {
-				output = "v2ray"
+				output = "loon"
 			}
 			assertNodes := func(location geoip.CityLocation, allowed bool) {
 				t.Helper()

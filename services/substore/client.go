@@ -69,7 +69,7 @@ func NewClient(cfg Config) (*Client, error) {
 
 	allowedTargets := make(map[string]struct{}, len(cfg.AllowedTargets))
 	for _, target := range cfg.AllowedTargets {
-		target = normalizeTargetKey(target)
+		target = canonicalTargetKey(target)
 		if target != "" {
 			allowedTargets[target] = struct{}{}
 		}
@@ -81,6 +81,24 @@ func NewClient(cfg Config) (*Client, error) {
 		maxResponseBytes: cfg.MaxResponseBytes,
 		allowedTargets:   allowedTargets,
 	}, nil
+}
+
+// AllowsTarget reports whether cfg has a configured Sub-Store sidecar whose
+// allowlist includes target (after canonical target-name normalization).
+func (cfg Config) AllowsTarget(target string) bool {
+	if strings.TrimSpace(cfg.BaseURL) == "" {
+		return false
+	}
+	want := canonicalTargetKey(target)
+	if want == "" {
+		return false
+	}
+	for _, allowed := range cfg.AllowedTargets {
+		if canonicalTargetKey(allowed) == want {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) Convert(ctx context.Context, sourceYAML, target string) (*ConvertedSubscription, error) {

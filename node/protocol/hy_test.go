@@ -450,3 +450,99 @@ func TestHY2ClashPortHoppingHopInterval(t *testing.T) {
 	}
 	assertContains(t, "YamlHopInterval", string(outExtra), "hop-interval: 45")
 }
+
+func TestHY2BuildProxyPreservesMainPortWithMPort(t *testing.T) {
+	link := "hysteria2://pw@186.241.107.220:443/?sni=www.bing.com&alpn=h3&mport=20000-40000&upmbps=50&downmbps=150&insecure=1#ycy-us-hy2"
+	proxy, err := buildHY2Proxy(Urls{Url: link}, OutputConfig{})
+	if err != nil {
+		t.Fatalf("buildHY2Proxy failed: %v", err)
+	}
+	if proxy.Port != FlexPort(443) {
+		t.Fatalf("Port = %d, want 443 alongside Ports=%q", proxy.Port, proxy.Ports)
+	}
+	assertEqualString(t, "Ports", "20000-40000", proxy.Ports)
+	if proxy.HopInterval != 30 {
+		t.Fatalf("HopInterval = %d, want 30", proxy.HopInterval)
+	}
+
+	out, err := yaml.Marshal(proxy)
+	if err != nil {
+		t.Fatalf("yaml.Marshal failed: %v", err)
+	}
+	assertContains(t, "YamlPort", string(out), "port: 443")
+	assertContains(t, "YamlPorts", string(out), "ports: 20000-40000")
+
+	// 主端口为 :0 时回退为 mport 首段起始端口
+	zeroLink := "hy2://pw@186.241.107.220:0?mport=20000-40000#zero-port"
+	zeroProxy, err := buildHY2Proxy(Urls{Url: zeroLink}, OutputConfig{})
+	if err != nil {
+		t.Fatalf("buildHY2Proxy(:0) failed: %v", err)
+	}
+	if zeroProxy.Port != FlexPort(20000) {
+		t.Fatalf("Port(:0 with mport) = %d, want 20000", zeroProxy.Port)
+	}
+}
+
+func TestConvertProxyToHy2SpeedAndPortFallback(t *testing.T) {
+	proxy := Proxy{
+		Name:             "stash-hy2",
+		Type:             "hysteria2",
+		Server:           "186.241.107.220",
+		Port:             0,
+		Ports:            "20000-40000",
+		HopInterval:      25,
+		Password:         "secret",
+		Auth:             "auth-secret",
+		Up_Speed:         50,
+		Down_Speed:       150,
+		Sni:              "www.bing.com",
+		Alpn:             []string{"h3"},
+		Skip_cert_verify: true,
+	}
+
+	hy2 := ConvertProxyToHy2(proxy)
+	if hy2.UpMbps != 50 {
+		t.Fatalf("UpMbps = %d, want 50 (fallback from Up_Speed)", hy2.UpMbps)
+	}
+	if hy2.DownMbps != 150 {
+		t.Fatalf("DownMbps = %d, want 150 (fallback from Down_Speed)", hy2.DownMbps)
+	}
+	if hy2.Auth != "auth-secret" {
+		t.Fatalf("Auth = %q, want auth-secret", hy2.Auth)
+	}
+	if hy2.Port != 20000 {
+		t.Fatalf("Port = %v, want 20000 (fallback from Ports)", hy2.Port)
+	}
+	if hy2.HopInterval != 25 {
+		t.Fatalf("HopInterval = %d, want 25", hy2.HopInterval)
+	}
+}
+
+func TestHY2HopIntervalFieldMetaAndRawUpdate(t *testing.T) {
+	link := "hy2://pw@example.com:443?mport=20000-40000&hop-interval=30&peer=peer.example.com&insecure=true#hop-meta"
+	decoded, err := DecodeHY2URL(link)
+	if err != nil {
+		t.Fatalf("DecodeHY2URL failed: %v", err)
+	}
+	if decoded.HopInterval != 30 {
+		t.Fatalf("HopInterval = %d, want 30", decoded.HopInterval)
+	}
+	if decoded.Peer != "peer.example.com" {
+		t.Fatalf("Peer = %q, want peer.example.com", decoded.Peer)
+	}
+	if decoded.Insecure != 1 {
+		t.Fatalf("Insecure = %d, want 1 for insecure=true", decoded.Insecure)
+	}
+
+	updated, err := UpdateNodeLinkFields(link, `{"HopInterval":15}`)
+	if err != nil {
+		t.Fatalf("UpdateNodeLinkFields(HopInterval) failed: %v", err)
+	}
+	after, err := DecodeHY2URL(updated)
+	if err != nil {
+		t.Fatalf("DecodeHY2URL(updated) failed: %v", err)
+	}
+	if after.HopInterval != 15 {
+		t.Fatalf("updated HopInterval = %d, want 15 (link=%s)", after.HopInterval, updated)
+	}
+}

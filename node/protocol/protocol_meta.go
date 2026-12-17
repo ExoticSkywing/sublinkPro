@@ -53,6 +53,7 @@ const (
 	ClientMihomo = "mihomo"
 	ClientV2ray  = "v2ray"
 	ClientSurge  = "surge"
+	ClientLoon   = "loon"
 )
 
 type clientSupportSet map[string]struct{}
@@ -538,7 +539,7 @@ func newProxyProtocolSpec[T any](
 	convert func(Proxy) T,
 	encode func(T) string,
 ) *ProxyProtocolSpec {
-	base.applyDefaultClientSupport(ClientClash, ClientMihomo, ClientV2ray)
+	base.applyDefaultClientSupport(ClientClash, ClientMihomo, ClientV2ray, ClientLoon)
 	return &ProxyProtocolSpec{
 		ProtocolSpec:   base,
 		toProxy:        toProxy,
@@ -559,7 +560,7 @@ func newProxySurgeProtocolSpec[T any](
 	toSurgeLine func(string, OutputConfig) (string, string, error),
 ) *ProxySurgeProtocolSpec {
 	proxyProtocol := newProxyProtocolSpec(base, toProxy, canHandle, convert, encode)
-	base.applyDefaultClientSupport(ClientClash, ClientMihomo, ClientV2ray, ClientSurge)
+	base.applyDefaultClientSupport(ClientClash, ClientMihomo, ClientV2ray, ClientSurge, ClientLoon)
 	return &ProxySurgeProtocolSpec{
 		ProxyProtocolSpec: proxyProtocol,
 		toSurgeLine:       toSurgeLine,

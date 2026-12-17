@@ -190,8 +190,8 @@ func GetLegacyParaspaceClient(c *gin.Context) {
 	}
 
 	clientType := resolveSubscriptionClient(c)
-	// 兼容老客户端常见参数 (如 ?clash=1, ?flag=clash, ?target=clash)
-	if c.Query("clash") != "" || strings.EqualFold(c.Query("flag"), "clash") || strings.EqualFold(c.Query("target"), "clash") {
+	// 兼容老客户端常见参数 (如 ?clash=1)
+	if c.Query("clash") != "" {
 		clientType = "clash"
 	}
 
@@ -392,14 +392,26 @@ func buildPreparedDecoyResponse(decoySub models.Subcription, originalSubName, cl
 	}
 }
 
-func resolveSubscriptionClient(c *gin.Context) string {
-	clientIndex := strings.ToLower(strings.TrimSpace(c.Query("client")))
-	switch clientIndex {
-	case "clash", "mihomo", "surge", "v2ray", "uri", "v2ray-uri":
-		return clientIndex
+func resolveExplicitSubscriptionClient(c *gin.Context) string {
+	for _, param := range []string{"client", "target", "flag"} {
+		candidate := strings.ToLower(strings.TrimSpace(c.Query(param)))
+		if candidate == "" {
+			continue
+		}
+		switch candidate {
+		case "clash", "mihomo", "surge", "v2ray", "uri", "v2ray-uri":
+			return candidate
+		}
+		if substore.IsSupportedTarget(candidate) {
+			return candidate
+		}
 	}
-	if substore.IsSupportedTarget(clientIndex) {
-		return clientIndex
+	return ""
+}
+
+func resolveSubscriptionClient(c *gin.Context) string {
+	if explicit := resolveExplicitSubscriptionClient(c); explicit != "" {
+		return explicit
 	}
 
 	userAgent := c.GetHeader("User-Agent")
@@ -414,6 +426,9 @@ func resolveSubscriptionClient(c *gin.Context) string {
 	}
 	if strings.Contains(lowerUA, "surge") {
 		return "surge"
+	}
+	if strings.Contains(lowerUA, "loon") {
+		return "loon"
 	}
 
 	return "v2ray"
@@ -1064,10 +1079,20 @@ func buildPreparedMihomoYAML(c *gin.Context, prepared preparedClientResponse) (m
 	}
 
 	var configs protocol.OutputConfig
-	err := json.Unmarshal([]byte(sub.Config), &configs)
-	if err != nil {
+	isLoonClient := strings.EqualFold(strings.TrimSpace(prepared.ClientType), "loon")
+	if strings.TrimSpace(sub.Config) != "" {
+		if err := json.Unmarshal([]byte(sub.Config), &configs); err != nil {
+			_, _ = c.Writer.WriteString("配置读取错误")
+			return mihomoBridgeOutput{}, false, false
+		}
+	} else if !isLoonClient {
 		_, _ = c.Writer.WriteString("配置读取错误")
 		return mihomoBridgeOutput{}, false, false
+	}
+	if isLoonClient && strings.TrimSpace(configs.Clash) == "" {
+		if clashPath, _, pathErr := getSyntheticTemplatePaths(); pathErr == nil {
+			configs.Clash = clashPath
+		}
 	}
 
 	// 如果启用 Host 替换，填充 HostMap
@@ -1122,6 +1147,16 @@ func renderPreparedConvertedClient(c *gin.Context, prepared preparedClientRespon
 		return
 	}
 	subStoreConfig, _ := substore.EffectiveConfig()
+	if strings.EqualFold(strings.TrimSpace(prepared.ClientType), "loon") && !subStoreConfig.AllowsTarget("loon") {
+		converted, err := protocol.EncodeLoonFromClashYAML(bridge.Body)
+		if err != nil {
+			c.String(http.StatusInternalServerError, "Loon conversion failed: %s", err.Error())
+			return
+		}
+		c.Writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = c.Writer.WriteString(converted)
+		return
+	}
 	client, err := substore.NewClient(subStoreConfig)
 	if err != nil {
 		c.String(http.StatusServiceUnavailable, "Sub-Store sidecar is not configured")
