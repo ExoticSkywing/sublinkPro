@@ -14,8 +14,12 @@ import (
 	"sublink/constants"
 	"sublink/models"
 	"sublink/services/mihomo"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	mihomoUtils "github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/constant"
 )
 
 func generateTestToken(t *testing.T) string {
@@ -244,5 +248,61 @@ func TestMihomoAdapterPreservesClashExtra(t *testing.T) {
 	}
 	if adapterInstance == nil {
 		t.Fatal("expected non-nil proxy adapter")
+	}
+	_ = adapterInstance.Close()
+}
+
+type stubCloseTrackingProxy struct {
+	constant.Proxy
+	delay  uint16
+	err    error
+	closed atomic.Int32
+}
+
+func (p *stubCloseTrackingProxy) URLTest(_ context.Context, _ string, _ mihomoUtils.IntRanges[uint16]) (uint16, error) {
+	return p.delay, p.err
+}
+
+func (p *stubCloseTrackingProxy) Close() error {
+	p.closed.Add(1)
+	return nil
+}
+
+func TestProbeSingleNodeClosesProxyAdapter(t *testing.T) {
+	origFactory := getProbeProxyAdapter
+	t.Cleanup(func() {
+		getProbeProxyAdapter = origFactory
+	})
+
+	cases := []struct {
+		name       string
+		delay      uint16
+		err        error
+		wantStatus string
+		wantDelay  int
+	}{
+		{name: "success", delay: 28, wantStatus: constants.StatusSuccess, wantDelay: 28},
+		{name: "timeout", err: errors.New("i/o timeout"), wantStatus: constants.StatusTimeout, wantDelay: -1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &stubCloseTrackingProxy{delay: tc.delay, err: tc.err}
+			getProbeProxyAdapter = func(_, _, _, _, _ string) (constant.Proxy, error) {
+				return stub, nil
+			}
+
+			res := ProbeSingleNode(context.Background(), BatchProbeRequest{
+				Mode:           "tcp",
+				TimeoutSeconds: 2,
+			}, ProbeNodeInput{NodeID: 7, Link: "ss://dummy@127.0.0.1:8388"})
+
+			if res.DelayStatus != tc.wantStatus || res.DelayMs != tc.wantDelay {
+				t.Fatalf("got status=%s delay=%d, want status=%s delay=%d", res.DelayStatus, res.DelayMs, tc.wantStatus, tc.wantDelay)
+			}
+			if got := stub.closed.Load(); got != 1 {
+				t.Fatalf("expected proxyAdapter.Close() called once, got %d", got)
+			}
+		})
 	}
 }

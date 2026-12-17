@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sublink/constants"
 	"sublink/database"
@@ -78,6 +80,8 @@ func setupRemoteSpeedTestEnv(t *testing.T) (*fakeTaskManager, *int32) {
 	oldFactory := adaptiveConcurrencyFactory
 	oldTM := taskManagerGetter
 	oldTagApplier := autoTagRulesApplier
+	oldRetryCooldown := remoteRetryCooldown
+	remoteRetryCooldown = 10 * time.Millisecond
 
 	db := testutil.OpenMemoryDB(t, "remote_speedtest")
 	if err := db.AutoMigrate(&models.Node{}, &models.LandingIPPurityCache{}, &models.SystemSetting{}); err != nil {
@@ -114,6 +118,7 @@ func setupRemoteSpeedTestEnv(t *testing.T) (*fakeTaskManager, *int32) {
 		adaptiveConcurrencyFactory = oldFactory
 		taskManagerGetter = oldTM
 		autoTagRulesApplier = oldTagApplier
+		remoteRetryCooldown = oldRetryCooldown
 		testutil.CloseDB(t, db)
 	})
 
@@ -958,5 +963,844 @@ func TestRemoteProbeForceQualityRecheckBypassesTTLSkip(t *testing.T) {
 	}
 	if atomic.LoadInt32(tagCount) != 1 {
 		t.Fatalf("expected auto-tag rules triggered once, got %d", atomic.LoadInt32(tagCount))
+	}
+}
+
+func TestInterleaveNodesByEntryHostRoundRobin(t *testing.T) {
+	// 基础 Round-Robin 与桶内保序验证
+	basic := []models.Node{
+		{ID: 1, LinkHost: "a.example.com"},
+		{ID: 2, LinkHost: "A.EXAMPLE.COM."},
+		{ID: 3, LinkHost: "b.example.com"},
+		{ID: 4, LinkHost: "b.example.com:443"},
+		{ID: 5, LinkHost: "c.example.com"},
+		{ID: 6, LinkHost: "c.example.com"},
+	}
+	gotBasic := interleaveNodesByEntryHost(basic)
+	gotIDs := make([]int, 0, len(gotBasic))
+	for _, n := range gotBasic {
+		gotIDs = append(gotIDs, n.ID)
+	}
+	wantIDs := []int{1, 3, 5, 2, 4, 6}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("basic interleave IDs = %v, want %v", gotIDs, wantIDs)
+	}
+	if basic[1].ID != 2 || basic[2].ID != 3 {
+		t.Fatalf("input slice was mutated: %+v", basic)
+	}
+
+	if len(interleaveNodesByEntryHost(nil)) != 0 {
+		t.Fatalf("expected empty result for nil input")
+	}
+	if single := interleaveNodesByEntryHost(basic[:1]); len(single) != 1 || single[0].ID != 1 {
+		t.Fatalf("unexpected single-node result: %+v", single)
+	}
+
+	// 模拟 4 个共享中转入口连续排列（含 LinkHost、ss 链接、base64 vmess 链接及 URL 回退）
+	vmessPayload := base64.StdEncoding.EncodeToString([]byte(`{"add":"entry-d.example.com","port":"443","id":"550e8400-e29b-41d4-a716-446655440000","aid":"0","net":"ws","ps":"qu"}`))
+	var input []models.Node
+	expectedByHost := map[string][]int{}
+	nextID := 1
+	addNode := func(canonicalHost string, n models.Node) {
+		n.ID = nextID
+		nextID++
+		input = append(input, n)
+		expectedByHost[canonicalHost] = append(expectedByHost[canonicalHost], n.ID)
+	}
+	for i := 0; i < 10; i++ {
+		host := "entry-a.example.com"
+		if i%2 == 1 {
+			host = "ENTRY-A.EXAMPLE.COM."
+		}
+		addNode("entry-a.example.com", models.Node{LinkHost: host, Link: fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@entry-a.example.com:%d", 10000+i)})
+	}
+	for i := 0; i < 9; i++ {
+		addNode("entry-b.example.com", models.Node{Link: fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@entry-b.example.com:%d", 11000+i)})
+	}
+	for i := 0; i < 9; i++ {
+		addNode("entry-c.example.com", models.Node{LinkHost: "entry-c.example.com"})
+	}
+	for i := 0; i < 8; i++ {
+		addNode("entry-d.example.com", models.Node{Link: "vmess://" + vmessPayload})
+	}
+	addNode("fallback.example.com", models.Node{Link: "custom://user@FALLBACK.EXAMPLE.COM:8443"})
+
+	interleaved := interleaveNodesByEntryHost(input)
+	if len(interleaved) != len(input) {
+		t.Fatalf("len = %d, want %d", len(interleaved), len(input))
+	}
+
+	seenByHost := map[string][]int{}
+	seenIDs := map[int]bool{}
+	for _, n := range interleaved {
+		if seenIDs[n.ID] {
+			t.Fatalf("duplicate node ID %d after interleave", n.ID)
+		}
+		seenIDs[n.ID] = true
+		h := resolveNodeEntryHost(n)
+		seenByHost[h] = append(seenByHost[h], n.ID)
+	}
+	for host, want := range expectedByHost {
+		if !slices.Equal(seenByHost[host], want) {
+			t.Fatalf("host %s relative order = %v, want %v", host, seenByHost[host], want)
+		}
+	}
+
+	jobs := appendRemoteBatchJobs(nil, interleaved, false, probe.DefaultBatchSize)
+	for batchIdx, job := range jobs {
+		counts := map[string]int{}
+		for _, n := range job.chunk {
+			counts[resolveNodeEntryHost(n)]++
+		}
+		for host, cnt := range counts {
+			if cnt > 6 {
+				t.Fatalf("batch %d still clusters host %s with %d nodes (counts=%v)", batchIdx, host, cnt, counts)
+			}
+		}
+	}
+}
+
+func TestRemoteProbeSerialQueueByPrimaryURL(t *testing.T) {
+	fakeTM, tagCount := setupRemoteSpeedTestEnv(t)
+
+	buf := make([]byte, 12)
+	_, _ = rand.Read(buf)
+	token := hex.EncodeToString(buf)
+
+	task2IDs := map[int]bool{}
+	var task1Nodes, task2Nodes, taskBNodes []models.Node
+	for i := 0; i < 6; i++ {
+		n1 := models.Node{
+			Name:     fmt.Sprintf("serial-t1-%d", i),
+			Link:     fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:%d", 12000+i),
+			LinkHash: fmt.Sprintf("hash-serial-t1-%d", i),
+		}
+		if err := n1.Add(); err != nil {
+			t.Fatalf("add n1: %v", err)
+		}
+		task1Nodes = append(task1Nodes, n1)
+
+		n2 := models.Node{
+			Name:     fmt.Sprintf("serial-t2-%d", i),
+			Link:     fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:%d", 13000+i),
+			LinkHash: fmt.Sprintf("hash-serial-t2-%d", i),
+		}
+		if err := n2.Add(); err != nil {
+			t.Fatalf("add n2: %v", err)
+		}
+		task2Nodes = append(task2Nodes, n2)
+		task2IDs[n2.ID] = true
+	}
+	nb := models.Node{
+		Name:     "serial-tb-0",
+		Link:     "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:14000",
+		LinkHash: "hash-serial-tb-0",
+	}
+	if err := nb.Add(); err != nil {
+		t.Fatalf("add nb: %v", err)
+	}
+	taskBNodes = append(taskBNodes, nb)
+
+	var (
+		muA                       sync.Mutex
+		activeByTaskA             = map[int]int{}
+		maxConcurrentTasksOnProbe int
+		taskOrderSeq              int
+		firstSeqByTask            = map[int]int{}
+		lastSeqByTask             = map[int]int{}
+		task1Entered              = make(chan struct{})
+		task1EnteredOnce          sync.Once
+		releaseTask1Gate          = make(chan struct{})
+		task2Started              atomic.Bool
+		probeBEntered             = make(chan struct{})
+		probeBEnteredOnce         sync.Once
+	)
+
+	runnerA, err := probe.NewRunner(probe.ServerConfig{
+		Token:          token,
+		Region:         "CN-A",
+		MaxConcurrency: 16,
+		ProbeFunc: func(_ context.Context, _ probe.BatchProbeRequest, item probe.ProbeNodeInput) probe.ProbeNodeResult {
+			taskNum := 1
+			if task2IDs[item.NodeID] {
+				taskNum = 2
+				task2Started.Store(true)
+			}
+
+			muA.Lock()
+			taskOrderSeq++
+			if firstSeqByTask[taskNum] == 0 {
+				firstSeqByTask[taskNum] = taskOrderSeq
+			}
+			activeByTaskA[taskNum]++
+			activeDistinct := 0
+			for _, cnt := range activeByTaskA {
+				if cnt > 0 {
+					activeDistinct++
+				}
+			}
+			if activeDistinct > maxConcurrentTasksOnProbe {
+				maxConcurrentTasksOnProbe = activeDistinct
+			}
+			muA.Unlock()
+
+			if taskNum == 1 {
+				task1EnteredOnce.Do(func() { close(task1Entered) })
+				select {
+				case <-releaseTask1Gate:
+				case <-time.After(5 * time.Second):
+				}
+			}
+
+			muA.Lock()
+			taskOrderSeq++
+			lastSeqByTask[taskNum] = taskOrderSeq
+			activeByTaskA[taskNum]--
+			muA.Unlock()
+
+			return probe.ProbeNodeResult{
+				NodeID:      item.NodeID,
+				DelayStatus: constants.StatusSuccess,
+				DelayMs:     25,
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner A: %v", err)
+	}
+	lnA, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen A: %v", err)
+	}
+	srvA := httptest.NewUnstartedServer(runnerA.Handler())
+	srvA.Listener = lnA
+	srvA.Start()
+	t.Cleanup(srvA.Close)
+
+	runnerB, err := probe.NewRunner(probe.ServerConfig{
+		Token:  token,
+		Region: "CN-B",
+		ProbeFunc: func(_ context.Context, _ probe.BatchProbeRequest, item probe.ProbeNodeInput) probe.ProbeNodeResult {
+			probeBEnteredOnce.Do(func() { close(probeBEntered) })
+			return probe.ProbeNodeResult{
+				NodeID:      item.NodeID,
+				DelayStatus: constants.StatusSuccess,
+				DelayMs:     18,
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner B: %v", err)
+	}
+	lnB, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen B: %v", err)
+	}
+	srvB := httptest.NewUnstartedServer(runnerB.Handler())
+	srvB.Listener = lnB
+	srvB.Start()
+	t.Cleanup(srvB.Close)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		RunSpeedTestWithConfig(task1Nodes, models.TaskTriggerManual, "串行任务1", &SpeedTestConfig{
+			ExecutorType: models.NodeCheckExecutorRemote,
+			ProbeURL:     srvA.URL,
+			ProbeToken:   token,
+			Mode:         "tcp",
+			Timeout:      3 * time.Second,
+		})
+	}()
+
+	select {
+	case <-task1Entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for task 1 to enter probe A")
+	}
+
+	// 使用大小写与尾部斜杠变体 + 备用地址，验证按规范化主探针地址命中同一串行锁
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		RunSpeedTestWithConfig(task2Nodes, models.TaskTriggerScheduled, "串行任务2", &SpeedTestConfig{
+			ExecutorType: models.NodeCheckExecutorRemote,
+			ProbeURL:     strings.ToUpper(srvA.URL) + "/ , " + srvB.URL,
+			ProbeToken:   token,
+			Mode:         "tcp",
+			Timeout:      3 * time.Second,
+		})
+	}()
+
+	// 不同探针 B 在探针 A 持有锁期间必须能立即并行执行
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		RunSpeedTestWithConfig(taskBNodes, models.TaskTriggerManual, "独立探针B任务", &SpeedTestConfig{
+			ExecutorType: models.NodeCheckExecutorRemote,
+			ProbeURL:     srvB.URL,
+			ProbeToken:   token,
+			Mode:         "tcp",
+			Timeout:      3 * time.Second,
+		})
+	}()
+
+	select {
+	case <-probeBEntered:
+	case <-time.After(3 * time.Second):
+		close(releaseTask1Gate)
+		t.Fatal("probe B was blocked while probe A held its serial lock")
+	}
+
+	// 等待探针 A 锁期间 ctx 取消应立即返回 cancelled=true
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	var (
+		cancelledResults []models.SpeedTestResult
+		cSucc, cFail     int32
+		cSkip, cDone     int32
+		wasCancelled     bool
+	)
+	abort := executeRemoteSpeedTestStage(
+		cancelCtx, "cancel-wait", fakeTM, taskBNodes,
+		&SpeedTestConfig{
+			ExecutorType: models.NodeCheckExecutorRemote,
+			ProbeURL:     srvA.URL + "/",
+			ProbeToken:   token,
+			Mode:         "tcp",
+			Timeout:      3 * time.Second,
+		},
+		&cancelledResults, &cSucc, &cFail, &cSkip, &cDone, &wasCancelled, nil,
+	)
+	if abort || !wasCancelled {
+		close(releaseTask1Gate)
+		t.Fatalf("expected cancelled while waiting for probe A lock (abort=%v cancelled=%v)", abort, wasCancelled)
+	}
+
+	if task2Started.Load() {
+		close(releaseTask1Gate)
+		t.Fatal("task 2 started executing on probe A while task 1 was still active")
+	}
+
+	close(releaseTask1Gate)
+	wg.Wait()
+
+	fakeTM.mu.Lock()
+	completed := fakeTM.completed
+	failed := fakeTM.failedCount
+	fakeTM.mu.Unlock()
+	if completed != 3 || failed != 0 {
+		t.Fatalf("expected 3 completed tasks and 0 failed, got completed=%d failed=%d", completed, failed)
+	}
+
+	muA.Lock()
+	peakTasks := maxConcurrentTasksOnProbe
+	t1First, t1Last := firstSeqByTask[1], lastSeqByTask[1]
+	t2First, t2Last := firstSeqByTask[2], lastSeqByTask[2]
+	muA.Unlock()
+	if peakTasks != 1 {
+		t.Fatalf("expected maxConcurrentTasksOnSameProbe == 1, got %d", peakTasks)
+	}
+	if t1First == 0 || t2First == 0 || !(t1Last < t2First) {
+		t.Fatalf("expected strict non-overlapping execution t1 before t2 on probe A, got t1=[%d,%d] t2=[%d,%d]", t1First, t1Last, t2First, t2Last)
+	}
+
+	remoteProbeLocksMu.Lock()
+	remainingLocks := len(remoteProbeLocks)
+	remoteProbeLocksMu.Unlock()
+	if remainingLocks != 0 {
+		t.Fatalf("expected remoteProbeLocks cleaned up, got %d entries", remainingLocks)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(tagCount) < 3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if atomic.LoadInt32(tagCount) != 3 {
+		t.Fatalf("expected 3 auto-tag triggers, got %d", atomic.LoadInt32(tagCount))
+	}
+}
+
+func TestRemoteProbeSecondChanceLowConcurrencyRetry(t *testing.T) {
+	if remoteRetryCooldown != 800*time.Millisecond {
+		t.Fatalf("default remoteRetryCooldown = %v, want 800ms", remoteRetryCooldown)
+	}
+
+	fakeTM, tagCount := setupRemoteSpeedTestEnv(t)
+
+	oldCheckedAt := models.FormatQualityCheckTime(time.Now().Add(-12 * time.Hour))
+	hosts := []string{"entry-a.example.com", "entry-b.example.com", "entry-c.example.com", "entry-d.example.com"}
+
+	var (
+		allNodes          []models.Node
+		healthyIDs        = map[int]bool{}
+		flakyIDs          = map[int]bool{}
+		flakyErrID        int
+		flakySkipSameID   int
+		flakySkipChangeID int
+		deadIDs           = map[int]bool{}
+		permErrID         int
+	)
+
+	addNode := func(n models.Node) models.Node {
+		if err := n.Add(); err != nil {
+			t.Fatalf("add node %s: %v", n.Name, err)
+		}
+		allNodes = append(allNodes, n)
+		return n
+	}
+
+	// 6 个首轮健康节点
+	for i := 0; i < 6; i++ {
+		n := addNode(models.Node{
+			Name:        fmt.Sprintf("healthy-%d", i),
+			LinkHost:    hosts[i%len(hosts)],
+			Link:        fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@%s:%d", hosts[i%len(hosts)], 15000+i),
+			LinkHash:    fmt.Sprintf("hash-retry-healthy-%d", i),
+			DelayStatus: constants.StatusUntested,
+		})
+		healthyIDs[n.ID] = true
+	}
+
+	// 11 个普通限流超时节点（>4 并发超时，<=4 并发恢复），按宿主连续插入验证重试也交错分批（>12 拆分）
+	for i := 0; i < 11; i++ {
+		host := hosts[i/3]
+		n := addNode(models.Node{
+			Name:        fmt.Sprintf("flaky-timeout-%d", i),
+			LinkHost:    host,
+			Link:        fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@%s:%d", host, 16000+i),
+			LinkHash:    fmt.Sprintf("hash-retry-flaky-%d", i),
+			DelayStatus: constants.StatusUntested,
+		})
+		flakyIDs[n.ID] = true
+	}
+
+	// 1 个瞬时 StatusError 节点（非永久解析错误，应被复测捞回）
+	nFlakyErr := addNode(models.Node{
+		Name:        "flaky-transient-err",
+		LinkHost:    hosts[3],
+		Link:        fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@%s:16099", hosts[3]),
+		LinkHash:    "hash-retry-flaky-err",
+		DelayStatus: constants.StatusUntested,
+	})
+	flakyErrID = nFlakyErr.ID
+	flakyIDs[nFlakyErr.ID] = true
+
+	// 1 个有效期内老节点（同 IP 捞回后应计入 qualitySkippedCount 并保留 S 档质量）
+	nSkipSame := addNode(models.Node{
+		Name:           "flaky-skip-same-ip",
+		LinkHost:       hosts[0],
+		Link:           fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@%s:16100", hosts[0]),
+		LinkHash:       "hash-retry-skip-same",
+		LandingIP:      "203.0.113.71",
+		IsResidential:  true,
+		FraudScore:     4,
+		QualityStatus:  models.QualityStatusSuccess,
+		QualityFamily:  models.QualityFamilyIPv4,
+		QualityCheckAt: oldCheckedAt,
+		PurityScore:    4,
+		PurityTier:     models.PurityTierS,
+		PurityDetail:   `{"tier":"S","score":4}`,
+	})
+	flakySkipSameID = nSkipSame.ID
+	flakyIDs[nSkipSame.ID] = true
+
+	// 1 个有效期内老节点（捞回时落地 IP 变更，应清空旧质量且不计入 qualitySkippedCount）
+	nSkipChange := addNode(models.Node{
+		Name:           "flaky-skip-changed-ip",
+		LinkHost:       hosts[1],
+		Link:           fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@%s:16101", hosts[1]),
+		LinkHash:       "hash-retry-skip-change",
+		LandingIP:      "203.0.113.72",
+		IsResidential:  true,
+		FraudScore:     5,
+		QualityStatus:  models.QualityStatusSuccess,
+		QualityFamily:  models.QualityFamilyIPv4,
+		QualityCheckAt: oldCheckedAt,
+		PurityScore:    5,
+		PurityTier:     models.PurityTierS,
+		PurityDetail:   `{"tier":"S","score":5}`,
+	})
+	flakySkipChangeID = nSkipChange.ID
+	flakyIDs[nSkipChange.ID] = true
+
+	// 3 个真正不可用节点（即使 <=4 并发依然 timeout）
+	for i := 0; i < 3; i++ {
+		n := addNode(models.Node{
+			Name:        fmt.Sprintf("dead-%d", i),
+			LinkHost:    hosts[i%len(hosts)],
+			Link:        fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@%s:%d", hosts[i%len(hosts)], 17000+i),
+			LinkHash:    fmt.Sprintf("hash-retry-dead-%d", i),
+			DelayStatus: constants.StatusUntested,
+		})
+		deadIDs[n.ID] = true
+	}
+
+	// 1 个永久解析错误节点（不应触发二次复测）
+	nPermErr := addNode(models.Node{
+		Name:        "perm-parse-err",
+		LinkHost:    hosts[2],
+		Link:        fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@%s:18000", hosts[2]),
+		LinkHash:    "hash-retry-perm-err",
+		DelayStatus: constants.StatusUntested,
+	})
+	permErrID = nPermErr.ID
+
+	buf := make([]byte, 12)
+	_, _ = rand.Read(buf)
+	token := hex.EncodeToString(buf)
+
+	var (
+		mu                 sync.Mutex
+		attemptsByNode     = map[int]int{}
+		primaryConcSeen    []int
+		retryConcSeen      []int
+		retryTimeoutSeen   []int
+		retryBatchSizes    []int
+		retryDetectQuality = map[int]bool{}
+		retryActiveBatches int
+		retryMaxBatches    int
+		retryHTTPBatches   int
+		retryInFlight      int
+		retryMaxInFlight   int
+	)
+
+	runner, err := probe.NewRunner(probe.ServerConfig{
+		Token:          token,
+		Region:         "CN-SharedEntry-Sim",
+		MaxConcurrency: 64,
+		ProbeFunc: func(_ context.Context, req probe.BatchProbeRequest, item probe.ProbeNodeInput) probe.ProbeNodeResult {
+			mu.Lock()
+			attemptsByNode[item.NodeID]++
+			if req.Concurrency > 4 {
+				primaryConcSeen = append(primaryConcSeen, req.Concurrency)
+			} else {
+				retryConcSeen = append(retryConcSeen, req.Concurrency)
+				retryTimeoutSeen = append(retryTimeoutSeen, req.TimeoutSeconds)
+				retryBatchSizes = append(retryBatchSizes, len(req.Nodes))
+				retryDetectQuality[item.NodeID] = req.DetectQuality
+				retryInFlight++
+				if retryInFlight > retryMaxInFlight {
+					retryMaxInFlight = retryInFlight
+				}
+			}
+			mu.Unlock()
+
+			if req.Concurrency <= 4 {
+				time.Sleep(5 * time.Millisecond)
+				mu.Lock()
+				retryInFlight--
+				mu.Unlock()
+			}
+
+			switch {
+			case healthyIDs[item.NodeID]:
+				return probe.ProbeNodeResult{
+					NodeID:      item.NodeID,
+					DelayStatus: constants.StatusSuccess,
+					DelayMs:     40,
+					LandingIP:   "198.51.100.1",
+				}
+			case item.NodeID == permErrID:
+				return probe.ProbeNodeResult{
+					NodeID:      item.NodeID,
+					DelayStatus: constants.StatusError,
+					DelayMs:     -1,
+					Error:       "convert link to proxy error: 不支持的协议类型",
+				}
+			case deadIDs[item.NodeID]:
+				return probe.ProbeNodeResult{
+					NodeID:      item.NodeID,
+					DelayStatus: constants.StatusTimeout,
+					DelayMs:     -1,
+					Error:       "context deadline exceeded",
+				}
+			case flakyIDs[item.NodeID]:
+				if req.Concurrency > 4 {
+					if item.NodeID == flakyErrID {
+						return probe.ProbeNodeResult{
+							NodeID:      item.NodeID,
+							DelayStatus: constants.StatusError,
+							DelayMs:     -1,
+							Error:       "dial tcp: i/o timeout",
+						}
+					}
+					return probe.ProbeNodeResult{
+						NodeID:      item.NodeID,
+						DelayStatus: constants.StatusTimeout,
+						DelayMs:     -1,
+						Error:       "rate limited burst timeout",
+					}
+				}
+				landingIP := "198.51.100.88"
+				if item.NodeID == flakySkipSameID {
+					landingIP = "203.0.113.71"
+				} else if item.NodeID == flakySkipChangeID {
+					landingIP = "198.51.100.99"
+				}
+				return probe.ProbeNodeResult{
+					NodeID:      item.NodeID,
+					DelayStatus: constants.StatusSuccess,
+					DelayMs:     66,
+					LandingIP:   landingIP,
+				}
+			default:
+				return probe.ProbeNodeResult{NodeID: item.NodeID, DelayStatus: constants.StatusTimeout, DelayMs: -1}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	baseHandler := runner.Handler()
+	wrappedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/probe/batch" {
+			body, _ := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			if strings.Contains(string(body), `"concurrency":4`) {
+				mu.Lock()
+				retryHTTPBatches++
+				retryActiveBatches++
+				if retryActiveBatches > retryMaxBatches {
+					retryMaxBatches = retryActiveBatches
+				}
+				mu.Unlock()
+				defer func() {
+					mu.Lock()
+					retryActiveBatches--
+					mu.Unlock()
+				}()
+			}
+			r.Body = io.NopCloser(strings.NewReader(string(body)))
+		}
+		baseHandler.ServeHTTP(w, r)
+	})
+
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(wrappedHandler)
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(purity.SetAdapterFactoryForTest(func(_ models.Node) (constant.Proxy, error) {
+		return nil, errors.New("offline test")
+	}))
+
+	RunSpeedTestWithConfig(allNodes, models.TaskTriggerScheduled, "共享入口复测捞回", &SpeedTestConfig{
+		ExecutorType:      models.NodeCheckExecutorRemote,
+		ProbeURL:          srv.URL,
+		ProbeToken:        token,
+		Mode:              "tcp",
+		Timeout:           4 * time.Second, // retry timeout = min(max(4+2, 7), 15) = 7
+		DetectCountry:     true,
+		DetectQuality:     true,
+		SkipTestedQuality: true,
+		QualityCacheDays:  7,
+	})
+
+	fakeTM.mu.Lock()
+	completed := fakeTM.completed
+	failed := fakeTM.failedCount
+	resData := fakeTM.lastResultData
+	fakeTM.mu.Unlock()
+	if completed != 1 || failed != 0 {
+		t.Fatalf("expected CompleteTask=1 failed=0, got completed=%d failed=%d", completed, failed)
+	}
+	if gotSucc, _ := resData["success"].(int32); gotSucc != 20 {
+		t.Fatalf("resultData[success] = %#v, want 20", resData["success"])
+	}
+	if gotFail, _ := resData["fail"].(int32); gotFail != 4 {
+		t.Fatalf("resultData[fail] = %#v, want 4", resData["fail"])
+	}
+	if gotSkipped, _ := resData["qualitySkipped"].(int32); gotSkipped != 1 {
+		t.Fatalf("resultData[qualitySkipped] = %#v, want 1", resData["qualitySkipped"])
+	}
+
+	mu.Lock()
+	if len(primaryConcSeen) != 24 {
+		mu.Unlock()
+		t.Fatalf("expected 24 primary probes, got %d", len(primaryConcSeen))
+	}
+	// 3 个主批次（2 skipQuality + 20 needQuality + 2 needQuality），默认总并发封顶 36，每批并发 12
+	for _, c := range primaryConcSeen {
+		if c != 12 {
+			mu.Unlock()
+			t.Fatalf("primary per-worker concurrency = %d, want 12 (capped from 64 to 36 across 3 workers)", c)
+		}
+	}
+	if len(retryConcSeen) != 17 {
+		mu.Unlock()
+		t.Fatalf("expected 17 retry probes (14 flaky + 3 dead, excluding permErr), got %d", len(retryConcSeen))
+	}
+	for _, c := range retryConcSeen {
+		if c != 4 {
+			mu.Unlock()
+			t.Fatalf("retry concurrency = %d, want 4", c)
+		}
+	}
+	for _, ts := range retryTimeoutSeen {
+		if ts != 7 {
+			mu.Unlock()
+			t.Fatalf("retry timeoutSeconds = %d, want 7", ts)
+		}
+	}
+	for _, sz := range retryBatchSizes {
+		if sz > 12 {
+			mu.Unlock()
+			t.Fatalf("retry batch size = %d, want <= 12", sz)
+		}
+	}
+	// 2 skipQuality (1 批) + 15 needQuality (12 + 3 = 2 批) = 3 个串行重试批次
+	if retryHTTPBatches != 3 || retryMaxBatches != 1 || retryMaxInFlight > 4 {
+		mu.Unlock()
+		t.Fatalf("unexpected retry execution shape: batches=%d maxConcurrentBatches=%d maxInFlight=%d", retryHTTPBatches, retryMaxBatches, retryMaxInFlight)
+	}
+	if attemptsByNode[permErrID] != 1 {
+		mu.Unlock()
+		t.Fatalf("permanent parse error node should not be retried, got %d attempts", attemptsByNode[permErrID])
+	}
+	if retryDetectQuality[flakySkipSameID] || retryDetectQuality[flakySkipChangeID] {
+		mu.Unlock()
+		t.Fatalf("skipQuality retry nodes must keep DetectQuality=false")
+	}
+	mu.Unlock()
+
+	for _, orig := range allNodes {
+		var got models.Node
+		got.ID = orig.ID
+		if err := got.GetByID(); err != nil {
+			t.Fatalf("GetByID(%d): %v", orig.ID, err)
+		}
+		switch {
+		case healthyIDs[orig.ID]:
+			if got.DelayStatus != constants.StatusSuccess || got.DelayTime != 40 {
+				t.Fatalf("healthy node %d unexpected: status=%s delay=%d", orig.ID, got.DelayStatus, got.DelayTime)
+			}
+		case flakyIDs[orig.ID]:
+			if got.DelayStatus != constants.StatusSuccess || got.DelayTime != 66 {
+				t.Fatalf("flaky node %d (%s) was not rescued: status=%s delay=%d", orig.ID, orig.Name, got.DelayStatus, got.DelayTime)
+			}
+			if orig.ID == flakySkipSameID && (got.PurityTier != models.PurityTierS || got.QualityCheckAt != oldCheckedAt) {
+				t.Fatalf("rescued same-IP skipQuality node lost cached quality: %+v", got)
+			}
+			if orig.ID == flakySkipChangeID && (got.LandingIP != "198.51.100.99" || got.QualityStatus == models.QualityStatusSuccess) {
+				t.Fatalf("rescued changed-IP skipQuality node should reset stale quality and update LandingIP: %+v", got)
+			}
+		case deadIDs[orig.ID]:
+			if got.DelayStatus != constants.StatusTimeout {
+				t.Fatalf("dead node %d expected StatusTimeout, got %s", orig.ID, got.DelayStatus)
+			}
+		case orig.ID == permErrID:
+			if got.DelayStatus != constants.StatusError {
+				t.Fatalf("perm error node %d expected StatusError, got %s", orig.ID, got.DelayStatus)
+			}
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(tagCount) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if atomic.LoadInt32(tagCount) != 1 {
+		t.Fatalf("expected auto-tag triggered once, got %d", atomic.LoadInt32(tagCount))
+	}
+}
+
+func TestRemoteProbeRetryBatchFailureKeepsPrimaryResults(t *testing.T) {
+	fakeTM, tagCount := setupRemoteSpeedTestEnv(t)
+
+	nOK := models.Node{Name: "retry-err-ok", Link: "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:19001", LinkHash: "hash-rerr-ok"}
+	nTimeout := models.Node{Name: "retry-err-to", Link: "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:19002", LinkHash: "hash-rerr-to"}
+	if err := nOK.Add(); err != nil {
+		t.Fatalf("add nOK: %v", err)
+	}
+	if err := nTimeout.Add(); err != nil {
+		t.Fatalf("add nTimeout: %v", err)
+	}
+
+	buf := make([]byte, 12)
+	_, _ = rand.Read(buf)
+	token := hex.EncodeToString(buf)
+
+	var retryCalls atomic.Int32
+	runner, err := probe.NewRunner(probe.ServerConfig{
+		Token:  token,
+		Region: "CN-Flaky-Disconnect",
+		ProbeFunc: func(_ context.Context, _ probe.BatchProbeRequest, item probe.ProbeNodeInput) probe.ProbeNodeResult {
+			if item.NodeID == nOK.ID {
+				return probe.ProbeNodeResult{NodeID: item.NodeID, DelayStatus: constants.StatusSuccess, DelayMs: 33}
+			}
+			return probe.ProbeNodeResult{NodeID: item.NodeID, DelayStatus: constants.StatusTimeout, DelayMs: -1}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	baseHandler := runner.Handler()
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/probe/batch" {
+			body, _ := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			if strings.Contains(string(body), `"concurrency":4`) {
+				retryCalls.Add(1)
+				http.Error(w, "probe disconnected", http.StatusBadGateway)
+				return
+			}
+			r.Body = io.NopCloser(strings.NewReader(string(body)))
+		}
+		baseHandler.ServeHTTP(w, r)
+	}))
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	RunSpeedTestWithConfig([]models.Node{nOK, nTimeout}, models.TaskTriggerManual, "复测断联保底", &SpeedTestConfig{
+		ExecutorType: models.NodeCheckExecutorRemote,
+		ProbeURL:     srv.URL,
+		ProbeToken:   token,
+		Mode:         "tcp",
+		Timeout:      3 * time.Second,
+	})
+
+	if retryCalls.Load() != 1 {
+		t.Fatalf("expected 1 retry batch attempt, got %d", retryCalls.Load())
+	}
+	fakeTM.mu.Lock()
+	completed := fakeTM.completed
+	failed := fakeTM.failedCount
+	fakeTM.mu.Unlock()
+	if completed != 1 || failed != 0 {
+		t.Fatalf("retry HTTP failure must keep primary results without failing task: completed=%d failed=%d", completed, failed)
+	}
+
+	var gotOK, gotTO models.Node
+	gotOK.ID = nOK.ID
+	gotTO.ID = nTimeout.ID
+	if err := gotOK.GetByID(); err != nil {
+		t.Fatalf("get nOK: %v", err)
+	}
+	if err := gotTO.GetByID(); err != nil {
+		t.Fatalf("get nTimeout: %v", err)
+	}
+	if gotOK.DelayStatus != constants.StatusSuccess || gotTO.DelayStatus != constants.StatusTimeout {
+		t.Fatalf("unexpected persisted states: ok=%s to=%s", gotOK.DelayStatus, gotTO.DelayStatus)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(tagCount) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if atomic.LoadInt32(tagCount) != 1 {
+		t.Fatalf("expected auto-tag triggered once, got %d", atomic.LoadInt32(tagCount))
 	}
 }

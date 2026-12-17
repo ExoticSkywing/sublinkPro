@@ -3,9 +3,12 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 	"sublink/constants"
 	"sublink/models"
+	"sublink/node/protocol"
 	"sublink/services/geoip"
 	"sublink/services/notifications"
 	"sublink/services/probe"
@@ -14,8 +17,456 @@ import (
 	"time"
 )
 
-// defaultRemotePipelineWorkers 远端延迟/质量检测默认的并发批次数（3路 × 20节点 = 60节点同时在飞）
-const defaultRemotePipelineWorkers = 3
+const (
+	// defaultRemotePipelineWorkers 远端延迟/质量检测默认的并发批次数（3路流水线，自动并发封顶 36，每批 12）
+	defaultRemotePipelineWorkers = 3
+	// defaultRemoteMaxAutoConcurrency 非 mihomo 模式下未显式配置 LatencyConcurrency 时的默认总并发上限
+	defaultRemoteMaxAutoConcurrency = 36
+	// defaultRemoteFallbackConcurrency 探针未上报 MaxConcurrency 时的默认总并发数
+	defaultRemoteFallbackConcurrency = 24
+	// remoteRetryBatchSize 二次低并发复测单批最大节点数
+	remoteRetryBatchSize = 12
+	// remoteRetryConcurrency 二次低并发复测并发度
+	remoteRetryConcurrency = 4
+)
+
+// remoteRetryCooldown 远端探测二次低并发复测前的冷却等待时长（单测可覆写以加速执行）
+var remoteRetryCooldown = 800 * time.Millisecond
+
+type remoteProbeLockEntry struct {
+	sem  chan struct{}
+	refs int
+}
+
+var (
+	remoteProbeLocksMu sync.Mutex
+	remoteProbeLocks   = make(map[string]*remoteProbeLockEntry)
+)
+
+type remoteBatchJob struct {
+	chunk       []models.Node
+	skipQuality bool
+}
+
+type remoteRetryCandidate struct {
+	node        models.Node
+	resultIdx   int
+	skipQuality bool
+}
+
+type convertedRemoteProbeResult struct {
+	result             models.SpeedTestResult
+	isSuccess          bool
+	countedQualitySkip bool
+}
+
+func normalizeRemoteProbeLockKey(rawURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawURL), "/")
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return strings.ToLower(trimmed)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Host)
+	if (scheme == "http" && strings.HasSuffix(host, ":80")) || (scheme == "https" && strings.HasSuffix(host, ":443")) {
+		if h, _, splitErr := net.SplitHostPort(host); splitErr == nil {
+			host = h
+			if strings.Contains(host, ":") {
+				host = "[" + host + "]"
+			}
+		}
+	}
+	path := strings.TrimRight(parsed.EscapedPath(), "/")
+	return scheme + "://" + host + path
+}
+
+// acquireRemoteProbeLock 按规范化主探针地址串行化远端探测阶段；不同探针地址互不阻塞。
+func acquireRemoteProbeLock(ctx context.Context, probeKey string) (func(), bool) {
+	if probeKey == "" {
+		return func() {}, true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false
+	}
+
+	remoteProbeLocksMu.Lock()
+	entry, ok := remoteProbeLocks[probeKey]
+	if !ok {
+		entry = &remoteProbeLockEntry{sem: make(chan struct{}, 1)}
+		remoteProbeLocks[probeKey] = entry
+	}
+	entry.refs++
+	remoteProbeLocksMu.Unlock()
+
+	releaseRef := func() {
+		remoteProbeLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && remoteProbeLocks[probeKey] == entry {
+			delete(remoteProbeLocks, probeKey)
+		}
+		remoteProbeLocksMu.Unlock()
+	}
+
+	makeUnlock := func() func() {
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-entry.sem
+				releaseRef()
+			})
+		}
+	}
+
+	select {
+	case entry.sem <- struct{}{}:
+		return makeUnlock(), true
+	default:
+		utils.Info("远端探针 %s 正忙，当前任务排队等待串行执行", probeKey)
+	}
+
+	var doneCh <-chan struct{}
+	if ctx != nil {
+		doneCh = ctx.Done()
+	}
+	select {
+	case entry.sem <- struct{}{}:
+		return makeUnlock(), true
+	case <-doneCh:
+		releaseRef()
+		return nil, false
+	}
+}
+
+func normalizeEntryHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+}
+
+func resolveNodeEntryHost(n models.Node) string {
+	if host := normalizeEntryHost(n.LinkHost); host != "" {
+		return host
+	}
+	link := strings.TrimSpace(n.Link)
+	if link == "" {
+		return ""
+	}
+	// VMess 的 ExtractLinkIdentity 保留了历史 WS Host 语义，此处优先取实际连接的中转入口 Add
+	if strings.HasPrefix(strings.ToLower(link), "vmess://") {
+		if vm, err := protocol.DecodeVMESSURL(link); err == nil {
+			if host := normalizeEntryHost(vm.Add); host != "" {
+				return host
+			}
+		}
+	}
+	if identity, err := protocol.ExtractLinkIdentity(link); err == nil {
+		if host := normalizeEntryHost(identity.Host); host != "" {
+			return host
+		}
+		if host := normalizeEntryHost(identity.Address); host != "" {
+			return host
+		}
+	}
+	if parsed, err := url.Parse(link); err == nil {
+		if host := normalizeEntryHost(parsed.Hostname()); host != "" {
+			return host
+		}
+	}
+	return ""
+}
+
+// interleaveNodesByEntryHost 按规范化入口 Host 进行 Round-Robin 条带交错（保留同 Host 桶内相对顺序），
+// 避免共享同一中转入口的连续节点集中在同一批次突发握手触发限流。
+func interleaveNodesByEntryHost(nodes []models.Node) []models.Node {
+	if len(nodes) <= 1 {
+		return append([]models.Node(nil), nodes...)
+	}
+	order := make([]string, 0, len(nodes))
+	buckets := make(map[string][]models.Node, len(nodes))
+	for _, n := range nodes {
+		host := resolveNodeEntryHost(n)
+		if _, exists := buckets[host]; !exists {
+			order = append(order, host)
+		}
+		buckets[host] = append(buckets[host], n)
+	}
+	if len(order) <= 1 {
+		return append([]models.Node(nil), nodes...)
+	}
+
+	result := make([]models.Node, 0, len(nodes))
+	active := order
+	for round := 0; len(active) > 0; round++ {
+		nextActive := active[:0]
+		for _, host := range active {
+			bucket := buckets[host]
+			result = append(result, bucket[round])
+			if round+1 < len(bucket) {
+				nextActive = append(nextActive, host)
+			}
+		}
+		active = nextActive
+	}
+	return result
+}
+
+func appendRemoteBatchJobs(dst []remoteBatchJob, list []models.Node, skipQuality bool, batchSize int) []remoteBatchJob {
+	if batchSize <= 0 {
+		batchSize = probe.DefaultBatchSize
+	}
+	for startIdx := 0; startIdx < len(list); startIdx += batchSize {
+		endIdx := startIdx + batchSize
+		if endIdx > len(list) {
+			endIdx = len(list)
+		}
+		dst = append(dst, remoteBatchJob{chunk: list[startIdx:endIdx], skipQuality: skipQuality})
+	}
+	return dst
+}
+
+func buildRemoteBatchRequest(
+	chunk []models.Node,
+	skipQuality bool,
+	config *SpeedTestConfig,
+	speedTestMode string,
+	timeoutSec int,
+	concurrency int,
+	unlockProviders []string,
+) (probe.BatchProbeRequest, map[int]models.Node) {
+	inputs := make([]probe.ProbeNodeInput, 0, len(chunk))
+	nodeByID := make(map[int]models.Node, len(chunk))
+	for _, n := range chunk {
+		dialerName := ""
+		dialerLink := ""
+		dialerExtra := ""
+		if n.DialerProxyName != "" {
+			if dialerNode, found := models.GetNodeByName(n.DialerProxyName); found && dialerNode != nil {
+				dialerName = dialerNode.EffectiveName()
+				dialerLink = dialerNode.Link
+				dialerExtra = dialerNode.ClashExtra
+			}
+		}
+		inputs = append(inputs, probe.ProbeNodeInput{
+			NodeID:           n.ID,
+			Name:             n.Name,
+			Link:             n.Link,
+			ClashExtra:       n.ClashExtra,
+			DialerName:       dialerName,
+			DialerLink:       dialerLink,
+			DialerClashExtra: dialerExtra,
+		})
+		nodeByID[n.ID] = n
+	}
+
+	batchDetectCountry := config.DetectCountry
+	batchDetectQuality := config.DetectQuality
+	batchLandingIPURL := config.LandingIPURL
+	if skipQuality {
+		// 有效期内老节点：关闭远端 IPPure 质量请求，强制保留轻量落地 IP 核对以检测动态换 IP
+		batchDetectQuality = false
+		batchDetectCountry = true
+		if strings.TrimSpace(batchLandingIPURL) == "" {
+			batchLandingIPURL = "https://api.ipify.org"
+		}
+	}
+
+	return probe.BatchProbeRequest{
+		Mode:               speedTestMode,
+		TestURL:            config.SpeedTestURL,
+		LatencyURL:         config.LatencyTestURL,
+		TimeoutSeconds:     timeoutSec,
+		IncludeHandshake:   config.IncludeHandshake,
+		DetectCountry:      batchDetectCountry,
+		LandingIPURL:       batchLandingIPURL,
+		DetectQuality:      batchDetectQuality,
+		QualityCheckURL:    resolveEffectiveQualityCheckURL(config.QualityCheckURL),
+		DetectUnlock:       config.DetectUnlock,
+		UnlockProviders:    unlockProviders,
+		SpeedRecordMode:    config.SpeedRecordMode,
+		PeakSampleInterval: config.PeakSampleInterval,
+		Concurrency:        concurrency,
+		Nodes:              inputs,
+	}, nodeByID
+}
+
+func convertRemoteProbeResult(
+	n models.Node,
+	itemRes probe.ProbeNodeResult,
+	speedTestMode string,
+	preserveSpeed bool,
+	skipQuality bool,
+	config *SpeedTestConfig,
+	nowStr string,
+	recordTraffic func(n models.Node, bytesDownloaded int64),
+) convertedRemoteProbeResult {
+	if itemRes.BytesDownloaded > 0 && recordTraffic != nil {
+		recordTraffic(n, itemRes.BytesDownloaded)
+	}
+
+	prevLandingIP := strings.TrimSpace(n.LandingIP)
+	isSuccess := false
+	speedCheckAt := ""
+
+	if speedTestMode == "tcp" {
+		if itemRes.DelayStatus == constants.StatusSuccess && itemRes.DelayMs >= 0 {
+			isSuccess = true
+			n.DelayTime = itemRes.DelayMs
+			n.DelayStatus = constants.StatusSuccess
+			if !preserveSpeed {
+				n.Speed = 0
+				n.SpeedStatus = constants.StatusUntested
+			}
+		} else {
+			n.DelayTime = -1
+			if itemRes.DelayStatus == constants.StatusError {
+				n.DelayStatus = constants.StatusError
+			} else {
+				n.DelayStatus = constants.StatusTimeout
+			}
+			if !preserveSpeed {
+				n.Speed = -1
+				n.SpeedStatus = constants.StatusUntested
+			}
+		}
+	} else {
+		speedCheckAt = nowStr
+		if itemRes.DelayStatus == constants.StatusSuccess && itemRes.SpeedStatus == constants.StatusSuccess {
+			isSuccess = true
+			n.DelayTime = itemRes.DelayMs
+			n.DelayStatus = constants.StatusSuccess
+			n.Speed = itemRes.SpeedMBps
+			n.SpeedStatus = constants.StatusSuccess
+		} else {
+			if itemRes.DelayStatus == constants.StatusSuccess {
+				n.DelayTime = itemRes.DelayMs
+				n.DelayStatus = constants.StatusSuccess
+			} else {
+				n.DelayTime = -1
+				n.DelayStatus = constants.StatusTimeout
+			}
+			n.Speed = -1
+			n.SpeedStatus = constants.StatusError
+		}
+	}
+
+	newLandingIP := strings.TrimSpace(itemRes.LandingIP)
+	if isSuccess && newLandingIP != "" {
+		n.LandingIP = newLandingIP
+		if countryCode, geoErr := geoip.GetCountryISOCode(newLandingIP); geoErr == nil && countryCode != "" {
+			n.LinkCountry = countryCode
+		}
+	}
+
+	qualitySkipped := false
+	countedQualitySkip := false
+	if skipQuality {
+		if !isSuccess {
+			// 节点偶发超时/挂掉时保留原有已测质量与 QualityCheckAt，避免恢复后重复请求质量接口
+			preserveOrResetQualityOnFailure(&n)
+			qualitySkipped = true
+		} else if isSameOrEmptyLandingIP(prevLandingIP, newLandingIP) {
+			// 落地 IP 未变：100% 保留原有质量/纯净度/QualityCheckAt，跳过后续 L2 富化，全程 0 质量请求
+			qualitySkipped = true
+			countedQualitySkip = true
+		} else {
+			// 落地 IP 变更（动态家宽重拨或机场切换落地机）：清空旧 IP 质量，交由后续批量富化对新 LandingIP 自动补测
+			resetNodeQualityInfo(&n)
+		}
+	} else if config.DetectQuality {
+		applyNodeQualityResult(&n, itemRes.Quality, isSuccess, prevLandingIP, newLandingIP)
+		if !isSuccess && hasValidHistoricalQuality(&n) {
+			qualitySkipped = true
+		}
+		if isSuccess && newLandingIP == "" && n.LandingIP != "" && n.LandingIP != prevLandingIP {
+			if countryCode, geoErr := geoip.GetCountryISOCode(n.LandingIP); geoErr == nil && countryCode != "" {
+				n.LinkCountry = countryCode
+			}
+		}
+	}
+
+	if config.DetectUnlock && itemRes.UnlockSummary != nil {
+		n.UnlockSummary = models.BuildUnlockSummaryJSON(*itemRes.UnlockSummary)
+		n.UnlockCheckAt = itemRes.UnlockSummary.UpdatedAt
+	}
+
+	n.LatencyCheckAt = nowStr
+	n.SpeedCheckAt = speedCheckAt
+
+	return convertedRemoteProbeResult{
+		result: models.SpeedTestResult{
+			NodeID:          n.ID,
+			Speed:           n.Speed,
+			SpeedStatus:     n.SpeedStatus,
+			DelayTime:       n.DelayTime,
+			DelayStatus:     n.DelayStatus,
+			LatencyCheckAt:  n.LatencyCheckAt,
+			SpeedCheckAt:    n.SpeedCheckAt,
+			LinkCountry:     n.LinkCountry,
+			LandingIP:       n.LandingIP,
+			SkipSpeedFields: preserveSpeed,
+			IsBroadcast:     n.IsBroadcast,
+			IsResidential:   n.IsResidential,
+			FraudScore:      n.FraudScore,
+			PurityScore:     n.PurityScore,
+			PurityTier:      n.PurityTier,
+			PurityDetail:    n.PurityDetail,
+			QualityStatus:   n.QualityStatus,
+			QualityFamily:   n.QualityFamily,
+			QualityCheckAt:  n.QualityCheckAt,
+			QualitySkipped:  qualitySkipped,
+			UnlockSummary:   n.UnlockSummary,
+			UnlockCheckAt:   n.UnlockCheckAt,
+		},
+		isSuccess:          isSuccess,
+		countedQualitySkip: countedQualitySkip,
+	}
+}
+
+func isPermanentRemoteProbeParseError(errStr string) bool {
+	msg := strings.ToLower(strings.TrimSpace(errStr))
+	if msg == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"不支持",
+		"parse link error",
+		"convert link to proxy error",
+		"marshal proxy error",
+		"unmarshal proxy map error",
+		"parse dialer link error",
+		"create mihomo adapter error",
+		"create dialer adapter error",
+		"create proxy adapter with dialer error",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldRetryRemoteProbeResult(converted convertedRemoteProbeResult, itemRes probe.ProbeNodeResult) bool {
+	if converted.isSuccess || itemRes.DelayStatus == constants.StatusUntested {
+		return false
+	}
+	if converted.result.DelayStatus != constants.StatusTimeout && converted.result.DelayStatus != constants.StatusError {
+		return false
+	}
+	if itemRes.DelayStatus == constants.StatusError && isPermanentRemoteProbeParseError(itemRes.Error) {
+		return false
+	}
+	return true
+}
 
 // executeRemoteSpeedTestStage 通过远端探针多路流水线分批执行节点检测；
 // 当返回 abortFailSafe=true 时，表示所有探针离线或认证失败已触发 Fail-Safe 熔断，调用方必须直接退出且不改库不触发标签。
@@ -33,8 +484,9 @@ func executeRemoteSpeedTestStage(
 	cancelled *bool,
 	recordTraffic func(n models.Node, bytesDownloaded int64),
 ) (abortFailSafe bool) {
+	probeURLs := models.ParseProbeURLList(config.ProbeURL)
 	probeClient, err := probe.NewClient(probe.ClientConfig{
-		ProbeURLs:     models.ParseProbeURLList(config.ProbeURL),
+		ProbeURLs:     probeURLs,
 		Token:         config.ProbeToken,
 		ProxyURL:      config.ProbeProxyURL,
 		HealthTimeout: 5 * time.Second,
@@ -44,6 +496,17 @@ func executeRemoteSpeedTestStage(
 		return true
 	}
 	defer probeClient.CloseIdleConnections()
+
+	if len(probeURLs) > 0 {
+		primaryProbeKey := normalizeRemoteProbeLockKey(probeURLs[0])
+		releaseProbeLock, acquired := acquireRemoteProbeLock(ctx, primaryProbeKey)
+		if !acquired {
+			*cancelled = true
+			utils.Info("远端探测任务在等待探针锁 %s 时已取消", primaryProbeKey)
+			return false
+		}
+		defer releaseProbeLock()
+	}
 
 	healthRes, err := probeClient.SelectHealthyProbe(ctx)
 	if err != nil {
@@ -71,8 +534,11 @@ func executeRemoteSpeedTestStage(
 	if reqConc <= 0 {
 		if healthRes.Health.MaxConcurrency > 0 {
 			reqConc = healthRes.Health.MaxConcurrency
+			if speedTestMode != "mihomo" && reqConc > defaultRemoteMaxAutoConcurrency {
+				reqConc = defaultRemoteMaxAutoConcurrency
+			}
 		} else {
-			reqConc = 24
+			reqConc = defaultRemoteFallbackConcurrency
 		}
 	}
 
@@ -85,22 +551,6 @@ func executeRemoteSpeedTestStage(
 
 	// 按小批次切分任务列表，兼顾实时进度刷新与消除单批木桶等待；
 	// 开启增量质量免测且未强制重测时，按有效期内已测老节点 vs 待测节点拆分批次，免测批次下发 DetectQuality=false 且 DetectCountry=true
-	type batchJob struct {
-		chunk       []models.Node
-		skipQuality bool
-	}
-
-	appendChunks := func(dst []batchJob, list []models.Node, skipQuality bool) []batchJob {
-		for startIdx := 0; startIdx < len(list); startIdx += batchSize {
-			endIdx := startIdx + batchSize
-			if endIdx > len(list) {
-				endIdx = len(list)
-			}
-			dst = append(dst, batchJob{chunk: list[startIdx:endIdx], skipQuality: skipQuality})
-		}
-		return dst
-	}
-
 	var skipQualityNodes, needQualityNodes []models.Node
 	if config.DetectQuality && config.SkipTestedQuality && !config.ForceQualityRecheck {
 		now := time.Now()
@@ -116,9 +566,12 @@ func executeRemoteSpeedTestStage(
 		needQualityNodes = nodes
 	}
 
-	chunks := make([]batchJob, 0, (len(skipQualityNodes)+batchSize-1)/batchSize+(len(needQualityNodes)+batchSize-1)/batchSize)
-	chunks = appendChunks(chunks, skipQualityNodes, true)
-	chunks = appendChunks(chunks, needQualityNodes, false)
+	skipQualityNodes = interleaveNodesByEntryHost(skipQualityNodes)
+	needQualityNodes = interleaveNodesByEntryHost(needQualityNodes)
+
+	chunks := make([]remoteBatchJob, 0, (len(skipQualityNodes)+batchSize-1)/batchSize+(len(needQualityNodes)+batchSize-1)/batchSize)
+	chunks = appendRemoteBatchJobs(chunks, skipQualityNodes, true, batchSize)
+	chunks = appendRemoteBatchJobs(chunks, needQualityNodes, false, batchSize)
 	if len(skipQualityNodes) > 0 {
 		utils.Info("远端探测启用质量增量免测：免测老节点 %d 个（仅测延迟+核对落地IP），需测质量节点 %d 个", len(skipQualityNodes), len(needQualityNodes))
 	}
@@ -151,7 +604,7 @@ func executeRemoteSpeedTestStage(
 	batchCtx, batchCancel := context.WithCancel(ctx)
 	defer batchCancel()
 
-	jobsCh := make(chan batchJob, len(chunks))
+	jobsCh := make(chan remoteBatchJob, len(chunks))
 	for _, job := range chunks {
 		jobsCh <- job
 	}
@@ -160,10 +613,11 @@ func executeRemoteSpeedTestStage(
 	preserveSpeed := speedTestMode == "tcp" && config.PreserveSpeedResult
 
 	var (
-		stateMu        sync.Mutex
-		failSafeCause  error
-		abortedPartial bool
-		wg             sync.WaitGroup
+		stateMu         sync.Mutex
+		failSafeCause   error
+		abortedPartial  bool
+		retryCandidates []remoteRetryCandidate
+		wg              sync.WaitGroup
 	)
 
 	workerFn := func() {
@@ -173,60 +627,15 @@ func executeRemoteSpeedTestStage(
 				return
 			}
 
-			inputs := make([]probe.ProbeNodeInput, 0, len(job.chunk))
-			nodeByID := make(map[int]models.Node, len(job.chunk))
-			for _, n := range job.chunk {
-				dialerName := ""
-				dialerLink := ""
-				dialerExtra := ""
-				if n.DialerProxyName != "" {
-					if dialerNode, found := models.GetNodeByName(n.DialerProxyName); found && dialerNode != nil {
-						dialerName = dialerNode.EffectiveName()
-						dialerLink = dialerNode.Link
-						dialerExtra = dialerNode.ClashExtra
-					}
-				}
-				inputs = append(inputs, probe.ProbeNodeInput{
-					NodeID:           n.ID,
-					Name:             n.Name,
-					Link:             n.Link,
-					ClashExtra:       n.ClashExtra,
-					DialerName:       dialerName,
-					DialerLink:       dialerLink,
-					DialerClashExtra: dialerExtra,
-				})
-				nodeByID[n.ID] = n
-			}
-
-			batchDetectCountry := config.DetectCountry
-			batchDetectQuality := config.DetectQuality
-			batchLandingIPURL := config.LandingIPURL
-			if job.skipQuality {
-				// 有效期内老节点：关闭远端 IPPure 质量请求，强制保留轻量落地 IP 核对以检测动态换 IP
-				batchDetectQuality = false
-				batchDetectCountry = true
-				if strings.TrimSpace(batchLandingIPURL) == "" {
-					batchLandingIPURL = "https://api.ipify.org"
-				}
-			}
-
-			batchReq := probe.BatchProbeRequest{
-				Mode:               speedTestMode,
-				TestURL:            config.SpeedTestURL,
-				LatencyURL:         config.LatencyTestURL,
-				TimeoutSeconds:     timeoutSec,
-				IncludeHandshake:   config.IncludeHandshake,
-				DetectCountry:      batchDetectCountry,
-				LandingIPURL:       batchLandingIPURL,
-				DetectQuality:      batchDetectQuality,
-				QualityCheckURL:    resolveEffectiveQualityCheckURL(config.QualityCheckURL),
-				DetectUnlock:       config.DetectUnlock,
-				UnlockProviders:    unlockProviders,
-				SpeedRecordMode:    config.SpeedRecordMode,
-				PeakSampleInterval: config.PeakSampleInterval,
-				Concurrency:        perWorkerConc,
-				Nodes:              inputs,
-			}
+			batchReq, nodeByID := buildRemoteBatchRequest(
+				job.chunk,
+				job.skipQuality,
+				config,
+				speedTestMode,
+				timeoutSec,
+				perWorkerConc,
+				unlockProviders,
+			)
 
 			stateMu.Lock()
 			targetURL := activeProbeURL
@@ -277,141 +686,39 @@ func executeRemoteSpeedTestStage(
 				*completedCount++
 				currentCompleted := int(*completedCount)
 
-				if itemRes.BytesDownloaded > 0 && recordTraffic != nil {
-					recordTraffic(n, itemRes.BytesDownloaded)
-				}
-
-				prevLandingIP := strings.TrimSpace(n.LandingIP)
-
-				isSuccess := false
-				speedCheckAt := ""
-
-				if speedTestMode == "tcp" {
-					if itemRes.DelayStatus == constants.StatusSuccess && itemRes.DelayMs >= 0 {
-						isSuccess = true
-						*successCount++
-						n.DelayTime = itemRes.DelayMs
-						n.DelayStatus = constants.StatusSuccess
-						if !preserveSpeed {
-							n.Speed = 0
-							n.SpeedStatus = constants.StatusUntested
-						}
-					} else {
-						*failCount++
-						n.DelayTime = -1
-						if itemRes.DelayStatus == constants.StatusError {
-							n.DelayStatus = constants.StatusError
-						} else {
-							n.DelayStatus = constants.StatusTimeout
-						}
-						if !preserveSpeed {
-							n.Speed = -1
-							n.SpeedStatus = constants.StatusUntested
-						}
-					}
+				converted := convertRemoteProbeResult(n, itemRes, speedTestMode, preserveSpeed, job.skipQuality, config, nowStr, recordTraffic)
+				if converted.isSuccess {
+					*successCount++
 				} else {
-					speedCheckAt = nowStr
-					if itemRes.DelayStatus == constants.StatusSuccess && itemRes.SpeedStatus == constants.StatusSuccess {
-						isSuccess = true
-						*successCount++
-						n.DelayTime = itemRes.DelayMs
-						n.DelayStatus = constants.StatusSuccess
-						n.Speed = itemRes.SpeedMBps
-						n.SpeedStatus = constants.StatusSuccess
-					} else {
-						*failCount++
-						if itemRes.DelayStatus == constants.StatusSuccess {
-							n.DelayTime = itemRes.DelayMs
-							n.DelayStatus = constants.StatusSuccess
-						} else {
-							n.DelayTime = -1
-							n.DelayStatus = constants.StatusTimeout
-						}
-						n.Speed = -1
-						n.SpeedStatus = constants.StatusError
-					}
+					*failCount++
+				}
+				if converted.countedQualitySkip && qualitySkippedCount != nil {
+					*qualitySkippedCount++
 				}
 
-				newLandingIP := strings.TrimSpace(itemRes.LandingIP)
-				if isSuccess && newLandingIP != "" {
-					n.LandingIP = newLandingIP
-					if countryCode, geoErr := geoip.GetCountryISOCode(newLandingIP); geoErr == nil && countryCode != "" {
-						n.LinkCountry = countryCode
-					}
+				resultIdx := len(*speedTestResults)
+				*speedTestResults = append(*speedTestResults, converted.result)
+				if shouldRetryRemoteProbeResult(converted, itemRes) {
+					retryCandidates = append(retryCandidates, remoteRetryCandidate{
+						node:        n,
+						resultIdx:   resultIdx,
+						skipQuality: job.skipQuality,
+					})
 				}
 
-				qualitySkipped := false
-				if job.skipQuality {
-					if !isSuccess {
-						// 节点偶发超时/挂掉时保留原有已测质量与 QualityCheckAt，避免恢复后重复请求质量接口
-						preserveOrResetQualityOnFailure(&n)
-						qualitySkipped = true
-					} else if isSameOrEmptyLandingIP(prevLandingIP, newLandingIP) {
-						// 落地 IP 未变：100% 保留原有质量/纯净度/QualityCheckAt，跳过后续 L2 富化，全程 0 质量请求
-						qualitySkipped = true
-						if qualitySkippedCount != nil {
-							*qualitySkippedCount++
-						}
-					} else {
-						// 落地 IP 变更（动态家宽重拨或机场切换落地机）：清空旧 IP 质量，交由后续批量富化对新 LandingIP 自动补测
-						resetNodeQualityInfo(&n)
+				if tm != nil {
+					statusStr := "failed"
+					if converted.isSuccess {
+						statusStr = "success"
 					}
-				} else if config.DetectQuality {
-					applyNodeQualityResult(&n, itemRes.Quality, isSuccess, prevLandingIP, newLandingIP)
-					if !isSuccess && hasValidHistoricalQuality(&n) {
-						qualitySkipped = true
-					}
-					if isSuccess && newLandingIP == "" && n.LandingIP != "" && n.LandingIP != prevLandingIP {
-						if countryCode, geoErr := geoip.GetCountryISOCode(n.LandingIP); geoErr == nil && countryCode != "" {
-							n.LinkCountry = countryCode
-						}
-					}
+					displayItem := formatNodeDisplayItem(n.Name, n.Group, n.Source)
+					_ = tm.UpdateProgress(taskID, currentCompleted, displayItem, map[string]any{
+						"status":  statusStr,
+						"phase":   "remote_probe",
+						"latency": converted.result.DelayTime,
+						"speed":   converted.result.Speed,
+					})
 				}
-
-				if config.DetectUnlock && itemRes.UnlockSummary != nil {
-					n.UnlockSummary = models.BuildUnlockSummaryJSON(*itemRes.UnlockSummary)
-					n.UnlockCheckAt = itemRes.UnlockSummary.UpdatedAt
-				}
-
-				n.LatencyCheckAt = nowStr
-				n.SpeedCheckAt = speedCheckAt
-
-				*speedTestResults = append(*speedTestResults, models.SpeedTestResult{
-					NodeID:          n.ID,
-					Speed:           n.Speed,
-					SpeedStatus:     n.SpeedStatus,
-					DelayTime:       n.DelayTime,
-					DelayStatus:     n.DelayStatus,
-					LatencyCheckAt:  n.LatencyCheckAt,
-					SpeedCheckAt:    n.SpeedCheckAt,
-					LinkCountry:     n.LinkCountry,
-					LandingIP:       n.LandingIP,
-					SkipSpeedFields: preserveSpeed,
-					IsBroadcast:     n.IsBroadcast,
-					IsResidential:   n.IsResidential,
-					FraudScore:      n.FraudScore,
-					PurityScore:     n.PurityScore,
-					PurityTier:      n.PurityTier,
-					PurityDetail:    n.PurityDetail,
-					QualityStatus:   n.QualityStatus,
-					QualityFamily:   n.QualityFamily,
-					QualityCheckAt:  n.QualityCheckAt,
-					QualitySkipped:  qualitySkipped,
-					UnlockSummary:   n.UnlockSummary,
-					UnlockCheckAt:   n.UnlockCheckAt,
-				})
-
-				statusStr := "failed"
-				if isSuccess {
-					statusStr = "success"
-				}
-				displayItem := formatNodeDisplayItem(n.Name, n.Group, n.Source)
-				_ = tm.UpdateProgress(taskID, currentCompleted, displayItem, map[string]any{
-					"status":  statusStr,
-					"phase":   "remote_probe",
-					"latency": n.DelayTime,
-					"speed":   n.Speed,
-				})
 			}
 			stateMu.Unlock()
 		}
@@ -433,7 +740,162 @@ func executeRemoteSpeedTestStage(
 		return true
 	}
 
+	if !abortedPartial && failSafeCause == nil && len(retryCandidates) > 0 {
+		runRemoteRetryStage(
+			ctx,
+			taskID,
+			tm,
+			probeClient,
+			activeProbeURL,
+			retryCandidates,
+			config,
+			speedTestMode,
+			preserveSpeed,
+			timeoutSec,
+			unlockProviders,
+			totalNodes,
+			speedTestResults,
+			successCount,
+			failCount,
+			qualitySkippedCount,
+			completedCount,
+			cancelled,
+			recordTraffic,
+		)
+	}
+
 	return false
+}
+
+func runRemoteRetryStage(
+	ctx context.Context,
+	taskID string,
+	tm TaskManagerInterface,
+	probeClient *probe.Client,
+	activeProbeURL string,
+	retryCandidates []remoteRetryCandidate,
+	config *SpeedTestConfig,
+	speedTestMode string,
+	preserveSpeed bool,
+	timeoutSec int,
+	unlockProviders []string,
+	totalNodes int,
+	speedTestResults *[]models.SpeedTestResult,
+	successCount *int32,
+	failCount *int32,
+	qualitySkippedCount *int32,
+	completedCount *int32,
+	cancelled *bool,
+	recordTraffic func(n models.Node, bytesDownloaded int64),
+) {
+	cooldown := remoteRetryCooldown
+	if cooldown > 0 {
+		timer := time.NewTimer(cooldown)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			*cancelled = true
+			utils.Info("远端探测任务在二次复测冷却阶段已取消 (已完成: %d/%d)", *completedCount, totalNodes)
+			return
+		}
+	} else if ctx.Err() != nil {
+		*cancelled = true
+		utils.Info("远端探测任务在二次复测前已取消 (已完成: %d/%d)", *completedCount, totalNodes)
+		return
+	}
+
+	candidateByNodeID := make(map[int]remoteRetryCandidate, len(retryCandidates))
+	var retrySkipNodes, retryNeedNodes []models.Node
+	for _, cand := range retryCandidates {
+		if _, exists := candidateByNodeID[cand.node.ID]; exists {
+			continue
+		}
+		candidateByNodeID[cand.node.ID] = cand
+		if cand.skipQuality {
+			retrySkipNodes = append(retrySkipNodes, cand.node)
+		} else {
+			retryNeedNodes = append(retryNeedNodes, cand.node)
+		}
+	}
+
+	retrySkipNodes = interleaveNodesByEntryHost(retrySkipNodes)
+	retryNeedNodes = interleaveNodesByEntryHost(retryNeedNodes)
+
+	retryChunks := make([]remoteBatchJob, 0, (len(retrySkipNodes)+remoteRetryBatchSize-1)/remoteRetryBatchSize+(len(retryNeedNodes)+remoteRetryBatchSize-1)/remoteRetryBatchSize)
+	retryChunks = appendRemoteBatchJobs(retryChunks, retrySkipNodes, true, remoteRetryBatchSize)
+	retryChunks = appendRemoteBatchJobs(retryChunks, retryNeedNodes, false, remoteRetryBatchSize)
+
+	retryTimeoutSec := min(max(timeoutSec+2, 7), 15)
+	rescuedCount := 0
+	rescuedIDs := make(map[int]bool, len(candidateByNodeID))
+
+	for _, job := range retryChunks {
+		if ctx.Err() != nil {
+			*cancelled = true
+			utils.Info("远端探测任务在二次复测阶段已取消 (已完成: %d/%d)", *completedCount, totalNodes)
+			return
+		}
+
+		retryReq, _ := buildRemoteBatchRequest(
+			job.chunk,
+			job.skipQuality,
+			config,
+			speedTestMode,
+			retryTimeoutSec,
+			remoteRetryConcurrency,
+			unlockProviders,
+		)
+		retryResp, retryErr := probeClient.ProbeBatch(ctx, activeProbeURL, retryReq)
+		if retryErr != nil {
+			if ctx.Err() != nil {
+				*cancelled = true
+				utils.Info("远端探测任务在二次复测阶段已取消 (已完成: %d/%d)", *completedCount, totalNodes)
+				return
+			}
+			utils.Warn("远端探针二次复测批次请求失败，保留首轮探测结果: %v", retryErr)
+			break
+		}
+		if retryResp == nil {
+			continue
+		}
+
+		nowStr := time.Now().Format("2006-01-02 15:04:05")
+		for _, itemRes := range retryResp.Results {
+			cand, ok := candidateByNodeID[itemRes.NodeID]
+			if !ok || rescuedIDs[itemRes.NodeID] {
+				continue
+			}
+
+			converted := convertRemoteProbeResult(cand.node, itemRes, speedTestMode, preserveSpeed, cand.skipQuality, config, nowStr, recordTraffic)
+			if !converted.isSuccess {
+				continue
+			}
+
+			(*speedTestResults)[cand.resultIdx] = converted.result
+			*successCount++
+			*failCount--
+			if converted.countedQualitySkip && qualitySkippedCount != nil {
+				*qualitySkippedCount++
+			}
+			rescuedIDs[itemRes.NodeID] = true
+			rescuedCount++
+
+			if tm != nil {
+				displayItem := formatNodeDisplayItem(cand.node.Name, cand.node.Group, cand.node.Source)
+				_ = tm.UpdateProgress(taskID, int(*completedCount), displayItem, map[string]any{
+					"status":  "success",
+					"phase":   "remote_probe_retry",
+					"latency": converted.result.DelayTime,
+					"speed":   converted.result.Speed,
+				})
+			}
+		}
+	}
+
+	totalCandidates := len(candidateByNodeID)
+	utils.Info("[二次复测] 远端探针低并发复核 %d 个异常节点完成：成功捞回 %d 个，确认不可用 %d 个",
+		totalCandidates, rescuedCount, totalCandidates-rescuedCount)
 }
 
 func triggerProbeFailSafe(taskID string, tm TaskManagerInterface, cause error) {

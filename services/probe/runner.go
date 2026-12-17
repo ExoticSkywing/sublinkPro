@@ -212,6 +212,9 @@ func (r *Runner) ExecuteBatch(ctx context.Context, batchReq BatchProbeRequest) [
 	return results
 }
 
+// getProbeProxyAdapter 构造单节点 Mihomo 代理适配器（单测可覆写以验证 Close 释放）
+var getProbeProxyAdapter = mihomo.GetMihomoAdapterWithDialerAndExtra
+
 // ProbeSingleNode 复用同一个 Mihomo proxyAdapter 原地串行完成延迟、(可选速度)、落地IP、质量与可选解锁检测
 func ProbeSingleNode(ctx context.Context, req BatchProbeRequest, item ProbeNodeInput) ProbeNodeResult {
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
@@ -240,7 +243,7 @@ func ProbeSingleNode(ctx context.Context, req BatchProbeRequest, item ProbeNodeI
 		SpeedMBps:   0,
 	}
 
-	proxyAdapter, err := mihomo.GetMihomoAdapterWithDialerAndExtra(
+	proxyAdapter, err := getProbeProxyAdapter(
 		item.Link,
 		item.ClashExtra,
 		item.DialerName,
@@ -256,6 +259,7 @@ func ProbeSingleNode(ctx context.Context, req BatchProbeRequest, item ProbeNodeI
 		res.Error = err.Error()
 		return res
 	}
+	defer func() { _ = proxyAdapter.Close() }()
 
 	latency, err := mihomo.MihomoDelayWithAdapterContext(ctx, proxyAdapter, latencyURL, timeout, req.IncludeHandshake)
 	if err != nil {

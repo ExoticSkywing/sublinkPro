@@ -107,13 +107,19 @@ func (sm *SchedulerManager) LoadFromDatabase() error {
 	return nil
 }
 
+const (
+	cronStaggerNamespaceAirport          = "airport"
+	cronStaggerNamespaceNodeCheckProfile = "node_check_profile"
+)
+
 // AddJob 添加定时任务
 func (sm *SchedulerManager) AddJob(schedulerID int, cronExpr string, jobFunc func(int, string, string), id int, url string, subName string) error {
 	sm.mutex.Lock()
 	defer sm.mutex.Unlock()
 
-	// 清理Cron表达式
+	// 清理Cron表达式并对通用周期预设执行确定性错峰
 	cleanCronExpr := cleanCronExpression(cronExpr)
+	effectiveCronExpr := utils.StaggerPeriodicCronExpr(cronStaggerNamespaceAirport, schedulerID, cleanCronExpr)
 
 	// 如果任务已存在，先删除
 	if entryID, exists := sm.jobs[schedulerID]; exists {
@@ -122,20 +128,20 @@ func (sm *SchedulerManager) AddJob(schedulerID int, cronExpr string, jobFunc fun
 	}
 
 	// 添加新任务
-	entryID, err := sm.cron.AddFunc(cleanCronExpr, func() {
+	entryID, err := sm.cron.AddFunc(effectiveCronExpr, func() {
 		// 执行完成后记录本次运行时间
 		// 执行业务逻辑
 		jobFunc(id, url, subName)
 
 		// 计算下次运行时间
-		nextTime := sm.getNextRunTime(cleanCronExpr)
+		nextTime := sm.getNextRunTime(effectiveCronExpr)
 
 		// 更新数据库中的运行时间
 		sm.updateRunTime(schedulerID, new(time.Now()), nextTime)
 	})
 
 	if err != nil {
-		utils.Error("添加定时任务失败 - ID: %d, Cron: %s, Error: %v", schedulerID, cleanCronExpr, err)
+		utils.Error("添加定时任务失败 - ID: %d, Cron: %s, Error: %v", schedulerID, formatCronExprForLog(cleanCronExpr, effectiveCronExpr), err)
 		return err
 	}
 
@@ -143,10 +149,10 @@ func (sm *SchedulerManager) AddJob(schedulerID int, cronExpr string, jobFunc fun
 	sm.jobs[schedulerID] = entryID
 
 	// 计算并设置下次运行时间
-	nextTime := sm.getNextRunTime(cleanCronExpr)
+	nextTime := sm.getNextRunTime(effectiveCronExpr)
 	sm.updateRunTime(schedulerID, nil, nextTime)
 
-	utils.Info("成功添加定时任务 - ID: %d, Cron: %s, 下次运行: %v", schedulerID, cleanCronExpr, nextTime)
+	utils.Info("成功添加定时任务 - ID: %d, Cron: %s, 下次运行: %v", schedulerID, formatCronExprForLog(cleanCronExpr, effectiveCronExpr), nextTime)
 
 	return nil
 }
@@ -179,29 +185,30 @@ func (sm *SchedulerManager) UpdateJob(schedulerID int, cronExpr string, enabled 
 
 	// 如果启用，添加新任务
 	if enabled {
-		entryID, err := sm.cron.AddFunc(cleanCronExpr, func() {
+		effectiveCronExpr := utils.StaggerPeriodicCronExpr(cronStaggerNamespaceAirport, schedulerID, cleanCronExpr)
+		entryID, err := sm.cron.AddFunc(effectiveCronExpr, func() {
 			// 执行完成后记录本次运行时间
 			ExecuteSubscriptionTask(schedulerID, url, subName)
 
 			// 计算下次运行时间
-			nextTime := sm.getNextRunTime(cleanCronExpr)
+			nextTime := sm.getNextRunTime(effectiveCronExpr)
 
 			// 更新数据库中的运行时间
 			sm.updateRunTime(schedulerID, new(time.Now()), nextTime)
 		})
 
 		if err != nil {
-			utils.Error("更新定时任务失败 - ID: %d, Cron: %s, Error: %v", schedulerID, cleanCronExpr, err)
+			utils.Error("更新定时任务失败 - ID: %d, Cron: %s, Error: %v", schedulerID, formatCronExprForLog(cleanCronExpr, effectiveCronExpr), err)
 			return err
 		}
 
 		sm.jobs[schedulerID] = entryID
 
 		// 计算并设置下次运行时间
-		nextTime := sm.getNextRunTime(cleanCronExpr)
+		nextTime := sm.getNextRunTime(effectiveCronExpr)
 		sm.updateRunTime(schedulerID, nil, nextTime)
 
-		utils.Info("成功更新定时任务 - ID: %d, Cron: %s, 下次运行: %v", schedulerID, cleanCronExpr, nextTime)
+		utils.Info("成功更新定时任务 - ID: %d, Cron: %s, 下次运行: %v", schedulerID, formatCronExprForLog(cleanCronExpr, effectiveCronExpr), nextTime)
 	} else {
 		// 如果禁用，清除下次运行时间
 		sm.updateRunTime(schedulerID, nil, nil)
@@ -209,6 +216,14 @@ func (sm *SchedulerManager) UpdateJob(schedulerID int, cronExpr string, enabled 
 	}
 
 	return nil
+}
+
+// formatCronExprForLog 格式化日志中的 Cron 表达式；发生错峰时同时输出原始与生效表达式
+func formatCronExprForLog(rawCron, effectiveCron string) string {
+	if effectiveCron != rawCron {
+		return rawCron + " (错峰生效: " + effectiveCron + ")"
+	}
+	return rawCron
 }
 
 // cleanCronExpression 清理Cron表达式中的多余空格
@@ -267,11 +282,12 @@ func (sm *SchedulerManager) AddNodeCheckProfileJob(profileID int, cronExpr strin
 	// 使用偏移量区分机场任务和节点检测任务
 	jobID := nodeCheckJobIDOffset + profileID
 
-	// 清理Cron表达式
+	// 清理Cron表达式并对通用周期预设执行确定性错峰
 	cleanCronExpr := cleanCronExpression(cronExpr)
 	if cleanCronExpr == "" {
 		return nil
 	}
+	effectiveCronExpr := utils.StaggerPeriodicCronExpr(cronStaggerNamespaceNodeCheckProfile, profileID, cleanCronExpr)
 
 	// 如果任务已存在，先删除
 	if entryID, exists := sm.jobs[jobID]; exists {
@@ -280,20 +296,20 @@ func (sm *SchedulerManager) AddNodeCheckProfileJob(profileID int, cronExpr strin
 	}
 
 	// 添加新任务
-	entryID, err := sm.cron.AddFunc(cleanCronExpr, func() {
+	entryID, err := sm.cron.AddFunc(effectiveCronExpr, func() {
 		// 执行完成后记录本次运行时间
 		// 执行节点检测（定时触发）
 		ExecuteNodeCheckWithProfile(profileID, nil, models.TaskTriggerScheduled)
 
 		// 计算下次运行时间
-		nextTime := sm.getNextRunTime(cleanCronExpr)
+		nextTime := sm.getNextRunTime(effectiveCronExpr)
 
 		// 更新数据库中的运行时间
 		sm.updateNodeCheckProfileRunTime(profileID, new(time.Now()), nextTime)
 	})
 
 	if err != nil {
-		utils.Error("添加节点检测定时任务失败 - ProfileID: %d, Cron: %s, Error: %v", profileID, cleanCronExpr, err)
+		utils.Error("添加节点检测定时任务失败 - ProfileID: %d, Cron: %s, Error: %v", profileID, formatCronExprForLog(cleanCronExpr, effectiveCronExpr), err)
 		return err
 	}
 
@@ -301,10 +317,10 @@ func (sm *SchedulerManager) AddNodeCheckProfileJob(profileID int, cronExpr strin
 	sm.jobs[jobID] = entryID
 
 	// 计算并设置下次运行时间
-	nextTime := sm.getNextRunTime(cleanCronExpr)
+	nextTime := sm.getNextRunTime(effectiveCronExpr)
 	sm.updateNodeCheckProfileRunTime(profileID, nil, nextTime)
 
-	utils.Info("成功添加节点检测定时任务 - ProfileID: %d, Cron: %s, 下次运行: %v", profileID, cleanCronExpr, nextTime)
+	utils.Info("成功添加节点检测定时任务 - ProfileID: %d, Cron: %s, 下次运行: %v", profileID, formatCronExprForLog(cleanCronExpr, effectiveCronExpr), nextTime)
 
 	return nil
 }
