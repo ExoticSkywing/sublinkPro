@@ -14,7 +14,7 @@ func ParseClientFromUA(ua string) string {
 	switch {
 	case strings.Contains(lower, "bettbox"):
 		return "Bettbox"
-	case strings.Contains(lower, "flclash"):
+	case strings.Contains(lower, "flclash") || strings.Contains(lower, "clash-verge platform/"):
 		return "FlClash"
 	case strings.Contains(lower, "clash-verge"):
 		return "Clash Verge"

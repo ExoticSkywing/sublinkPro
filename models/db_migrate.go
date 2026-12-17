@@ -520,6 +520,13 @@ func RunMigrations() error {
 		utils.Error("执行迁移 0051_recalibrate_purity_v22_de_paranoia 失败: %v", err)
 	}
 
+	// 0052_reclassify_flclash_platform_sub_logs - 将含 "clash-verge Platform/" 的 Concord FlClash 历史订阅日志重分类为 FlClash
+	if err := database.RunCustomMigration("0052_reclassify_flclash_platform_sub_logs", func() error {
+		return migrateReclassifyFlClashPlatformSubLogs(db)
+	}); err != nil {
+		utils.Error("执行迁移 0052_reclassify_flclash_platform_sub_logs 失败: %v", err)
+	}
+
 	if err := database.RunCustomMigration("0024_migrate_legacy_webhook_settings", func() error {
 		legacyURL, _ := GetSetting("webhook_url")
 		legacyMethod, _ := GetSetting("webhook_method")
@@ -1981,5 +1988,33 @@ func migrateRecalibratePurityV22DeParanoia(db *gorm.DB) error {
 
 	utils.Info("迁移 0051 完成：修复负分缓存 %d 条/节点 %d 个，定向清洗待 v2.2 重算缓存 %d 条，重置对应节点 %d 个",
 		fixedNegCache, fixedNegNodes, len(affectedIPs), resetNodes)
+	return nil
+}
+
+// migrateReclassifyFlClashPlatformSubLogs 将历史 sub_logs 中由 Concord FlClash 桌面端
+// （如 "clash/v0.9.6 clash-verge Platform/windows"）产生且尚未标记为 FlClash 的记录
+// 重分类为 FlClash；保留 Bettbox 优先级并在缓存已加载时同步更新。
+func migrateReclassifyFlClashPlatformSubLogs(db *gorm.DB) error {
+	if db == nil || !db.Migrator().HasTable(&SubLogs{}) || !db.Migrator().HasColumn(&SubLogs{}, "ua") || !db.Migrator().HasColumn(&SubLogs{}, "client") {
+		return nil
+	}
+	res := db.Table("sub_logs").
+		Where("LOWER(ua) LIKE ? AND LOWER(ua) NOT LIKE ? AND COALESCE(client, '') <> ?", "%clash-verge platform/%", "%bettbox%", "FlClash").
+		UpdateColumn("client", "FlClash")
+	if res.Error != nil {
+		return fmt.Errorf("重分类 sub_logs.client 为 FlClash 失败: %w", res.Error)
+	}
+	if res.RowsAffected > 0 {
+		if db == database.DB && subLogsCache != nil && subLogsCache.Count() > 0 {
+			for _, entry := range subLogsCache.GetAll() {
+				lowerUA := strings.ToLower(entry.UA)
+				if strings.Contains(lowerUA, "clash-verge platform/") && !strings.Contains(lowerUA, "bettbox") && entry.Client != "FlClash" {
+					entry.Client = "FlClash"
+					subLogsCache.Set(entry.ID, entry)
+				}
+			}
+		}
+		utils.Info("迁移 0052 已将 %d 条含 clash-verge Platform/ 的历史订阅日志重分类为 FlClash", res.RowsAffected)
+	}
 	return nil
 }
