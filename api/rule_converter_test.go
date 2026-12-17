@@ -14,6 +14,10 @@ import (
 	"sublink/node/protocol"
 
 	"github.com/gin-gonic/gin"
+	C "github.com/metacubex/mihomo/constant"
+	mihomoRules "github.com/metacubex/mihomo/rules"
+	RC "github.com/metacubex/mihomo/rules/common"
+	"github.com/metacubex/mihomo/rules/logic"
 	"gopkg.in/yaml.v3"
 )
 
@@ -300,5 +304,247 @@ func TestRuleConverterPreservesPurityPlaceholders(t *testing.T) {
 
 	for _, enableIncludeAll := range []bool{false, true} {
 		assertGroupsYAML(t, inlineACL, enableIncludeAll, wantInline)
+	}
+}
+
+type stubGeoRule struct {
+	RC.Base
+	ruleType C.RuleType
+	payload  string
+	adapter  string
+}
+
+func (s *stubGeoRule) RuleType() C.RuleType                                { return s.ruleType }
+func (s *stubGeoRule) Match(*C.Metadata, C.RuleMatchHelper) (bool, string) { return false, s.adapter }
+func (s *stubGeoRule) Adapter() string                                     { return s.adapter }
+func (s *stubGeoRule) Payload() string                                     { return s.payload }
+
+func TestRuleConverterBuildInlineRuleCommaBearingPayloads(t *testing.T) {
+	tests := []struct {
+		name  string
+		rule  string
+		group string
+		want  string
+	}{
+		{
+			name:  "AND QUIC rule with nested NOT and GEOIP no-resolve",
+			rule:  "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOSITE,cn))),(NOT,((GEOIP,CN,no-resolve))))",
+			group: "REJECT",
+			want:  "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOSITE,cn))),(NOT,((GEOIP,CN,no-resolve)))),REJECT",
+		},
+		{
+			name:  "OR rule",
+			rule:  "OR,((DOMAIN-SUFFIX,youtube.com),(DOMAIN-SUFFIX,googlevideo.com))",
+			group: "YouTube",
+			want:  "OR,((DOMAIN-SUFFIX,youtube.com),(DOMAIN-SUFFIX,googlevideo.com)),YouTube",
+		},
+		{
+			name:  "NOT rule",
+			rule:  "NOT,((DOMAIN-SUFFIX,cn))",
+			group: "PROXY",
+			want:  "NOT,((DOMAIN-SUFFIX,cn)),PROXY",
+		},
+		{
+			name:  "SUB-RULE",
+			rule:  "SUB-RULE,(AND,((NETWORK,UDP),(DST-PORT,443)))",
+			group: "udp-block",
+			want:  "SUB-RULE,(AND,((NETWORK,UDP),(DST-PORT,443))),udp-block",
+		},
+		{
+			name:  "DOMAIN-REGEX with comma quantifier",
+			rule:  `DOMAIN-REGEX,^ad[0-9]{1,3}\.example\.com$`,
+			group: "REJECT",
+			want:  `DOMAIN-REGEX,^ad[0-9]{1,3}\.example\.com$,REJECT`,
+		},
+		{
+			name:  "PROCESS-NAME-REGEX with comma quantifier",
+			rule:  `PROCESS-NAME-REGEX,^worker-[a-z]{1,4}\.exe$`,
+			group: "DIRECT",
+			want:  `PROCESS-NAME-REGEX,^worker-[a-z]{1,4}\.exe$,DIRECT`,
+		},
+		{
+			name:  "PROCESS-PATH-REGEX with comma quantifier",
+			rule:  `PROCESS-PATH-REGEX,^/opt/app-[0-9]{1,2}/bin$`,
+			group: "DIRECT",
+			want:  `PROCESS-PATH-REGEX,^/opt/app-[0-9]{1,2}/bin$,DIRECT`,
+		},
+		{
+			name:  "lowercase logical rule still handled",
+			rule:  "and,((NETWORK,UDP),(DST-PORT,443))",
+			group: "REJECT",
+			want:  "and,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+		},
+		{
+			name:  "standard GEOIP no-resolve preserves option after group",
+			rule:  "GEOIP,private,no-resolve",
+			group: "DIRECT",
+			want:  "GEOIP,private,DIRECT,no-resolve",
+		},
+		{
+			name:  "standard IP-CIDR no-resolve preserves option after group",
+			rule:  "IP-CIDR,10.0.0.0/8,no-resolve",
+			group: "DIRECT",
+			want:  "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := buildInlineRule(tt.rule, tt.group); got != tt.want {
+				t.Fatalf("buildInlineRule(%q, %q) = %q, want %q", tt.rule, tt.group, got, tt.want)
+			}
+		})
+	}
+
+	// Ensure classical remote entries / rule lists also keep comma-bearing rule types intact
+	// even if a regex payload happens to end with ",no-resolve".
+	regexEntry := `DOMAIN-REGEX,foo{1,3},no-resolve`
+	if got := appendGroupToRuleEntries([]string{regexEntry, "IP-CIDR,10.0.0.0/8,no-resolve"}, "REJECT"); len(got) != 2 || got[0] != regexEntry+",REJECT" || got[1] != "IP-CIDR,10.0.0.0/8,REJECT,no-resolve" {
+		t.Fatalf("appendGroupToRuleEntries unexpected: %#v", got)
+	}
+	if got := parseRuleList(regexEntry+"\nIP-CIDR,10.0.0.0/8,no-resolve\n", "REJECT"); len(got) != 2 || got[0] != regexEntry+",REJECT" || got[1] != "IP-CIDR,10.0.0.0/8,REJECT,no-resolve" {
+		t.Fatalf("parseRuleList unexpected: %#v", got)
+	}
+}
+
+func TestRuleConverterACLLogicalAndRegexRulesWithMihomo(t *testing.T) {
+	const (
+		quicInline = "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOSITE,cn))),(NOT,((GEOIP,CN,no-resolve))))"
+		quicWant   = quicInline + ",REJECT"
+		andNoGeo   = "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((DOMAIN-SUFFIX,cn))))"
+		orRule     = "OR,((DOMAIN-SUFFIX,youtube.com),(DOMAIN-SUFFIX,googlevideo.com))"
+		notRule    = "NOT,((DOMAIN-SUFFIX,internal.example))"
+		regexRule  = `DOMAIN-REGEX,^ad[0-9]{1,3}\.example\.com$`
+	)
+
+	aclContent := strings.Join([]string{
+		"[custom]",
+		"ruleset=DIRECT,[]GEOSITE,private",
+		"ruleset=DIRECT,[]GEOIP,private,no-resolve",
+		"ruleset=REJECT,[]" + quicInline,
+		"ruleset=REJECT,[]" + andNoGeo,
+		"ruleset=YouTube,[]" + orRule,
+		"ruleset=PROXY,[]" + notRule,
+		"ruleset=REJECT,[]" + regexRule,
+		"ruleset=REJECT,[]GEOSITE,category-ads-all",
+		"ruleset=PROXY,[]FINAL",
+	}, "\n")
+
+	wantRules := []string{
+		"GEOSITE,private,DIRECT",
+		"GEOIP,private,DIRECT,no-resolve",
+		quicWant,
+		andNoGeo + ",REJECT",
+		orRule + ",YouTube",
+		notRule + ",PROXY",
+		regexRule + ",REJECT",
+		"GEOSITE,category-ads-all,REJECT",
+		"MATCH,PROXY",
+	}
+
+	rulesets, _ := parseACLConfig(aclContent)
+
+	for _, expand := range []bool{false, true} {
+		yamlText, err := generateClashRules(rulesets, expand, false, "")
+		if err != nil {
+			t.Fatalf("generateClashRules(expand=%v): %v", expand, err)
+		}
+		if !strings.Contains(yamlText, "  - "+quicWant) {
+			t.Fatalf("generateClashRules(expand=%v) missing exact unquoted QUIC rule:\n%s", expand, yamlText)
+		}
+
+		var parsed struct {
+			Rules []string `yaml:"rules"`
+		}
+		if err := yaml.Unmarshal([]byte(yamlText), &parsed); err != nil {
+			t.Fatalf("yaml.Unmarshal(expand=%v): %v\n%s", expand, err, yamlText)
+		}
+		if len(parsed.Rules) != len(wantRules) {
+			t.Fatalf("rules len (expand=%v) = %d, want %d:\n%#v", expand, len(parsed.Rules), len(wantRules), parsed.Rules)
+		}
+		for i, want := range wantRules {
+			if parsed.Rules[i] != want {
+				t.Fatalf("rules[%d] (expand=%v) = %q, want %q", i, expand, parsed.Rules[i], want)
+			}
+		}
+
+		// 1. Verify Mihomo ParseRulePayload on the exact QUIC rule emitted in YAML.
+		tp, payload, target, params := RC.ParseRulePayload(parsed.Rules[2], true)
+		if tp != "AND" || payload != strings.TrimPrefix(quicInline, "AND,") || target != "REJECT" || len(params) != 0 {
+			t.Fatalf("ParseRulePayload(QUIC) = (%q, %q, %q, %#v)", tp, payload, target, params)
+		}
+
+		// 2. Verify Mihomo logic.NewAND parses the exact QUIC AST (stubbing only GEOSITE/GEOIP which load geodata files eagerly).
+		var sawGeoSite, sawGeoIP bool
+		var geoIPNoResolve bool
+		var parseWithGeoStub RC.ParseRuleFunc
+		parseWithGeoStub = func(rtp, rpayload, rtarget string, rparams []string, subRules map[string][]C.Rule) (C.Rule, error) {
+			switch rtp {
+			case "GEOSITE":
+				sawGeoSite = rpayload == "cn"
+				return &stubGeoRule{ruleType: C.GEOSITE, payload: rpayload, adapter: rtarget}, nil
+			case "GEOIP":
+				_, noRes := RC.ParseParams(rparams)
+				sawGeoIP = rpayload == "CN"
+				geoIPNoResolve = noRes
+				return &stubGeoRule{ruleType: C.GEOIP, payload: rpayload, adapter: rtarget}, nil
+			case "AND":
+				return logic.NewAND(rpayload, rtarget, parseWithGeoStub)
+			case "OR":
+				return logic.NewOR(rpayload, rtarget, parseWithGeoStub)
+			case "NOT":
+				return logic.NewNOT(rpayload, rtarget, parseWithGeoStub)
+			default:
+				return mihomoRules.ParseRule(rtp, rpayload, rtarget, rparams, subRules)
+			}
+		}
+		if _, err := logic.NewAND(payload, target, parseWithGeoStub); err != nil {
+			t.Fatalf("logic.NewAND(QUIC) failed: %v", err)
+		}
+		if !sawGeoSite || !sawGeoIP || !geoIPNoResolve {
+			t.Fatalf("QUIC AST missing expected geo sub-rules: sawGeoSite=%v sawGeoIP=%v geoIPNoResolve=%v", sawGeoSite, sawGeoIP, geoIPNoResolve)
+		}
+
+		// 3. Verify Mihomo parses and evaluates AND (no-geo), OR, NOT, and DOMAIN-REGEX directly with zero stubs.
+		for _, idx := range []int{3, 4, 5, 6} {
+			rtp, rpayload, rtarget, rparams := RC.ParseRulePayload(parsed.Rules[idx], true)
+			compiled, err := mihomoRules.ParseRule(rtp, rpayload, rtarget, rparams, nil)
+			if err != nil {
+				t.Fatalf("mihomo ParseRule(%q) failed: %v", parsed.Rules[idx], err)
+			}
+			if idx == 3 {
+				if m, a := compiled.Match(&C.Metadata{NetWork: C.UDP, DstPort: 443, Host: "www.youtube.com"}, C.RuleMatchHelper{}); !m || a != "REJECT" {
+					t.Fatalf("expected UDP 443 youtube.com to match REJECT, got (%v, %q)", m, a)
+				}
+				if m, _ := compiled.Match(&C.Metadata{NetWork: C.TCP, DstPort: 443, Host: "www.youtube.com"}, C.RuleMatchHelper{}); m {
+					t.Fatalf("expected TCP 443 youtube.com not to match UDP QUIC rule")
+				}
+				if m, _ := compiled.Match(&C.Metadata{NetWork: C.UDP, DstPort: 443, Host: "example.cn"}, C.RuleMatchHelper{}); m {
+					t.Fatalf("expected UDP 443 example.cn not to match non-CN rule")
+				}
+			}
+			if idx == 6 {
+				if m, a := compiled.Match(&C.Metadata{Host: "ad12.example.com"}, C.RuleMatchHelper{}); !m || a != "REJECT" {
+					t.Fatalf("expected ad12.example.com to match DOMAIN-REGEX REJECT, got (%v, %q)", m, a)
+				}
+				if m, _ := compiled.Match(&C.Metadata{Host: "ad1234.example.com"}, C.RuleMatchHelper{}); m {
+					t.Fatalf("expected ad1234.example.com not to match {1,3} quantifier")
+				}
+			}
+		}
+	}
+
+	// Verify Surge rule generation keeps logical inline rules intact in both modes.
+	surgeACL := "ruleset=REJECT,[]AND,((PROTOCOL,UDP),(DEST-PORT,443))\nruleset=PROXY,[]FINAL\n"
+	surgeSets, _ := parseACLConfig(surgeACL)
+	for _, expand := range []bool{false, true} {
+		out, err := generateSurgeRules(surgeSets, expand, false, "")
+		if err != nil {
+			t.Fatalf("generateSurgeRules(expand=%v): %v", expand, err)
+		}
+		want := "[Rule]\nAND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT\nFINAL,PROXY"
+		if out != want {
+			t.Fatalf("generateSurgeRules(expand=%v) = %q, want %q", expand, out, want)
+		}
 	}
 }

@@ -1013,7 +1013,8 @@ func appendGroupToRuleEntries(entries []string, group string) []string {
 		if entry == "" {
 			continue
 		}
-		if strings.HasSuffix(entry, ",no-resolve") {
+		ruleType := strings.SplitN(entry, ",", 2)[0]
+		if !isCommaPayloadRuleType(ruleType) && strings.HasSuffix(entry, ",no-resolve") {
 			lineWithoutNoResolve := strings.TrimSuffix(entry, ",no-resolve")
 			rules = append(rules, fmt.Sprintf("%s,%s,no-resolve", lineWithoutNoResolve, group))
 		} else {
@@ -1088,6 +1089,17 @@ func trimRuleValue(value string) string {
 	return strings.TrimSpace(value)
 }
 
+// isCommaPayloadRuleType 与 Mihomo rules/common/base.go ParseRulePayload 保持 1:1 一致：
+// 这些规则类型的 payload 本身可能包含逗号，且不接受尾随选项参数（如 no-resolve）。
+func isCommaPayloadRuleType(ruleType string) bool {
+	switch strings.ToUpper(strings.TrimSpace(ruleType)) {
+	case "AND", "OR", "NOT", "SUB-RULE", "DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX":
+		return true
+	default:
+		return false
+	}
+}
+
 // buildInlineRule 构建内联规则，在正确位置插入策略组名
 // Clash/Surge 规则格式: TYPE,VALUE,POLICY[,OPTIONS]
 // 将策略组名插入到规则核心字段之后、选项参数（如 no-resolve）之前
@@ -1097,7 +1109,10 @@ func buildInlineRule(rule string, group string) string {
 		return rule + "," + group
 	}
 
-	ruleType := strings.ToUpper(parts[0])
+	ruleType := strings.ToUpper(strings.TrimSpace(parts[0]))
+	if isCommaPayloadRuleType(ruleType) {
+		return rule + "," + group
+	}
 
 	// 确定核心字段数量（类型名 + 必要参数）
 	// 0 参数类型: FINAL, MATCH（仅类型名）
@@ -1136,7 +1151,8 @@ func parseRuleList(content string, group string) []string {
 		// 检查是否包含 no-resolve 参数
 		// ACL4SSR 格式: IP-CIDR,地址,no-resolve
 		// Clash 正确格式: IP-CIDR,地址,策略组,no-resolve
-		if strings.HasSuffix(line, ",no-resolve") {
+		ruleType := strings.SplitN(line, ",", 2)[0]
+		if !isCommaPayloadRuleType(ruleType) && strings.HasSuffix(line, ",no-resolve") {
 			// 移除末尾的 no-resolve，添加策略组后再加回去
 			lineWithoutNoResolve := strings.TrimSuffix(line, ",no-resolve")
 			rules = append(rules, fmt.Sprintf("%s,%s,no-resolve", lineWithoutNoResolve, group))
