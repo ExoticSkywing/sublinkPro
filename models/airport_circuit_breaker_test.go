@@ -443,3 +443,230 @@ func TestBatchUpdateAirportsUserAgent(t *testing.T) {
 		t.Fatalf("expected proxy disabled and proxy_link cleared, got %+v err=%v", disabledProxy, err)
 	}
 }
+
+func TestUpdateRunTimePreservesLastRunTimeWhenNil(t *testing.T) {
+	db := setupAirportCircuitTestDB(t)
+	if err := db.AutoMigrate(&NodeCheckProfile{}, &SubScheduler{}); err != nil {
+		t.Fatalf("auto migrate: %v", err)
+	}
+	if err := InitNodeCheckProfileCache(); err != nil {
+		t.Fatalf("InitNodeCheckProfileCache: %v", err)
+	}
+	if err := InitSubSchedulerCache(); err != nil {
+		t.Fatalf("InitSubSchedulerCache: %v", err)
+	}
+
+	origLast := time.Date(2026, 12, 10, 6, 15, 0, 0, time.UTC)
+	next1 := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	last2 := time.Date(2026, 12, 18, 12, 1, 0, 0, time.UTC)
+	next2 := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+
+	ap := &Airport{Name: "KeepLastAP", URL: "https://example.com/keep-last", CronExpr: "0 */6 * * *", Enabled: true, LastRunTime: &origLast}
+	if err := ap.Add(); err != nil {
+		t.Fatalf("add airport: %v", err)
+	}
+	if err := ap.UpdateRunTime(nil, &next1); err != nil {
+		t.Fatalf("airport UpdateRunTime(nil, next1): %v", err)
+	}
+	var apDB Airport
+	if err := db.First(&apDB, ap.ID).Error; err != nil {
+		t.Fatalf("load airport db: %v", err)
+	}
+	apCached, _ := GetAirportByID(ap.ID)
+	for label, got := range map[string]*Airport{"db": &apDB, "cache": apCached} {
+		if got.LastRunTime == nil || !got.LastRunTime.Equal(origLast) {
+			t.Fatalf("airport %s LastRunTime=%v, want %v", label, got.LastRunTime, origLast)
+		}
+		if got.NextRunTime == nil || !got.NextRunTime.Equal(next1) {
+			t.Fatalf("airport %s NextRunTime=%v, want %v", label, got.NextRunTime, next1)
+		}
+	}
+	if err := ap.UpdateRunTime(nil, nil); err != nil {
+		t.Fatalf("airport UpdateRunTime(nil, nil): %v", err)
+	}
+	apDB = Airport{}
+	_ = db.First(&apDB, ap.ID).Error
+	apCached, _ = GetAirportByID(ap.ID)
+	for label, got := range map[string]*Airport{"db": &apDB, "cache": apCached} {
+		if got.LastRunTime == nil || !got.LastRunTime.Equal(origLast) {
+			t.Fatalf("airport %s LastRunTime cleared on nil nextRun: %v", label, got.LastRunTime)
+		}
+		if got.NextRunTime != nil {
+			t.Fatalf("airport %s NextRunTime=%v, want nil", label, got.NextRunTime)
+		}
+	}
+	if err := ap.UpdateRunTime(&last2, &next2); err != nil {
+		t.Fatalf("airport UpdateRunTime(last2, next2): %v", err)
+	}
+	apDB = Airport{}
+	_ = db.First(&apDB, ap.ID).Error
+	apCached, _ = GetAirportByID(ap.ID)
+	for label, got := range map[string]*Airport{"db": &apDB, "cache": apCached} {
+		if got.LastRunTime == nil || !got.LastRunTime.Equal(last2) || got.NextRunTime == nil || !got.NextRunTime.Equal(next2) {
+			t.Fatalf("airport %s unexpected timestamps: last=%v next=%v", label, got.LastRunTime, got.NextRunTime)
+		}
+	}
+
+	profile := &NodeCheckProfile{Name: "KeepLastProfile", CronExpr: "0 */6 * * *", Enabled: true, LastRunTime: &origLast}
+	if err := profile.Add(); err != nil {
+		t.Fatalf("add profile: %v", err)
+	}
+	if err := profile.UpdateRunTime(nil, &next1); err != nil {
+		t.Fatalf("profile UpdateRunTime(nil, next1): %v", err)
+	}
+	var pDB NodeCheckProfile
+	_ = db.First(&pDB, profile.ID).Error
+	pCached, _ := GetNodeCheckProfileByID(profile.ID)
+	for label, got := range map[string]*NodeCheckProfile{"db": &pDB, "cache": pCached} {
+		if got.LastRunTime == nil || !got.LastRunTime.Equal(origLast) || got.NextRunTime == nil || !got.NextRunTime.Equal(next1) {
+			t.Fatalf("profile %s unexpected timestamps: last=%v next=%v", label, got.LastRunTime, got.NextRunTime)
+		}
+	}
+	if err := profile.UpdateRunTime(&last2, nil); err != nil {
+		t.Fatalf("profile UpdateRunTime(last2, nil): %v", err)
+	}
+	pDB = NodeCheckProfile{}
+	_ = db.First(&pDB, profile.ID).Error
+	pCached, _ = GetNodeCheckProfileByID(profile.ID)
+	for label, got := range map[string]*NodeCheckProfile{"db": &pDB, "cache": pCached} {
+		if got.LastRunTime == nil || !got.LastRunTime.Equal(last2) || got.NextRunTime != nil {
+			t.Fatalf("profile %s unexpected timestamps after non-nil update: last=%v next=%v", label, got.LastRunTime, got.NextRunTime)
+		}
+	}
+
+	ss := &SubScheduler{Name: "KeepLastSS", URL: "https://example.com/ss", CronExpr: "0 */6 * * *", Enabled: true, LastRunTime: &origLast}
+	if err := ss.Add(); err != nil {
+		t.Fatalf("add subscheduler: %v", err)
+	}
+	if err := ss.UpdateRunTime(nil, &next1); err != nil {
+		t.Fatalf("subscheduler UpdateRunTime(nil, next1): %v", err)
+	}
+	var ssDB, ssCached SubScheduler
+	_ = db.First(&ssDB, ss.ID).Error
+	_ = ssCached.GetByID(ss.ID)
+	for label, got := range map[string]*SubScheduler{"db": &ssDB, "cache": &ssCached} {
+		if got.LastRunTime == nil || !got.LastRunTime.Equal(origLast) || got.NextRunTime == nil || !got.NextRunTime.Equal(next1) {
+			t.Fatalf("subscheduler %s unexpected timestamps: last=%v next=%v", label, got.LastRunTime, got.NextRunTime)
+		}
+	}
+	if err := ss.UpdateRunTime(&last2, &next2); err != nil {
+		t.Fatalf("subscheduler UpdateRunTime(last2, next2): %v", err)
+	}
+	ssDB, ssCached = SubScheduler{}, SubScheduler{}
+	_ = db.First(&ssDB, ss.ID).Error
+	_ = ssCached.GetByID(ss.ID)
+	for label, got := range map[string]*SubScheduler{"db": &ssDB, "cache": &ssCached} {
+		if got.LastRunTime == nil || !got.LastRunTime.Equal(last2) || got.NextRunTime == nil || !got.NextRunTime.Equal(next2) {
+			t.Fatalf("subscheduler %s unexpected timestamps after non-nil update: last=%v next=%v", label, got.LastRunTime, got.NextRunTime)
+		}
+	}
+}
+
+func TestSmartCircuitBreakerPullErrorEvaluationAndFallback(t *testing.T) {
+	setupAirportCircuitTestDB(t)
+
+	apEmpty := &Airport{Name: "EmptyAP", URL: "https://example.com/empty", Enabled: true}
+	apDead := &Airport{Name: "DeadAP", URL: "https://example.com/dead", Enabled: true}
+	apAlive := &Airport{Name: "AliveAP", URL: "https://example.com/alive", Enabled: true}
+	apUntested := &Airport{Name: "UntestedAP", URL: "https://example.com/untested", Enabled: true}
+	for _, ap := range []*Airport{apEmpty, apDead, apAlive, apUntested} {
+		if err := ap.Add(); err != nil {
+			t.Fatalf("add airport %s: %v", ap.Name, err)
+		}
+	}
+
+	for _, n := range []*Node{
+		{Name: "dead-1", Link: "ss://dead1", LinkHash: "h-dead-1", SourceID: apDead.ID, DelayStatus: "timeout", DelayTime: -1},
+		{Name: "alive-1", Link: "ss://alive1", LinkHash: "h-alive-1", SourceID: apAlive.ID, DelayStatus: "success", DelayTime: 35},
+		{Name: "untested-1", Link: "ss://untested1", LinkHash: "h-untested-1", SourceID: apUntested.ID, DelayStatus: "untested", DelayTime: 0},
+	} {
+		if err := n.Add(); err != nil {
+			t.Fatalf("add node %s: %v", n.Name, err)
+		}
+	}
+
+	// 1. total == 0 -> immediate trip
+	needVerify, err := RecordAirportPullErrorAndEvaluate(apEmpty.ID, "订阅请求返回 HTTP 502")
+	if err != nil || needVerify {
+		t.Fatalf("empty airport: needVerify=%v err=%v, want false nil", needVerify, err)
+	}
+	if got, _ := GetAirportByID(apEmpty.ID); !got.CircuitBroken || got.LastPullStatus != "error" {
+		t.Fatalf("empty airport must trip immediately: %+v", got)
+	}
+
+	// 2. all timeout (alive==0, untested==0) -> immediate trip
+	needVerify, err = RecordAirportPullErrorAndEvaluate(apDead.ID, "订阅请求返回 HTTP 502")
+	if err != nil || needVerify {
+		t.Fatalf("dead airport: needVerify=%v err=%v, want false nil", needVerify, err)
+	}
+	if got, _ := GetAirportByID(apDead.ID); !got.CircuitBroken {
+		t.Fatalf("all-dead airport must trip immediately: %+v", got)
+	}
+
+	// 3. alive > 0 -> defer trip, record error, needVerify=true
+	needVerify, err = RecordAirportPullErrorAndEvaluate(apAlive.ID, "订阅请求返回 HTTP 504")
+	if err != nil || !needVerify {
+		t.Fatalf("alive airport: needVerify=%v err=%v, want true nil", needVerify, err)
+	}
+	if got, _ := GetAirportByID(apAlive.ID); got.CircuitBroken || got.LastPullStatus != "error" || got.LastPullError != "订阅请求返回 HTTP 504" {
+		t.Fatalf("alive airport must stay unbroken pending probe: %+v", got)
+	}
+
+	// 4. FinalizeAirportPullErrorWithoutProbe: 504/4010/timeout with alive > 0 stays unbroken
+	for _, msg := range []string{"订阅请求返回 HTTP 504", "context deadline exceeded", "HTTP 4010 custom"} {
+		if err := FinalizeAirportPullErrorWithoutProbe(apAlive.ID, msg); err != nil {
+			t.Fatalf("finalize (%s): %v", msg, err)
+		}
+		if got, _ := GetAirportByID(apAlive.ID); got.CircuitBroken {
+			t.Fatalf("finalize (%s) must keep alive airport unbroken: %+v", msg, got)
+		}
+	}
+
+	// 5. FinalizeAirportPullErrorWithoutProbe: 401/403/404/410 with alive > 0 trips circuit
+	for _, code := range []string{"HTTP 401", "HTTP 403", "HTTP 404", "HTTP 410"} {
+		if _, err := ResetAirportCircuit(apAlive.ID); err != nil {
+			t.Fatalf("reset: %v", err)
+		}
+		if err := FinalizeAirportPullErrorWithoutProbe(apAlive.ID, "订阅请求返回 "+code); err != nil {
+			t.Fatalf("finalize %s: %v", code, err)
+		}
+		if got, _ := GetAirportByID(apAlive.ID); !got.CircuitBroken || !strings.Contains(got.CircuitReason, code) {
+			t.Fatalf("finalize %s must trip circuit: %+v", code, got)
+		}
+	}
+
+	// 6. FinalizeAirportPullErrorWithoutProbe: untested-only (alive == 0) with 504 trips circuit
+	needVerify, err = RecordAirportPullErrorAndEvaluate(apUntested.ID, "订阅请求返回 HTTP 504")
+	if err != nil || !needVerify {
+		t.Fatalf("untested airport: needVerify=%v err=%v", needVerify, err)
+	}
+	if err := FinalizeAirportPullErrorWithoutProbe(apUntested.ID, "订阅请求返回 HTTP 504"); err != nil {
+		t.Fatalf("finalize untested: %v", err)
+	}
+	if got, _ := GetAirportByID(apUntested.ID); !got.CircuitBroken {
+		t.Fatalf("untested airport (alive==0) must trip when probe cannot verify: %+v", got)
+	}
+
+	// 7. EvaluateAirportsCircuitHealth with LastPullStatus=="error" formats combined reason
+	if _, err := ResetAirportCircuit(apAlive.ID); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if _, err := RecordAirportPullErrorAndEvaluate(apAlive.ID, "订阅请求返回 HTTP 403"); err != nil {
+		t.Fatalf("record error: %v", err)
+	}
+	var aliveNode Node
+	if err := database.DB.Where("source_id = ?", apAlive.ID).First(&aliveNode).Error; err != nil {
+		t.Fatalf("load alive node: %v", err)
+	}
+	if err := BatchUpdateSpeedResults([]SpeedTestResult{{NodeID: aliveNode.ID, DelayStatus: "timeout", DelayTime: -1}}); err != nil {
+		t.Fatalf("mark timeout: %v", err)
+	}
+	if err := EvaluateAirportsCircuitHealth([]int{apAlive.ID}); err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	got, _ := GetAirportByID(apAlive.ID)
+	wantReason := "上游订阅拉取失败且全节点不可用 (0/1 连通): 订阅请求返回 HTTP 403"
+	if !got.CircuitBroken || got.CircuitReason != wantReason {
+		t.Fatalf("CircuitBroken=%v CircuitReason=%q, want true %q", got.CircuitBroken, got.CircuitReason, wantReason)
+	}
+}

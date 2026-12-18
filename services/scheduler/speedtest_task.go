@@ -205,13 +205,25 @@ func evaluateTestedAirportsCircuitHealth(nodes []models.Node, results []models.S
 	}
 }
 
+type speedTestRunOutcome struct {
+	executed      bool
+	abortFailSafe bool
+	cancelled     bool
+	persisted     bool
+	resultCount   int
+}
+
 // RunSpeedTestWithConfig 使用指定配置执行节点测速（并发安全）
 // 每个任务使用独立的配置实例，完全避免配置覆盖问题
 // 采用两阶段测试策略：阶段一并发测延迟，阶段二低并发测速度
 func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, profileName string, config *SpeedTestConfig) {
+	_ = runSpeedTestWithConfig(nodes, trigger, profileName, config)
+}
+
+func runSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, profileName string, config *SpeedTestConfig) (outcome speedTestRunOutcome) {
 	if len(nodes) == 0 {
 		utils.Warn("没有要检测的节点")
-		return
+		return outcome
 	}
 
 	totalNodes := len(nodes)
@@ -222,7 +234,7 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 	task, ctx, err := tm.CreateTask(models.TaskTypeSpeedTest, profileName, trigger, totalNodes)
 	if err != nil {
 		utils.Error("创建检测任务失败: %v", err)
-		return
+		return outcome
 	}
 	taskID := task.ID
 
@@ -237,7 +249,8 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 	// 检查是否已被取消
 	if ctx.Err() != nil {
 		utils.Info("任务已被取消: %s", taskID)
-		return
+		outcome.cancelled = true
+		return outcome
 	}
 
 	// 从配置对象读取参数（并发安全，不再访问全局Settings）
@@ -406,7 +419,8 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 			},
 		)
 		if abortFailSafe {
-			return
+			outcome.abortFailSafe = true
+			return outcome
 		}
 	} else {
 		// ========== 阶段一：延迟测试 ==========
@@ -666,6 +680,9 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 
 		// 检查是否被取消
 		if cancelled || ctx.Err() != nil {
+			outcome.executed = true
+			outcome.cancelled = true
+			outcome.resultCount = len(speedTestResults)
 			utils.Info("任务被取消，跳过阶段二 (已完成: %d/%d)", completedCount, totalNodes)
 			_ = tm.UpdateProgress(taskID, int(completedCount), "已取消", nil)
 			// 任务已被 CancelTask 标记为取消，无需再次更新
@@ -1011,14 +1028,22 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 			utils.Info("阶段二完成：速度测试结束")
 		}
 	}
+	outcome.executed = true
+	outcome.resultCount = len(speedTestResults)
+
 	// 检查最终是否被取消（若已有部分完成结果仍写入库中，未测节点保持原状）
 	if cancelled || ctx.Err() != nil {
+		outcome.cancelled = true
 		utils.Info("任务被取消")
 		if len(speedTestResults) > 0 {
-			enriched := enrichSpeedTestResultsPurity(context.Background(), nodes, speedTestResults, false, detectQuality, config.ForceQualityRecheck)
+			var enriched map[string]purity.EnrichedIPSummary
+			if detectQuality {
+				enriched = enrichSpeedTestResultsPurity(context.Background(), nodes, speedTestResults, false, detectQuality, config.ForceQualityRecheck)
+			}
 			if err := models.BatchUpdateSpeedResults(speedTestResults); err != nil {
 				utils.Error("取消前写入已完成测速结果失败: %v", err)
 			} else {
+				outcome.persisted = true
 				propagateEnrichedLandingIPs(enriched)
 				evaluateTestedAirportsCircuitHealth(nodes, speedTestResults)
 			}
@@ -1028,10 +1053,14 @@ func RunSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 
 	// 批量写入所有测速结果到数据库（一次性操作，减少数据库I/O）
 	if len(speedTestResults) > 0 {
-		enriched := enrichSpeedTestResultsPurity(ctx, nodes, speedTestResults, true, detectQuality, config.ForceQualityRecheck)
+		var enriched map[string]purity.EnrichedIPSummary
+		if detectQuality {
+			enriched = enrichSpeedTestResultsPurity(ctx, nodes, speedTestResults, true, detectQuality, config.ForceQualityRecheck)
+		}
 		if err := models.BatchUpdateSpeedResults(speedTestResults); err != nil {
 			utils.Error("批量更新测速结果失败: %v", err)
 		} else {
+			outcome.persisted = true
 			propagateEnrichedLandingIPs(enriched)
 			evaluateTestedAirportsCircuitHealth(nodes, speedTestResults)
 			utils.Debug("批量更新测速结果成功，共 %d 条记录", len(speedTestResults))
@@ -1174,6 +1203,7 @@ applyTags:
 		node.RefreshUsageForSubscriptionNodes(nodes)
 	}()
 
+	return outcome
 }
 
 // ExecuteNodeCheckWithProfile 使用指定策略执行节点检测（默认遵守策略的增量质量免测设置）

@@ -135,17 +135,27 @@ func (ss *SubScheduler) Del() error {
 }
 
 // UpdateRunTime 更新运行时间 (Write-Through)
+// 当 lastRun 为 nil 时仅更新 NextRunTime，保留数据库与缓存中已有的 LastRunTime。
 func (ss *SubScheduler) UpdateRunTime(lastRun, nextRun *time.Time) error {
-	err := database.DB.Model(ss).Select("LastRunTime", "NextRunTime").Updates(map[string]any{
-		"LastRunTime": lastRun,
-		"NextRunTime": nextRun,
-	}).Error
+	var err error
+	if lastRun == nil {
+		err = database.DB.Model(ss).Select("NextRunTime").Updates(map[string]any{
+			"NextRunTime": nextRun,
+		}).Error
+	} else {
+		err = database.DB.Model(ss).Select("LastRunTime", "NextRunTime").Updates(map[string]any{
+			"LastRunTime": lastRun,
+			"NextRunTime": nextRun,
+		}).Error
+	}
 	if err != nil {
 		return err
 	}
 	// 更新缓存
 	if cached, ok := subSchedulerCache.Get(ss.ID); ok {
-		cached.LastRunTime = lastRun
+		if lastRun != nil {
+			cached.LastRunTime = lastRun
+		}
 		cached.NextRunTime = nextRun
 		subSchedulerCache.Set(ss.ID, cached)
 	}

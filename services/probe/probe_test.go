@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sublink/constants"
 	"sublink/models"
 	"sublink/services/mihomo"
@@ -90,9 +91,10 @@ func TestProbeRunnerAuthAndFailoverAndBatch(t *testing.T) {
 
 	// 2. 主探针不可达时自动故障转移到备用健康探针
 	failoverClient, err := NewClient(ClientConfig{
-		ProbeURLs:     []string{"http://127.0.0.1:1, " + healthySrv.URL},
-		Token:         token,
-		HealthTimeout: 1 * time.Second,
+		ProbeURLs:        []string{"http://127.0.0.1:1, " + healthySrv.URL},
+		Token:            token,
+		HealthTimeout:    1 * time.Second,
+		HealthRetryDelay: 5 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("NewClient failover error: %v", err)
@@ -305,4 +307,211 @@ func TestProbeSingleNodeClosesProxyAdapter(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProbeClientHealthColdStartRetryAndFastFail(t *testing.T) {
+	token := generateTestToken(t)
+
+	defaultClient, err := NewClient(ClientConfig{
+		ProbeURLs: []string{"http://127.0.0.1:18080"},
+		Token:     token,
+	})
+	if err != nil {
+		t.Fatalf("NewClient default: %v", err)
+	}
+	if defaultClient.healthTimeout != 4*time.Second || defaultClient.healthMaxAttempts != 3 || defaultClient.healthRetryDelay != 1500*time.Millisecond {
+		t.Fatalf("unexpected defaults: timeout=%v attempts=%d delay=%v", defaultClient.healthTimeout, defaultClient.healthMaxAttempts, defaultClient.healthRetryDelay)
+	}
+
+	okJSON := `{"status":"ok","region":"CN-Wakeup","maxConcurrency":16}`
+
+	t.Run("recovers on attempt 2 after HTTP 502", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := newLoopbackHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := attempts.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, okJSON)
+		}))
+		c, err := NewClient(ClientConfig{
+			ProbeURLs:        []string{srv.URL},
+			Token:            token,
+			HealthTimeout:    200 * time.Millisecond,
+			HealthRetryDelay: 5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		res, err := c.SelectHealthyProbe(context.Background())
+		if err != nil {
+			t.Fatalf("expected recovery on attempt 2, got err=%v", err)
+		}
+		if res.Health.Region != "CN-Wakeup" || attempts.Load() != 2 {
+			t.Fatalf("res=%+v attempts=%d, want CN-Wakeup and 2", res, attempts.Load())
+		}
+	})
+
+	t.Run("recovers on attempt 3 after timeout and HTTP 503", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := newLoopbackHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch attempts.Add(1) {
+			case 1:
+				select {
+				case <-time.After(300 * time.Millisecond):
+				case <-r.Context().Done():
+				}
+				return
+			case 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, okJSON)
+			}
+		}))
+		c, err := NewClient(ClientConfig{
+			ProbeURLs:         []string{srv.URL},
+			Token:             token,
+			HealthTimeout:     40 * time.Millisecond,
+			HealthMaxAttempts: 3,
+			HealthRetryDelay:  5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		res, err := c.CheckHealth(context.Background(), srv.URL)
+		if err != nil {
+			t.Fatalf("expected recovery on attempt 3, got err=%v", err)
+		}
+		if res.Health.Region != "CN-Wakeup" || attempts.Load() != 3 {
+			t.Fatalf("res=%+v attempts=%d, want CN-Wakeup and 3", res, attempts.Load())
+		}
+	})
+
+	t.Run("exhausts all attempts on persistent 502", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := newLoopbackHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		c, err := NewClient(ClientConfig{
+			ProbeURLs:         []string{srv.URL},
+			Token:             token,
+			HealthTimeout:     200 * time.Millisecond,
+			HealthMaxAttempts: 3,
+			HealthRetryDelay:  5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		if _, err := c.CheckHealth(context.Background(), srv.URL); err == nil {
+			t.Fatal("expected error after exhausting retries")
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("attempts=%d, want 3", attempts.Load())
+		}
+	})
+
+	t.Run("does not retry HTTP 401 or 403", func(t *testing.T) {
+		for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+			var attempts atomic.Int32
+			srv := newLoopbackHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				w.WriteHeader(status)
+			}))
+			c, err := NewClient(ClientConfig{
+				ProbeURLs:         []string{srv.URL},
+				Token:             token,
+				HealthTimeout:     200 * time.Millisecond,
+				HealthMaxAttempts: 3,
+				HealthRetryDelay:  2 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			start := time.Now()
+			_, err = c.CheckHealth(context.Background(), srv.URL)
+			elapsed := time.Since(start)
+			if err == nil {
+				t.Fatalf("status %d: expected error", status)
+			}
+			if status == http.StatusUnauthorized && !strings.Contains(err.Error(), "探针认证失败 (HTTP 401)") {
+				t.Fatalf("unexpected 401 error: %v", err)
+			}
+			if attempts.Load() != 1 {
+				t.Fatalf("status %d: attempts=%d, want 1 (no retry)", status, attempts.Load())
+			}
+			if elapsed > 500*time.Millisecond {
+				t.Fatalf("status %d: expected fast fail without sleeping, elapsed=%v", status, elapsed)
+			}
+		}
+	})
+
+	t.Run("does not retry when parent context is already cancelled", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := newLoopbackHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		c, err := NewClient(ClientConfig{
+			ProbeURLs:         []string{srv.URL},
+			Token:             token,
+			HealthTimeout:     200 * time.Millisecond,
+			HealthMaxAttempts: 3,
+			HealthRetryDelay:  5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := c.CheckHealth(ctx, srv.URL); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if attempts.Load() != 0 {
+			t.Fatalf("attempts=%d, want 0", attempts.Load())
+		}
+	})
+
+	t.Run("aborts retry delay immediately on parent context cancel", func(t *testing.T) {
+		var primaryAttempts, backupAttempts atomic.Int32
+		primary := newLoopbackHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			primaryAttempts.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		backup := newLoopbackHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			backupAttempts.Add(1)
+			_, _ = io.WriteString(w, okJSON)
+		}))
+		c, err := NewClient(ClientConfig{
+			ProbeURLs:         []string{primary.URL, backup.URL},
+			Token:             token,
+			HealthTimeout:     200 * time.Millisecond,
+			HealthMaxAttempts: 3,
+			HealthRetryDelay:  5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			cancel()
+		}()
+		start := time.Now()
+		_, err = c.SelectHealthyProbe(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrNoHealthyProbe) || !strings.Contains(err.Error(), "context canceled") {
+			t.Fatalf("expected ErrNoHealthyProbe wrapping context canceled, got %v", err)
+		}
+		if primaryAttempts.Load() != 1 || backupAttempts.Load() != 0 {
+			t.Fatalf("primary=%d backup=%d, want 1 and 0", primaryAttempts.Load(), backupAttempts.Load())
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("expected immediate abort on cancel, elapsed=%v", elapsed)
+		}
+	})
 }

@@ -332,17 +332,27 @@ func (a *Airport) Del() error {
 }
 
 // UpdateRunTime 更新运行时间 (Write-Through)
+// 当 lastRun 为 nil 时仅更新 NextRunTime，保留数据库与缓存中已有的 LastRunTime。
 func (a *Airport) UpdateRunTime(lastRun, nextRun *time.Time) error {
-	err := database.DB.Model(a).Select("LastRunTime", "NextRunTime").Updates(map[string]any{
-		"LastRunTime": lastRun,
-		"NextRunTime": nextRun,
-	}).Error
+	var err error
+	if lastRun == nil {
+		err = database.DB.Model(a).Select("NextRunTime").Updates(map[string]any{
+			"NextRunTime": nextRun,
+		}).Error
+	} else {
+		err = database.DB.Model(a).Select("LastRunTime", "NextRunTime").Updates(map[string]any{
+			"LastRunTime": lastRun,
+			"NextRunTime": nextRun,
+		}).Error
+	}
 	if err != nil {
 		return err
 	}
 	// 更新缓存
 	if cached, ok := airportCache.Get(a.ID); ok {
-		cached.LastRunTime = lastRun
+		if lastRun != nil {
+			cached.LastRunTime = lastRun
+		}
 		cached.NextRunTime = nextRun
 		airportCache.Set(a.ID, cached)
 	}
@@ -649,6 +659,32 @@ func countAirportNodesHealthFromDB(db *gorm.DB, airportID int) (total, alive, un
 	return total, alive, untested, nil
 }
 
+// GetAirportNodesHealthCounts 从数据库统计指定机场当前节点总数、存活数与未测数。
+func GetAirportNodesHealthCounts(airportID int) (total, alive, untested int, err error) {
+	return countAirportNodesHealthFromDB(database.DB, airportID)
+}
+
+func isExplicitSubscriptionAuthOrGoneError(errMsg string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(errMsg))
+	if upper == "" {
+		return false
+	}
+	for _, token := range []string{"HTTP 401", "HTTP 403", "HTTP 404", "HTTP 410"} {
+		for offset := 0; offset < len(upper); {
+			idx := strings.Index(upper[offset:], token)
+			if idx < 0 {
+				break
+			}
+			end := offset + idx + len(token)
+			if end == len(upper) || upper[end] < '0' || upper[end] > '9' {
+				return true
+			}
+			offset = end
+		}
+	}
+	return false
+}
+
 // IsAirportDistributable 判断指定机场是否允许参与订阅下发。
 // 手动节点（airportID <= 0）始终允许；已禁用或处于熔断保护中的机场返回 false。
 func IsAirportDistributable(airportID int) bool {
@@ -705,6 +741,91 @@ func TripAirportCircuitOnPullError(airportID int, errMsg string) error {
 	}
 	cache.BumpSubscriptionRenderVersion()
 	utils.Warn("机场 [%s](ID=%d) 触发自动熔断：%s", existing.Name, airportID, reason)
+	return nil
+}
+
+// RecordAirportPullErrorAndEvaluate 上游订阅拉取失败时记录错误并评估是否需要执行节点连通性复核：
+// - 若库内无节点 (total == 0) 或全部节点均已测失败 (alive == 0 && untested == 0)，立即触发熔断并返回 needConnectivityCheck=false；
+// - 若存在存活或未测节点，仅写入 last_pull_status="error" 与 last_pull_error，保留既有 circuit_broken 状态，返回 needConnectivityCheck=true。
+func RecordAirportPullErrorAndEvaluate(airportID int, errMsg string) (needConnectivityCheck bool, err error) {
+	if airportID <= 0 || database.DB == nil {
+		return false, nil
+	}
+	var existing Airport
+	if err := database.DB.Where("id = ?", airportID).First(&existing).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	total, alive, untested, err := countAirportNodesHealthFromDB(database.DB, airportID)
+	if err != nil {
+		return false, err
+	}
+	if total == 0 || (total > 0 && alive == 0 && untested == 0) {
+		return false, TripAirportCircuitOnPullError(airportID, errMsg)
+	}
+
+	shortErr := formatShortCircuitError(errMsg)
+	updates := map[string]any{
+		"last_pull_status": "error",
+		"last_pull_error":  shortErr,
+	}
+	if err := database.DB.Model(&Airport{}).Where("id = ?", airportID).Updates(updates).Error; err != nil {
+		return false, err
+	}
+
+	var refreshed Airport
+	if err := database.DB.Where("id = ?", airportID).First(&refreshed).Error; err == nil {
+		airportCache.Set(refreshed.ID, refreshed)
+	}
+	utils.Warn("机场 [%s](ID=%d) 上游订阅拉取失败（节点 total=%d, alive=%d, untested=%d），暂保留当前熔断状态并待连通性复核：%s",
+		existing.Name, airportID, total, alive, untested, shortErr)
+	return true, nil
+}
+
+// FinalizeAirportPullErrorWithoutProbe 当拉取失败后的节点连通性复核未能完成（如远端探针 Fail-Safe 或中止）时执行兜底判定：
+// 仅当错误为明确的鉴权/失效响应 (HTTP 401/403/404/410) 或库内已无存活节点 (alive == 0) 时触发熔断；
+// 否则（仍有存活节点且为超时/5xx/网络/代理等错误）保持当前熔断状态不变，避免误杀健康节点。
+func FinalizeAirportPullErrorWithoutProbe(airportID int, errMsg string) error {
+	if airportID <= 0 || database.DB == nil {
+		return nil
+	}
+	if isExplicitSubscriptionAuthOrGoneError(errMsg) {
+		return TripAirportCircuitOnPullError(airportID, errMsg)
+	}
+	_, alive, _, err := countAirportNodesHealthFromDB(database.DB, airportID)
+	if err != nil {
+		return err
+	}
+	if alive == 0 {
+		return TripAirportCircuitOnPullError(airportID, errMsg)
+	}
+
+	var existing Airport
+	if err := database.DB.Where("id = ?", airportID).First(&existing).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	shortErr := formatShortCircuitError(errMsg)
+	if existing.LastPullStatus != "error" || existing.LastPullError != shortErr {
+		updates := map[string]any{
+			"last_pull_status": "error",
+			"last_pull_error":  shortErr,
+		}
+		if err := database.DB.Model(&Airport{}).Where("id = ?", airportID).Updates(updates).Error; err != nil {
+			return err
+		}
+		var refreshed Airport
+		if err := database.DB.Where("id = ?", airportID).First(&refreshed).Error; err == nil {
+			airportCache.Set(refreshed.ID, refreshed)
+		}
+	}
+	utils.Warn("机场 [%s](ID=%d) 连通性复核未完成，库内仍有 %d 个存活节点且非 401/403/404/410 错误，保持未熔断：%s",
+		existing.Name, airportID, alive, shortErr)
 	return nil
 }
 
@@ -807,6 +928,9 @@ func EvaluateAirportsCircuitHealth(airportIDs []int) error {
 		now := time.Now()
 		if total > 0 && alive == 0 && untested == 0 {
 			reason := fmt.Sprintf("全节点不可用 (0/%d 连通)", total)
+			if existing.LastPullStatus == "error" && existing.LastPullError != "" {
+				reason = fmt.Sprintf("上游订阅拉取失败且全节点不可用 (0/%d 连通): %s", total, existing.LastPullError)
+			}
 			brokenAt := existing.CircuitBrokenAt
 			if !existing.CircuitBroken || brokenAt == nil {
 				brokenAt = &now

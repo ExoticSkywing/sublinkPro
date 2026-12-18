@@ -409,3 +409,133 @@ func TestFormatCronExprForLog(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestSchedulerManagerPreservesLastRunTimeAcrossLifecycle(t *testing.T) {
+	setupManagerStaggerTestDB(t)
+	sm := newTestSchedulerManager()
+
+	origAirportLast := time.Date(2026, 12, 11, 9, 20, 0, 0, time.UTC)
+	origProfileLast := time.Date(2026, 12, 12, 14, 45, 0, 0, time.UTC)
+
+	ap := &models.Airport{
+		ID:          41,
+		Name:        "PreserveAP",
+		URL:         "https://example.com/preserve",
+		CronExpr:    "0 */12 * * *",
+		Enabled:     true,
+		LastRunTime: &origAirportLast,
+	}
+	if err := ap.Add(); err != nil {
+		t.Fatalf("add airport: %v", err)
+	}
+
+	profile := &models.NodeCheckProfile{
+		ID:          42,
+		Name:        "PreserveProfile",
+		CronExpr:    "0 */6 * * *",
+		Enabled:     true,
+		LastRunTime: &origProfileLast,
+	}
+	if err := profile.Add(); err != nil {
+		t.Fatalf("add profile: %v", err)
+	}
+
+	assertAirportLast := func(stage string) {
+		t.Helper()
+		cached, err := models.GetAirportByID(ap.ID)
+		if err != nil || cached.LastRunTime == nil || !cached.LastRunTime.Equal(origAirportLast) {
+			t.Fatalf("%s: airport cache LastRunTime=%v err=%v, want %v", stage, cached.LastRunTime, err, origAirportLast)
+		}
+		var stored models.Airport
+		if err := database.DB.First(&stored, ap.ID).Error; err != nil || stored.LastRunTime == nil || !stored.LastRunTime.Equal(origAirportLast) {
+			t.Fatalf("%s: airport DB LastRunTime=%v err=%v, want %v", stage, stored.LastRunTime, err, origAirportLast)
+		}
+	}
+	assertProfileLast := func(stage string) {
+		t.Helper()
+		cached, err := models.GetNodeCheckProfileByID(profile.ID)
+		if err != nil || cached.LastRunTime == nil || !cached.LastRunTime.Equal(origProfileLast) {
+			t.Fatalf("%s: profile cache LastRunTime=%v err=%v, want %v", stage, cached.LastRunTime, err, origProfileLast)
+		}
+		var stored models.NodeCheckProfile
+		if err := database.DB.First(&stored, profile.ID).Error; err != nil || stored.LastRunTime == nil || !stored.LastRunTime.Equal(origProfileLast) {
+			t.Fatalf("%s: profile DB LastRunTime=%v err=%v, want %v", stage, stored.LastRunTime, err, origProfileLast)
+		}
+	}
+
+	// 1. LoadFromDatabase (triggers AddJob & AddNodeCheckProfileJob with nil lastRun)
+	apSched12 := mustParseStandardCron(t, utils.StaggerPeriodicCronExpr("airport", ap.ID, "0 */12 * * *"))
+	pSched6 := mustParseStandardCron(t, utils.StaggerPeriodicCronExpr("node_check_profile", profile.ID, "0 */6 * * *"))
+	b := time.Now()
+	if err := sm.LoadFromDatabase(); err != nil {
+		t.Fatalf("LoadFromDatabase: %v", err)
+	}
+	a := time.Now()
+	waitForAirportCondition(t, ap.ID, "load NextRunTime", func(got *models.Airport) bool {
+		return matchesNextInWindow(got.NextRunTime, apSched12, b, a)
+	})
+	waitForProfileCondition(t, profile.ID, "load NextRunTime", func(got *models.NodeCheckProfile) bool {
+		return matchesNextInWindow(got.NextRunTime, pSched6, b, a)
+	})
+	assertAirportLast("LoadFromDatabase")
+	assertProfileLast("LoadFromDatabase")
+
+	// 2. AddJob with new manual cron
+	apSchedManual := mustParseStandardCron(t, "0 4 * * *")
+	b = time.Now()
+	if err := sm.AddJob(ap.ID, "0 4 * * *", func(int, string, string) {}, ap.ID, ap.URL, ap.Name); err != nil {
+		t.Fatalf("AddJob: %v", err)
+	}
+	a = time.Now()
+	waitForAirportCondition(t, ap.ID, "AddJob manual NextRunTime", func(got *models.Airport) bool {
+		return matchesNextInWindow(got.NextRunTime, apSchedManual, b, a)
+	})
+	assertAirportLast("AddJob")
+
+	// 3. UpdateJob enabled & disabled
+	apSched6 := mustParseStandardCron(t, utils.StaggerPeriodicCronExpr("airport", ap.ID, "0 */6 * * *"))
+	b = time.Now()
+	if err := sm.UpdateJob(ap.ID, "0 */6 * * *", true, ap.URL, ap.Name); err != nil {
+		t.Fatalf("UpdateJob enable: %v", err)
+	}
+	a = time.Now()
+	waitForAirportCondition(t, ap.ID, "UpdateJob NextRunTime", func(got *models.Airport) bool {
+		return matchesNextInWindow(got.NextRunTime, apSched6, b, a)
+	})
+	assertAirportLast("UpdateJob enable")
+
+	if err := sm.UpdateJob(ap.ID, "0 */6 * * *", false, ap.URL, ap.Name); err != nil {
+		t.Fatalf("UpdateJob disable: %v", err)
+	}
+	waitForAirportCondition(t, ap.ID, "UpdateJob disable clears NextRunTime", func(got *models.Airport) bool {
+		return got.NextRunTime == nil
+	})
+	assertAirportLast("UpdateJob disable")
+
+	// 4. UpdateNodeCheckProfileJob enabled & disabled
+	pSchedManual := mustParseStandardCron(t, "0 3 * * *")
+	b = time.Now()
+	if err := sm.UpdateNodeCheckProfileJob(profile.ID, "0 3 * * *", true); err != nil {
+		t.Fatalf("UpdateNodeCheckProfileJob enable: %v", err)
+	}
+	a = time.Now()
+	waitForProfileCondition(t, profile.ID, "UpdateNodeCheckProfileJob NextRunTime", func(got *models.NodeCheckProfile) bool {
+		return matchesNextInWindow(got.NextRunTime, pSchedManual, b, a)
+	})
+	assertProfileLast("UpdateNodeCheckProfileJob enable")
+
+	if err := sm.UpdateNodeCheckProfileJob(profile.ID, "", false); err != nil {
+		t.Fatalf("UpdateNodeCheckProfileJob disable: %v", err)
+	}
+	waitForProfileCondition(t, profile.ID, "UpdateNodeCheckProfileJob disable clears NextRunTime", func(got *models.NodeCheckProfile) bool {
+		return got.NextRunTime == nil
+	})
+	assertProfileLast("UpdateNodeCheckProfileJob disable")
+
+	// 5. Direct NodeCheckProfile.UpdateRunTime(nil, next)
+	explicitNext := time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC)
+	if err := profile.UpdateRunTime(nil, &explicitNext); err != nil {
+		t.Fatalf("profile.UpdateRunTime(nil, next): %v", err)
+	}
+	assertProfileLast("direct UpdateRunTime(nil, next)")
+}

@@ -81,7 +81,13 @@ func setupRemoteSpeedTestEnv(t *testing.T) (*fakeTaskManager, *int32) {
 	oldTM := taskManagerGetter
 	oldTagApplier := autoTagRulesApplier
 	oldRetryCooldown := remoteRetryCooldown
+	oldHealthTimeout := remoteHealthTimeout
+	oldHealthMaxAttempts := remoteHealthMaxAttempts
+	oldHealthRetryDelay := remoteHealthRetryDelay
+	oldPullRetryDelay := pullRetryDelay
 	remoteRetryCooldown = 10 * time.Millisecond
+	remoteHealthRetryDelay = 5 * time.Millisecond
+	pullRetryDelay = 1 * time.Millisecond
 
 	db := testutil.OpenMemoryDB(t, "remote_speedtest")
 	if err := db.AutoMigrate(&models.Node{}, &models.LandingIPPurityCache{}, &models.SystemSetting{}); err != nil {
@@ -119,6 +125,10 @@ func setupRemoteSpeedTestEnv(t *testing.T) (*fakeTaskManager, *int32) {
 		taskManagerGetter = oldTM
 		autoTagRulesApplier = oldTagApplier
 		remoteRetryCooldown = oldRetryCooldown
+		remoteHealthTimeout = oldHealthTimeout
+		remoteHealthMaxAttempts = oldHealthMaxAttempts
+		remoteHealthRetryDelay = oldHealthRetryDelay
+		pullRetryDelay = oldPullRetryDelay
 		testutil.CloseDB(t, db)
 	})
 
@@ -1794,6 +1804,94 @@ func TestRemoteProbeRetryBatchFailureKeepsPrimaryResults(t *testing.T) {
 	}
 	if gotOK.DelayStatus != constants.StatusSuccess || gotTO.DelayStatus != constants.StatusTimeout {
 		t.Fatalf("unexpected persisted states: ok=%s to=%s", gotOK.DelayStatus, gotTO.DelayStatus)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(tagCount) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if atomic.LoadInt32(tagCount) != 1 {
+		t.Fatalf("expected auto-tag triggered once, got %d", atomic.LoadInt32(tagCount))
+	}
+}
+
+func TestRemoteProbeHealthDefaultsAndColdStartWakeup(t *testing.T) {
+	if remoteHealthTimeout != 8*time.Second || remoteHealthMaxAttempts != 3 || remoteHealthRetryDelay != 1500*time.Millisecond {
+		t.Fatalf("unexpected remote health defaults: timeout=%v attempts=%d delay=%v", remoteHealthTimeout, remoteHealthMaxAttempts, remoteHealthRetryDelay)
+	}
+
+	fakeTM, tagCount := setupRemoteSpeedTestEnv(t)
+
+	n := models.Node{
+		Name:        "冷启动节点",
+		Link:        "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:19101",
+		LinkHash:    "hash-coldstart-1",
+		DelayStatus: constants.StatusUntested,
+	}
+	if err := n.Add(); err != nil {
+		t.Fatalf("add node: %v", err)
+	}
+
+	buf := make([]byte, 12)
+	_, _ = rand.Read(buf)
+	token := hex.EncodeToString(buf)
+
+	runner, err := probe.NewRunner(probe.ServerConfig{
+		Token:  token,
+		Region: "CN-ColdStart",
+		ProbeFunc: func(_ context.Context, _ probe.BatchProbeRequest, item probe.ProbeNodeInput) probe.ProbeNodeResult {
+			return probe.ProbeNodeResult{
+				NodeID:      item.NodeID,
+				DelayStatus: constants.StatusSuccess,
+				DelayMs:     51,
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	var healthCalls atomic.Int32
+	baseHandler := runner.Handler()
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			c := healthCalls.Add(1)
+			if c == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			if c == 2 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		baseHandler.ServeHTTP(w, r)
+	}))
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	RunSpeedTestWithConfig([]models.Node{n}, models.TaskTriggerScheduled, "冷启动唤醒", &SpeedTestConfig{
+		ExecutorType: models.NodeCheckExecutorRemote,
+		ProbeURL:     srv.URL,
+		ProbeToken:   token,
+		Mode:         "tcp",
+		Timeout:      2 * time.Second,
+	})
+
+	if healthCalls.Load() != 3 {
+		t.Fatalf("expected 3 health calls for cold-start wakeup, got %d", healthCalls.Load())
+	}
+	fakeTM.mu.Lock()
+	completed := fakeTM.completed
+	failed := fakeTM.failedCount
+	fakeTM.mu.Unlock()
+	if completed != 1 || failed != 0 {
+		t.Fatalf("expected wakeup to complete without fail-safe: completed=%d failed=%d", completed, failed)
 	}
 
 	deadline := time.Now().Add(2 * time.Second)

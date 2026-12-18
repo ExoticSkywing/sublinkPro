@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,20 +17,30 @@ import (
 	"time"
 )
 
+const (
+	defaultHealthTimeout     = 4 * time.Second
+	defaultHealthMaxAttempts = 3
+	defaultHealthRetryDelay  = 1500 * time.Millisecond
+)
+
 // ClientConfig 远端探针客户端配置
 type ClientConfig struct {
-	ProbeURLs     []string
-	Token         string
-	ProxyURL      string
-	HealthTimeout time.Duration
+	ProbeURLs         []string
+	Token             string
+	ProxyURL          string
+	HealthTimeout     time.Duration
+	HealthMaxAttempts int           // 健康检查最大尝试次数（含首次，<=0 默认 3）
+	HealthRetryDelay  time.Duration // 健康检查重试间隔（<=0 默认 1.5s）
 }
 
 // Client 远端探针 HTTP 客户端
 type Client struct {
-	probeURLs     []string
-	token         string
-	healthTimeout time.Duration
-	transport     *http.Transport
+	probeURLs         []string
+	token             string
+	healthTimeout     time.Duration
+	healthMaxAttempts int
+	healthRetryDelay  time.Duration
+	transport         *http.Transport
 }
 
 // NewClient 创建独立 Transport（不读取全局环境变量代理）的远端探针客户端
@@ -60,14 +71,24 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 
 	healthTimeout := cfg.HealthTimeout
 	if healthTimeout <= 0 {
-		healthTimeout = 4 * time.Second
+		healthTimeout = defaultHealthTimeout
+	}
+	healthMaxAttempts := cfg.HealthMaxAttempts
+	if healthMaxAttempts <= 0 {
+		healthMaxAttempts = defaultHealthMaxAttempts
+	}
+	healthRetryDelay := cfg.HealthRetryDelay
+	if healthRetryDelay <= 0 {
+		healthRetryDelay = defaultHealthRetryDelay
 	}
 
 	return &Client{
-		probeURLs:     cleanedURLs,
-		token:         token,
-		healthTimeout: healthTimeout,
-		transport:     transport,
+		probeURLs:         cleanedURLs,
+		token:             token,
+		healthTimeout:     healthTimeout,
+		healthMaxAttempts: healthMaxAttempts,
+		healthRetryDelay:  healthRetryDelay,
+		transport:         transport,
 	}, nil
 }
 
@@ -90,22 +111,59 @@ func (c *Client) SelectHealthyProbe(ctx context.Context) (*HealthCheckResult, er
 			return result, nil
 		}
 		errs = append(errs, fmt.Sprintf("%s (%v)", targetURL, err))
+		if ctx.Err() != nil {
+			break
+		}
 	}
 	return nil, fmt.Errorf("%w: %s", ErrNoHealthyProbe, strings.Join(errs, "; "))
 }
 
-// CheckHealth 请求指定探针节点的健康检查接口并测量往返延迟
+// CheckHealth 请求指定探针节点的健康检查接口并测量往返延迟；
+// 遇到瞬时网络错误、单次超时或 HTTP 5xx 时按配置自动重试（兼容隧道冷启动唤醒），
+// 对 HTTP 401 认证失败或父 context 已取消/超时立即返回不重试。
 func (c *Client) CheckHealth(parentCtx context.Context, baseURL string) (*HealthCheckResult, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
+	maxAttempts := c.healthMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := parentCtx.Err(); err != nil {
+			return nil, err
+		}
+		result, retryable, err := c.checkHealthOnce(parentCtx, baseURL)
+		if err == nil {
+			return result, nil
+		}
+		lastErr = err
+		if !retryable || attempt == maxAttempts || parentCtx.Err() != nil {
+			return nil, lastErr
+		}
+		if c.healthRetryDelay > 0 {
+			timer := time.NewTimer(c.healthRetryDelay)
+			select {
+			case <-timer.C:
+			case <-parentCtx.Done():
+				timer.Stop()
+				return nil, parentCtx.Err()
+			}
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *Client) checkHealthOnce(parentCtx context.Context, baseURL string) (*HealthCheckResult, bool, error) {
 	ctx, cancel := context.WithTimeout(parentCtx, c.healthTimeout)
 	defer cancel()
 
 	endpoint := strings.TrimRight(baseURL, "/") + "/api/v1/health"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 
@@ -117,31 +175,33 @@ func (c *Client) CheckHealth(parentCtx context.Context, baseURL string) (*Health
 	start := time.Now()
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, parentCtx.Err() == nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	rttMs := time.Since(start).Milliseconds()
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, fmt.Errorf("探针认证失败 (HTTP 401)")
+		return nil, false, fmt.Errorf("探针认证失败 (HTTP 401)")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("探针状态异常 (HTTP %d)", resp.StatusCode)
+		retryable := resp.StatusCode >= http.StatusInternalServerError && resp.StatusCode <= 599
+		return nil, retryable, fmt.Errorf("探针状态异常 (HTTP %d)", resp.StatusCode)
 	}
 
 	var health HealthResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&health); err != nil {
-		return nil, fmt.Errorf("解析探针健康响应失败: %v", err)
+		retryable := parentCtx.Err() == nil && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF))
+		return nil, retryable, fmt.Errorf("解析探针健康响应失败: %v", err)
 	}
 	if !strings.EqualFold(health.Status, "ok") {
-		return nil, fmt.Errorf("探针返回非就绪状态: %s", health.Status)
+		return nil, false, fmt.Errorf("探针返回非就绪状态: %s", health.Status)
 	}
 
 	return &HealthCheckResult{
 		TargetURL: strings.TrimRight(baseURL, "/"),
 		RTTMs:     rttMs,
 		Health:    health,
-	}, nil
+	}, false, nil
 }
 
 // ProbeBatch 提交单批次节点至指定探针执行检测

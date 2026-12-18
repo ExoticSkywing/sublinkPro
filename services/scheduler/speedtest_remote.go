@@ -33,6 +33,13 @@ const (
 // remoteRetryCooldown 远端探测二次低并发复测前的冷却等待时长（单测可覆写以加速执行）
 var remoteRetryCooldown = 800 * time.Millisecond
 
+// 远端探针冷启动健康检查参数（单测可覆写以加速执行）
+var (
+	remoteHealthTimeout     = 8 * time.Second
+	remoteHealthMaxAttempts = 3
+	remoteHealthRetryDelay  = 1500 * time.Millisecond
+)
+
 type remoteProbeLockEntry struct {
 	sem  chan struct{}
 	refs int
@@ -486,10 +493,12 @@ func executeRemoteSpeedTestStage(
 ) (abortFailSafe bool) {
 	probeURLs := models.ParseProbeURLList(config.ProbeURL)
 	probeClient, err := probe.NewClient(probe.ClientConfig{
-		ProbeURLs:     probeURLs,
-		Token:         config.ProbeToken,
-		ProxyURL:      config.ProbeProxyURL,
-		HealthTimeout: 5 * time.Second,
+		ProbeURLs:         probeURLs,
+		Token:             config.ProbeToken,
+		ProxyURL:          config.ProbeProxyURL,
+		HealthTimeout:     remoteHealthTimeout,
+		HealthMaxAttempts: remoteHealthMaxAttempts,
+		HealthRetryDelay:  remoteHealthRetryDelay,
 	})
 	if err != nil {
 		triggerProbeFailSafe(taskID, tm, err)
