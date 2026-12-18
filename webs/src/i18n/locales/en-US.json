@@ -251,6 +251,7 @@
       "region_denied": "City not allowed",
       "location_unavailable": "City unavailable",
       "ua_denied": "Client not allowed",
+      "resources_unavailable": "No nodes available",
       "generation_failed": "Generation failed"
     },
     "visits": "Access Monitoring",

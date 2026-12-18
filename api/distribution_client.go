@@ -293,19 +293,29 @@ func distributionClientType(c *gin.Context) string {
 		return normalizeDistributionClient(explicit)
 	}
 	ua := strings.ToLower(c.GetHeader("User-Agent"))
-	for _, name := range []string{"clash", "mihomo", "flclash", "bettbox", "stash", "surge", "shadowrocket", "loon", "quantumult", "sing-box"} {
+	for _, name := range []string{"clash", "mihomo", "flclash", "bettbox", "stash", "egern", "surge", "shadowrocket", "loon", "quantumult", "sing-box", "surfboard"} {
 		if strings.HasPrefix(ua, name) {
 			switch name {
 			case "shadowrocket":
 				// Shadowrocket accepts the native URI list with full parameters.
 				return "v2ray"
+			case "stash", "egern":
+				// Stash and Egern natively consume Clash/Mihomo YAML when Sub-Store is not enabled for them.
+				return resolveAutoSubStoreClient(name, "clash")
 			case "quantumult":
-				return "quanx"
+				return resolveAutoSubStoreClient("quanx", "v2ray")
+			case "sing-box", "surfboard":
+				return resolveAutoSubStoreClient(name, "v2ray")
 			case "flclash", "bettbox":
 				return "clash"
 			default:
 				return name
 			}
+		}
+	}
+	for _, name := range []string{"stash", "egern"} {
+		if strings.Contains(ua, name) {
+			return resolveAutoSubStoreClient(name, "clash")
 		}
 	}
 	for _, client := range []string{"clash", "mihomo", "flclash", "bettbox"} {
@@ -606,6 +616,7 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 	if err := sub.Find(); err != nil ||
 		(sub.IPBlacklist != "" && utils.IsIpInCidr(c.ClientIP(), sub.IPBlacklist)) ||
 		(sub.IPWhitelist != "" && !utils.IsIpInCidr(c.ClientIP(), sub.IPWhitelist)) {
+		result = "resources_unavailable"
 		c.String(http.StatusServiceUnavailable, "Subscription resources unavailable")
 		return
 	}
@@ -613,6 +624,7 @@ func distributionClient(c *gin.Context, store *distribution.Store, locate func(s
 	entry, renderErr := renderDistributionCached(c.Request.Context(), c, sub, client, cfg, intervalHours)
 	if renderErr != nil {
 		if errors.Is(renderErr, errDistributionResourcesUnavailable) {
+			result = "resources_unavailable"
 			c.String(http.StatusServiceUnavailable, "Subscription resources unavailable")
 			return
 		}

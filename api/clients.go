@@ -409,6 +409,14 @@ func resolveExplicitSubscriptionClient(c *gin.Context) string {
 	return ""
 }
 
+func resolveAutoSubStoreClient(target, fallback string) string {
+	subStoreCfg, _ := substore.EffectiveConfig()
+	if subStoreCfg.AllowsTarget(target) {
+		return target
+	}
+	return fallback
+}
+
 func resolveSubscriptionClient(c *gin.Context) string {
 	if explicit := resolveExplicitSubscriptionClient(c); explicit != "" {
 		return explicit
@@ -419,6 +427,11 @@ func resolveSubscriptionClient(c *gin.Context) string {
 		fmt.Println("User-Agent为空")
 	}
 	lowerUA := strings.ToLower(userAgent)
+	for _, client := range []string{"stash", "egern"} {
+		if strings.Contains(lowerUA, client) {
+			return resolveAutoSubStoreClient(client, "clash")
+		}
+	}
 	for _, client := range []string{"clash", "mihomo", "flclash", "bettbox"} {
 		if strings.Contains(lowerUA, client) {
 			return "clash"

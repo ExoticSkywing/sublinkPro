@@ -53,6 +53,8 @@ func TestClashMetaAndroidDefaultAllowlist(t *testing.T) {
 		{"Surge/5.0", true},
 		{"Stash/2.6", true},
 		{"Quantumult X/1.4", true},
+		{"Quantumult%20X/1.5.2", true},
+		{"Quantumult%20X/1.5.2 (iPhone15,2; iOS 17.5)", true},
 		{"v2rayNG/1.8.5", true},
 		{"v2rayN/7.0", true},
 		{"v2rayTun/2.0", true},
@@ -118,6 +120,7 @@ func TestClashMetaAndroidMigrationPreservesCustomSettings(t *testing.T) {
 		{"legacy-default", legacyDefaultAllowedUA, true},
 		{"previous-default", previousDefaultAllowedUA, true},
 		{"previous-v3-default", previousV3DefaultAllowedUA, true},
+		{"previous-v4-default", previousV4DefaultAllowedUA, true},
 		{"current-default", DefaultAllowedUA, false},
 		{"custom", `(?i)^clash/`, false},
 	} {
@@ -158,8 +161,8 @@ func TestClashMetaAndroidMigrationPreservesCustomSettings(t *testing.T) {
 					if !MatchAllowedClientUA("Clash/1.0") {
 						t.Fatalf("expected custom allowlist to match Clash/1.0 after Migrate")
 					}
-				} else if !MatchAllowedClientUA("Surfboard Profile Fetcher/1.0") {
-					t.Fatalf("expected upgraded DefaultAllowedUA to match Surfboard after Migrate")
+				} else if !MatchAllowedClientUA("Surfboard Profile Fetcher/1.0") || !MatchAllowedClientUA("Quantumult%20X/1.5.2") {
+					t.Fatalf("expected upgraded DefaultAllowedUA to match Surfboard and Quantumult%%20X after Migrate")
 				}
 			}
 		})

@@ -249,6 +249,7 @@
       "region_denied": "城市未授权",
       "location_unavailable": "城市识别失败",
       "ua_denied": "客户端不在白名单",
+      "resources_unavailable": "无可用节点",
       "generation_failed": "资源生成失败"
     },
     "visits": "访问监控",

@@ -726,6 +726,7 @@ export default function DistributionManagement() {
                       'ua_denied',
                       'country_denied',
                       'location_unavailable',
+                      'resources_unavailable',
                       'generation_failed',
                       'inactive',
                       'revoked'

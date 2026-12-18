@@ -33,9 +33,10 @@ type Store struct {
 const legacyDefaultAllowedUA = `(?i)^(?:clash|mihomo|shadowrocket|loon|surge|stash|quantumult|sing-box|v2rayng|v2rayn|hiddify|nekobox)(?:[ /\d._-]|$)`
 const previousDefaultAllowedUA = `(?i)^(?:clashmetaforandroid|clash|mihomo|shadowrocket|loon|surge|stash|quantumult|sing-box|v2rayng|v2rayn|hiddify|nekobox)(?:[ /\d._-]|$)`
 const previousV3DefaultAllowedUA = `(?i)^(?:flclash|bettbox|clashmetaforandroid|clash|mihomo|shadowrocket|loon|surge|stash|quantumult|sing-box|v2rayng|v2rayn|hiddify|nekobox)(?:[ /\d._-]|$)`
+const previousV4DefaultAllowedUA = `(?i)^(?:flclash|bettbox|clashmetaforandroid|clash|mihomo|shadowrocket|loon|surge|stash|quantumult|sing-box|singbox|sfa|sfi|sfm|v2rayng|v2rayn|v2raytun|v2ray|v2box|hiddify|nekobox|nekoray|karing|surfboard|lemonvpn|egern|streisand|foxray|happ|potatso|oneclick|matsuri|exclave|boxproxy|meta/nextin)(?:[ /\d._-]|$)`
 
 // DefaultAllowedUA 统一全站代理客户端 UA 白名单默认正则（同时热生效于 /d/:token 与传统 /c/、/paraspace/*）。
-const DefaultAllowedUA = `(?i)^(?:flclash|bettbox|clashmetaforandroid|clash|mihomo|shadowrocket|loon|surge|stash|quantumult|sing-box|singbox|sfa|sfi|sfm|v2rayng|v2rayn|v2raytun|v2ray|v2box|hiddify|nekobox|nekoray|karing|surfboard|lemonvpn|egern|streisand|foxray|happ|potatso|oneclick|matsuri|exclave|boxproxy|meta/nextin)(?:[ /\d._-]|$)`
+const DefaultAllowedUA = `(?i)^(?:flclash|bettbox|clashmetaforandroid|clash|mihomo|shadowrocket|loon|surge|stash|quantumult%20x|quantumult|sing-box|singbox|sfa|sfi|sfm|v2rayng|v2rayn|v2raytun|v2ray|v2box|hiddify|nekobox|nekoray|karing|surfboard|lemonvpn|egern|streisand|foxray|happ|potatso|oneclick|matsuri|exclave|boxproxy|meta/nextin)(?:[ /\d._-]|$)`
 
 const defaultAllowedUA = DefaultAllowedUA
 
@@ -119,7 +120,7 @@ func (s *Store) Migrate() error {
 	}
 	// Upgrade only the shipped default. Never broaden an administrator's custom
 	// allowlist or replace any other saved business settings.
-	if err := s.DB.Model(&Settings{}).Where("id = ? AND allowed_ua IN (?, ?, ?)", 1, legacyDefaultAllowedUA, previousDefaultAllowedUA, previousV3DefaultAllowedUA).
+	if err := s.DB.Model(&Settings{}).Where("id = ? AND allowed_ua IN (?, ?, ?, ?)", 1, legacyDefaultAllowedUA, previousDefaultAllowedUA, previousV3DefaultAllowedUA, previousV4DefaultAllowedUA).
 		UpdateColumn("allowed_ua", DefaultAllowedUA).Error; err != nil {
 		return err
 	}

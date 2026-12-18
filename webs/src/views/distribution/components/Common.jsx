@@ -112,6 +112,7 @@ export function VisitResultChip({ value }) {
     ua_denied: "error",
     inactive: "default",
     revoked: "default",
+    resources_unavailable: "warning",
     generation_failed: "error"
   };
   const color = colors[value] || "default";

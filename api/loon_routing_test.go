@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +26,8 @@ const (
 )
 
 func TestResolveSubscriptionClientAndDistributionClientTypeMatrix(t *testing.T) {
+	setupClientsAPITestDB(t)
+	disableSubStoreOnCleanup(t)
 	gin.SetMode(gin.TestMode)
 
 	tests := []struct {
@@ -91,10 +94,66 @@ func TestResolveSubscriptionClientAndDistributionClientTypeMatrix(t *testing.T) 
 			wantDistClient: "surge",
 		},
 		{
-			name:           "Stash with Clash matches clash on legacy and stash on dist",
+			name:           "Stash with Clash falls back to clash when Sub-Store is unconfigured",
 			url:            "/c/?token=abc",
 			ua:             "Stash/3.0.0 Clash/1.18.0",
 			wantLegacy:     "clash",
+			wantDistClient: "clash",
+		},
+		{
+			name:           "bare Stash falls back to clash when Sub-Store is unconfigured",
+			url:            "/c/?token=abc",
+			ua:             "Stash/3.1.0",
+			wantLegacy:     "clash",
+			wantDistClient: "clash",
+		},
+		{
+			name:           "Egern falls back to clash when Sub-Store is unconfigured",
+			url:            "/c/?token=abc",
+			ua:             "Egern/1.8.0",
+			wantLegacy:     "clash",
+			wantDistClient: "clash",
+		},
+		{
+			name:           "sing-box falls back to v2ray when Sub-Store is unconfigured",
+			url:            "/c/?token=abc",
+			ua:             "sing-box/1.15.0",
+			wantLegacy:     "v2ray",
+			wantDistClient: "v2ray",
+		},
+		{
+			name:           "Quantumult X falls back to v2ray when Sub-Store is unconfigured",
+			url:            "/c/?token=abc",
+			ua:             "Quantumult%20X/1.5.2",
+			wantLegacy:     "v2ray",
+			wantDistClient: "v2ray",
+		},
+		{
+			name:           "Surfboard falls back to v2ray when Sub-Store is unconfigured",
+			url:            "/c/?token=abc",
+			ua:             "Surfboard/2.25.0",
+			wantLegacy:     "v2ray",
+			wantDistClient: "v2ray",
+		},
+		{
+			name:           "explicit client=quanx bypasses auto fallback",
+			url:            "/c/?token=abc&client=quanx",
+			ua:             "Quantumult%20X/1.5.2",
+			wantLegacy:     "quanx",
+			wantDistClient: "quanx",
+		},
+		{
+			name:           "explicit client=sing-box bypasses auto fallback",
+			url:            "/c/?token=abc&client=sing-box",
+			ua:             "sing-box/1.15.0",
+			wantLegacy:     "sing-box",
+			wantDistClient: "sing-box",
+		},
+		{
+			name:           "explicit target=stash bypasses auto fallback",
+			url:            "/c/?token=abc&target=stash",
+			ua:             "Stash/3.1.0",
+			wantLegacy:     "stash",
 			wantDistClient: "stash",
 		},
 		{
@@ -164,6 +223,35 @@ func TestResolveSubscriptionClientAndDistributionClientTypeMatrix(t *testing.T) 
 			}
 		})
 	}
+
+	t.Run("with Sub-Store enabled and targets allowed", func(t *testing.T) {
+		saveSubStoreSettings(t, "http://127.0.0.1:18181", []string{"stash", "egern", "sing-box", "quanx", "surfboard"})
+		enabledTests := []struct {
+			ua             string
+			wantLegacy     string
+			wantDistClient string
+		}{
+			{"Stash/3.1.0", "stash", "stash"},
+			{"Stash/3.0.0 Clash/1.18.0", "stash", "stash"},
+			{"Egern/1.8.0", "egern", "egern"},
+			{"sing-box/1.15.0", "v2ray", "sing-box"},
+			{"Quantumult%20X/1.5.2", "v2ray", "quanx"},
+			{"Surfboard/2.25.0", "v2ray", "surfboard"},
+		}
+		for _, tt := range enabledTests {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/c/?token=abc", nil)
+			req.Header.Set("User-Agent", tt.ua)
+			c.Request = req
+			if got := resolveSubscriptionClient(c); got != tt.wantLegacy {
+				t.Errorf("enabled resolveSubscriptionClient(ua=%q) = %q, want %q", tt.ua, got, tt.wantLegacy)
+			}
+			if got := distributionClientType(c); got != tt.wantDistClient {
+				t.Errorf("enabled distributionClientType(ua=%q) = %q, want %q", tt.ua, got, tt.wantDistClient)
+			}
+		}
+	})
 }
 
 func setupLoonHY2SubscriptionFixture(t *testing.T, subName, token string) models.Subcription {
@@ -639,4 +727,114 @@ func TestLoonFallbackExpiredDecoyEmptyConfigAndSubStoreDelegation(t *testing.T) 
 			t.Fatalf("expected Sub-Store delegation when loon is allowed: status=%d calls=%d body=%q", recSidecar.Code, subStoreCalls, recSidecar.Body.String())
 		}
 	})
+}
+
+func TestAutoUAFallbackAcrossAllEntrypoints(t *testing.T) {
+	setupClientsAPITestDB(t)
+	disableSubStoreOnCleanup(t)
+	resetDistributionRateLimitsForTest()
+	defer resetDistributionRateLimitsForTest()
+	t.Cleanup(distribution.ResetAllowedUACacheForTest)
+
+	sub := setupLoonHY2SubscriptionFixture(t, "fallback-matrix-sub", "fallback-matrix-token")
+	s := distribution.New(database.DB, "fallback-dist-key")
+	if err := s.Migrate(); err != nil {
+		t.Fatalf("migrate distribution: %v", err)
+	}
+	creds, err := s.Issue(context.Background(), distribution.IssueInput{
+		Name:           "FallbackUser",
+		SubscriptionID: sub.ID,
+		Count:          1,
+	})
+	if err != nil {
+		t.Fatalf("issue credential: %v", err)
+	}
+	city := geoip.CityLocation{Key: "CN:1", Country: "CN", Province: "江苏", City: "南京"}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/c/", GetClient)
+	r.GET("/paraspace/*action", GetLegacyParaspaceClient)
+	r.GET("/d/:token", func(c *gin.Context) {
+		distributionClient(c, s, func(string) (geoip.CityLocation, error) { return city, nil })
+	})
+
+	endpoints := []string{
+		"/d/" + creds[0].Token,
+		"/c/?token=fallback-matrix-token",
+		"/paraspace/elextest/fallback-matrix-token",
+	}
+
+	for _, ep := range endpoints {
+		for _, ua := range []string{"Stash/3.1.0", "Stash/3.0.0 Clash/1.18.0", "Egern/1.8.0"} {
+			resetDistributionRateLimitsForTest()
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, ep, nil)
+			req.Header.Set("User-Agent", ua)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "proxies:") {
+				t.Fatalf("ep=%s ua=%q: status=%d want 200 Clash YAML, body=%q", ep, ua, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Header().Get("Content-Disposition"), ".yaml") {
+				t.Fatalf("ep=%s ua=%q: Content-Disposition=%q want .yaml", ep, ua, rec.Header().Get("Content-Disposition"))
+			}
+		}
+
+		for _, ua := range []string{"sing-box/1.15.0", "Quantumult%20X/1.5.2", "Surfboard/2.25.0"} {
+			resetDistributionRateLimitsForTest()
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, ep, nil)
+			req.Header.Set("User-Agent", ua)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("ep=%s ua=%q: status=%d want 200, body=%q", ep, ua, rec.Code, rec.Body.String())
+			}
+			decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(rec.Body.String()))
+			if decErr != nil || !strings.Contains(string(decoded), "hysteria2://") {
+				t.Fatalf("ep=%s ua=%q: expected base64 URI list, err=%v body=%q", ep, ua, decErr, rec.Body.String())
+			}
+		}
+	}
+
+	// Verify /d/:token recorded "allowed" for all 6 auto-UA pulls above.
+	var allowedCount int64
+	if err := database.DB.Model(&distribution.Visit{}).Where("credential_id = ? AND result = ?", creds[0].ID, "allowed").Count(&allowedCount).Error; err != nil || allowedCount != 6 {
+		t.Fatalf("expected 6 allowed visits on /d/:token, got %d err=%v", allowedCount, err)
+	}
+
+	// With Sub-Store enabled for stash and egern, all 3 entrypoints delegate Stash/Egern to Sub-Store.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var payload struct {
+			Client string `json:"client"`
+		}
+		_ = json.NewDecoder(req.Body).Decode(&payload)
+		parRes := "proxies:\n  - name: sidecar-" + strings.ToLower(payload.Client) + "\n    type: ss\n    server: 198.51.100.2\n    port: 443\n"
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "success",
+			"data":   map[string]string{"par_res": parRes},
+		})
+	}))
+	defer server.Close()
+	saveSubStoreSettings(t, server.URL, []string{"stash", "egern"})
+
+	for _, ep := range endpoints {
+		for _, tc := range []struct {
+			ua         string
+			wantMarker string
+		}{
+			{"Stash/3.1.0", "sidecar-stash"},
+			{"Stash/3.0.0 Clash/1.18.0", "sidecar-stash"},
+			{"Egern/1.8.0", "sidecar-egern"},
+		} {
+			resetDistributionRateLimitsForTest()
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, ep, nil)
+			req.Header.Set("User-Agent", tc.ua)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.wantMarker) {
+				t.Fatalf("substore enabled ep=%s ua=%q: status=%d body=%q want %q", ep, tc.ua, rec.Code, rec.Body.String(), tc.wantMarker)
+			}
+		}
+	}
 }
