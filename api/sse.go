@@ -28,14 +28,22 @@ func StreamSSE(c *gin.Context) {
 	c.Writer.Header().Set("Cache-Control", "no-cache")
 	c.Writer.Header().Set("Connection", "keep-alive")
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
+	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
 	c.Stream(func(w io.Writer) bool {
-		if msg, ok := <-clientChan; ok {
-			_, _ = c.Writer.Write(msg)
+		select {
+		case <-c.Request.Context().Done():
+			return false
+		case msg, ok := <-clientChan:
+			if !ok {
+				return false
+			}
+			if _, err := c.Writer.Write(msg); err != nil {
+				return false
+			}
 			c.Writer.Flush()
 			return true
 		}
-		return false
 	})
 }

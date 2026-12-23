@@ -157,6 +157,7 @@ export function AuthProvider({ children }) {
     eventSource.onopen = () => {
       console.log('SSE 已连接');
       resetHeartbeat();
+      window.dispatchEvent(new CustomEvent('sse_connected'));
     };
 
     eventSource.addEventListener('heartbeat', () => {
@@ -187,6 +188,7 @@ export function AuthProvider({ children }) {
       // 清理token并跳转到登录页
       localStorage.removeItem('accessToken');
       window.dispatchEvent(new Event('app-auth-changed'));
+      window.dispatchEvent(new CustomEvent('sse_disconnected'));
       setUser(null);
       setIsAuthenticated(false);
 
@@ -301,8 +303,15 @@ export function AuthProvider({ children }) {
       eventSource.close();
       eventSource = null;
     }
-    if (reconnectTimeout) clearTimeout(reconnectTimeout);
-    if (heartbeatTimeout) clearTimeout(heartbeatTimeout);
+    if (reconnectTimeout) {
+      clearTimeout(reconnectTimeout);
+      reconnectTimeout = null;
+    }
+    if (heartbeatTimeout) {
+      clearTimeout(heartbeatTimeout);
+      heartbeatTimeout = null;
+    }
+    window.dispatchEvent(new CustomEvent('sse_disconnected'));
   }, []);
 
   // 通知变化时保存到 localStorage
