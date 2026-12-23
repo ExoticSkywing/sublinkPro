@@ -54,6 +54,37 @@ const formatTime = (ms, t) => {
   return t('tasks.time.hoursMinutes', { hours, minutes: mins });
 };
 
+const getSpeedTestPhaseMeta = (result, t) => {
+  const phase = result?.phase;
+  if (!phase) return null;
+
+  if (phase === 'remote_probe_retry') {
+    return {
+      label: t('tasks.phase.retry'),
+      color: '#8b5cf6'
+    };
+  }
+
+  if (phase === 'latency' || (phase === 'remote_probe' && result?.mode !== 'mihomo')) {
+    return {
+      label: t('tasks.phase.latency'),
+      color: '#06b6d4'
+    };
+  }
+
+  if (phase === 'speed' || (phase === 'remote_probe' && result?.mode === 'mihomo')) {
+    return {
+      label: t('tasks.phase.speed'),
+      color: '#f59e0b'
+    };
+  }
+
+  return {
+    label: t('tasks.phase.speed'),
+    color: '#f59e0b'
+  };
+};
+
 // ==============================|| TASK PROGRESS ITEM ||============================== //
 
 const TaskProgressItem = ({ task, currentTime, onStopTask, isStopping, onViewFilterReport }) => {
@@ -65,8 +96,8 @@ const TaskProgressItem = ({ task, currentTime, onStopTask, isStopping, onViewFil
 
   // Calculate progress percentage
   const progress = useMemo(() => {
-    if (!task.total || task.total === 0) return 0;
-    return Math.round((task.current / task.total) * 100);
+    if (!task.total || task.total <= 0) return 0;
+    return Math.min(100, Math.max(0, Math.round((task.current / task.total) * 100)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task.current, task.total]);
 
@@ -94,6 +125,10 @@ const TaskProgressItem = ({ task, currentTime, onStopTask, isStopping, onViewFil
   const isCancelled = task.status === 'cancelled';
   const isCancelling = task.status === 'cancelling' || isStopping;
   const isActive = !isCompleted && !isError && !isCancelled;
+  const speedTestPhaseMeta = useMemo(() => {
+    if (task.taskType !== 'speed_test') return null;
+    return getSpeedTestPhaseMeta(task.result, t);
+  }, [task.taskType, task.result, t]);
   const filterSummary = task.taskType === 'sub_update' && task.result?.filterSummary ? task.result.filterSummary : null;
   const successColor = theme.palette.success.main;
   const errorColor = theme.palette.error.main;
@@ -270,16 +305,16 @@ const TaskProgressItem = ({ task, currentTime, onStopTask, isStopping, onViewFil
                       }}
                     />
                   )}
-                  {task.taskType === 'speed_test' && task.result?.phase && isActive && !isCancelling && (
+                  {speedTestPhaseMeta && isActive && !isCancelling && (
                     <Chip
-                      label={task.result.phase === 'latency' ? t('tasks.phase.latency') : t('tasks.phase.speed')}
+                      label={speedTestPhaseMeta.label}
                       size="small"
                       sx={{
                         height: 18,
                         fontSize: '0.65rem',
                         fontWeight: 500,
                         flexShrink: 0,
-                        ...getTaskChipSx(theme, tokens, task.result.phase === 'latency' ? '#06b6d4' : '#f59e0b'),
+                        ...getTaskChipSx(theme, tokens, speedTestPhaseMeta.color),
                         '& .MuiChip-label': { px: 0.75 }
                       }}
                     />

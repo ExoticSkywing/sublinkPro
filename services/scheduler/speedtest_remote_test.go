@@ -29,23 +29,68 @@ import (
 	"github.com/metacubex/mihomo/constant"
 )
 
-type fakeTaskManager struct {
-	mu              sync.Mutex
-	failedCount     int
-	lastFailMsg     string
-	completed       int
-	lastCompleteMsg string
-	lastResultData  map[string]any
+type fakeProgressEvent struct {
+	progress    int
+	currentItem string
+	result      map[string]any
 }
 
-func (f *fakeTaskManager) UpdateTotal(_ string, _ int) error { return nil }
-func (f *fakeTaskManager) UpdateProgress(_ string, _ int, _ string, _ any) error {
+type fakeTotalUpdate struct {
+	total           int
+	currentProgress int
+}
+
+type fakeTaskManager struct {
+	mu                     sync.Mutex
+	failedCount            int
+	lastFailMsg            string
+	completed              int
+	lastCompleteMsg        string
+	lastResultData         map[string]any
+	currentProgress        int
+	totalUpdates           []int
+	totalUpdateDetails     []fakeTotalUpdate
+	totalUpdatesAtComplete []int
+	totalOverflowErrors    []string
+	progressEvents         []fakeProgressEvent
+}
+
+func (f *fakeTaskManager) UpdateTotal(_ string, total int) error {
+	f.mu.Lock()
+	f.totalUpdates = append(f.totalUpdates, total)
+	f.totalUpdateDetails = append(f.totalUpdateDetails, fakeTotalUpdate{
+		total:           total,
+		currentProgress: f.currentProgress,
+	})
+	if f.currentProgress > total {
+		f.totalOverflowErrors = append(f.totalOverflowErrors, fmt.Sprintf("UpdateTotal(%d) while currentProgress=%d", total, f.currentProgress))
+	}
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeTaskManager) UpdateProgress(_ string, progress int, currentItem string, result any) error {
+	f.mu.Lock()
+	f.currentProgress = progress
+	var copied map[string]any
+	if m, ok := result.(map[string]any); ok {
+		copied = make(map[string]any, len(m))
+		for k, v := range m {
+			copied[k] = v
+		}
+	}
+	f.progressEvents = append(f.progressEvents, fakeProgressEvent{
+		progress:    progress,
+		currentItem: currentItem,
+		result:      copied,
+	})
+	f.mu.Unlock()
 	return nil
 }
 func (f *fakeTaskManager) CompleteTask(_ string, msg string, result any) error {
 	f.mu.Lock()
 	f.completed++
 	f.lastCompleteMsg = msg
+	f.totalUpdatesAtComplete = append([]int(nil), f.totalUpdates...)
 	if m, ok := result.(map[string]any); ok {
 		f.lastResultData = m
 	}
@@ -118,6 +163,12 @@ func setupRemoteSpeedTestEnv(t *testing.T) (*fakeTaskManager, *int32) {
 	)
 
 	t.Cleanup(func() {
+		fakeTM.mu.Lock()
+		overflows := append([]string(nil), fakeTM.totalOverflowErrors...)
+		fakeTM.mu.Unlock()
+		if len(overflows) > 0 {
+			t.Errorf("progress exceeded total during UpdateTotal: %v", overflows)
+		}
 		restorePurityClient()
 		database.DB = oldDB
 		database.Dialect = oldDialect
@@ -1484,7 +1535,7 @@ func TestRemoteProbeSecondChanceLowConcurrencyRetry(t *testing.T) {
 		ProbeFunc: func(_ context.Context, req probe.BatchProbeRequest, item probe.ProbeNodeInput) probe.ProbeNodeResult {
 			mu.Lock()
 			attemptsByNode[item.NodeID]++
-			if req.Concurrency > 4 {
+			if req.Concurrency > 5 {
 				primaryConcSeen = append(primaryConcSeen, req.Concurrency)
 			} else {
 				retryConcSeen = append(retryConcSeen, req.Concurrency)
@@ -1498,7 +1549,7 @@ func TestRemoteProbeSecondChanceLowConcurrencyRetry(t *testing.T) {
 			}
 			mu.Unlock()
 
-			if req.Concurrency <= 4 {
+			if req.Concurrency <= 5 {
 				time.Sleep(5 * time.Millisecond)
 				mu.Lock()
 				retryInFlight--
@@ -1528,7 +1579,7 @@ func TestRemoteProbeSecondChanceLowConcurrencyRetry(t *testing.T) {
 					Error:       "context deadline exceeded",
 				}
 			case flakyIDs[item.NodeID]:
-				if req.Concurrency > 4 {
+				if req.Concurrency > 5 {
 					if item.NodeID == flakyErrID {
 						return probe.ProbeNodeResult{
 							NodeID:      item.NodeID,
@@ -1570,7 +1621,7 @@ func TestRemoteProbeSecondChanceLowConcurrencyRetry(t *testing.T) {
 		if r.URL.Path == "/api/v1/probe/batch" {
 			body, _ := io.ReadAll(r.Body)
 			_ = r.Body.Close()
-			if strings.Contains(string(body), `"concurrency":4`) {
+			if strings.Contains(string(body), `"concurrency":5`) {
 				mu.Lock()
 				retryHTTPBatches++
 				retryActiveBatches++
@@ -1607,7 +1658,7 @@ func TestRemoteProbeSecondChanceLowConcurrencyRetry(t *testing.T) {
 		ProbeURL:          srv.URL,
 		ProbeToken:        token,
 		Mode:              "tcp",
-		Timeout:           4 * time.Second, // retry timeout = min(max(4+2, 7), 15) = 7
+		Timeout:           4 * time.Second, // retry timeout = min(max(4, 4), 15) = 4
 		DetectCountry:     true,
 		DetectQuality:     true,
 		SkipTestedQuality: true,
@@ -1618,9 +1669,13 @@ func TestRemoteProbeSecondChanceLowConcurrencyRetry(t *testing.T) {
 	completed := fakeTM.completed
 	failed := fakeTM.failedCount
 	resData := fakeTM.lastResultData
+	totalUpdatesAtComplete := append([]int(nil), fakeTM.totalUpdatesAtComplete...)
 	fakeTM.mu.Unlock()
 	if completed != 1 || failed != 0 {
 		t.Fatalf("expected CompleteTask=1 failed=0, got completed=%d failed=%d", completed, failed)
+	}
+	if !slices.Equal(totalUpdatesAtComplete, []int{41, 24}) {
+		t.Fatalf("totalUpdatesAtComplete = %v, want [41 24]", totalUpdatesAtComplete)
 	}
 	if gotSucc, _ := resData["success"].(int32); gotSucc != 20 {
 		t.Fatalf("resultData[success] = %#v, want 20", resData["success"])
@@ -1648,16 +1703,17 @@ func TestRemoteProbeSecondChanceLowConcurrencyRetry(t *testing.T) {
 		mu.Unlock()
 		t.Fatalf("expected 17 retry probes (14 flaky + 3 dead, excluding permErr), got %d", len(retryConcSeen))
 	}
+	// 17 个待复测节点落入中批量区间 (13..36)：2 路流水线 × 每批并发 5 = 10（仍显著低于首轮 36）
 	for _, c := range retryConcSeen {
-		if c != 4 {
+		if c != 5 {
 			mu.Unlock()
-			t.Fatalf("retry concurrency = %d, want 4", c)
+			t.Fatalf("retry concurrency = %d, want 5", c)
 		}
 	}
 	for _, ts := range retryTimeoutSeen {
-		if ts != 7 {
+		if ts != 4 {
 			mu.Unlock()
-			t.Fatalf("retry timeoutSeconds = %d, want 7", ts)
+			t.Fatalf("retry timeoutSeconds = %d, want 4", ts)
 		}
 	}
 	for _, sz := range retryBatchSizes {
@@ -1666,8 +1722,8 @@ func TestRemoteProbeSecondChanceLowConcurrencyRetry(t *testing.T) {
 			t.Fatalf("retry batch size = %d, want <= 12", sz)
 		}
 	}
-	// 2 skipQuality (1 批) + 15 needQuality (12 + 3 = 2 批) = 3 个串行重试批次
-	if retryHTTPBatches != 3 || retryMaxBatches != 1 || retryMaxInFlight > 4 {
+	// 2 skipQuality (1 批) + 15 needQuality (12 + 3 = 2 批) = 3 个重试批次，最多 2 路流水线并发、总在途 <= 10
+	if retryHTTPBatches != 3 || retryMaxBatches > 2 || retryMaxInFlight > 10 {
 		mu.Unlock()
 		t.Fatalf("unexpected retry execution shape: batches=%d maxConcurrentBatches=%d maxInFlight=%d", retryHTTPBatches, retryMaxBatches, retryMaxInFlight)
 	}
@@ -2083,4 +2139,614 @@ func TestBuildRemoteBatchRequestNormalizesLinkAndDialerLinkWithoutMutatingDB(t *
 	if dbDialer.Link != origDialerLink {
 		t.Fatalf("DB dialer Link mutated: %q", dbDialer.Link)
 	}
+}
+
+func TestResolveRemoteRetrySchedule(t *testing.T) {
+	tests := []struct {
+		name            string
+		totalCandidates int
+		speedTestMode   string
+		primaryReqConc  int
+		wantWorkers     int
+		wantBatchSize   int
+		wantPerBatch    int
+	}{
+		{
+			name:            "tcp small batch (1 candidate)",
+			totalCandidates: 1,
+			speedTestMode:   "tcp",
+			primaryReqConc:  36,
+			wantWorkers:     1,
+			wantBatchSize:   12,
+			wantPerBatch:    4,
+		},
+		{
+			name:            "tcp small batch boundary (12 candidates)",
+			totalCandidates: 12,
+			speedTestMode:   "tcp",
+			primaryReqConc:  36,
+			wantWorkers:     1,
+			wantBatchSize:   12,
+			wantPerBatch:    4,
+		},
+		{
+			name:            "tcp medium batch lower bound (13 candidates)",
+			totalCandidates: 13,
+			speedTestMode:   "tcp",
+			primaryReqConc:  36,
+			wantWorkers:     2,
+			wantBatchSize:   12,
+			wantPerBatch:    5,
+		},
+		{
+			name:            "tcp medium batch upper bound (36 candidates)",
+			totalCandidates: 36,
+			speedTestMode:   "tcp",
+			primaryReqConc:  36,
+			wantWorkers:     2,
+			wantBatchSize:   12,
+			wantPerBatch:    5,
+		},
+		{
+			name:            "tcp large batch (37 candidates)",
+			totalCandidates: 37,
+			speedTestMode:   "tcp",
+			primaryReqConc:  36,
+			wantWorkers:     2,
+			wantBatchSize:   16,
+			wantPerBatch:    8,
+		},
+		{
+			name:            "tcp large batch (72 candidates)",
+			totalCandidates: 72,
+			speedTestMode:   "tcp",
+			primaryReqConc:  36,
+			wantWorkers:     2,
+			wantBatchSize:   16,
+			wantPerBatch:    8,
+		},
+		{
+			name:            "tcp small explicit primary concurrency caps large retry",
+			totalCandidates: 50,
+			speedTestMode:   "tcp",
+			primaryReqConc:  6,
+			wantWorkers:     2,
+			wantBatchSize:   16,
+			wantPerBatch:    3,
+		},
+		{
+			name:            "tcp tiny explicit primary concurrency floors capped total at 4",
+			totalCandidates: 20,
+			speedTestMode:   "tcp",
+			primaryReqConc:  2,
+			wantWorkers:     2,
+			wantBatchSize:   12,
+			wantPerBatch:    2,
+		},
+		{
+			name:            "mihomo bandwidth mode stays single worker concurrency 1",
+			totalCandidates: 60,
+			speedTestMode:   "mihomo",
+			primaryReqConc:  8,
+			wantWorkers:     1,
+			wantBatchSize:   12,
+			wantPerBatch:    1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotWorkers, gotBatchSize, gotPerBatch := resolveRemoteRetrySchedule(tc.totalCandidates, tc.speedTestMode, tc.primaryReqConc)
+			if gotWorkers != tc.wantWorkers || gotBatchSize != tc.wantBatchSize || gotPerBatch != tc.wantPerBatch {
+				t.Fatalf("resolveRemoteRetrySchedule(%d, %q, %d) = (%d, %d, %d), want (%d, %d, %d)",
+					tc.totalCandidates, tc.speedTestMode, tc.primaryReqConc,
+					gotWorkers, gotBatchSize, gotPerBatch,
+					tc.wantWorkers, tc.wantBatchSize, tc.wantPerBatch)
+			}
+		})
+	}
+}
+
+func TestRemoteProbeLargeRetryAllNodesRetriedAndLiveProgress(t *testing.T) {
+	t.Run("large shared-host batch retries 100% of failed nodes with 2x8 schedule and live progress", func(t *testing.T) {
+		fakeTM, tagCount := setupRemoteSpeedTestEnv(t)
+
+		const (
+			healthyCount = 4
+			rescueCount  = 15
+			deadCount    = 35
+			totalNodes   = healthyCount + rescueCount + deadCount
+			failedCount  = rescueCount + deadCount // 50 (>36 large tier)
+		)
+
+		var (
+			allNodes   []models.Node
+			healthyIDs = map[int]bool{}
+			rescueIDs  = map[int]bool{}
+			deadIDs    = map[int]bool{}
+		)
+		const sharedHost = "shared-relay.example.com"
+		for i := 0; i < totalNodes; i++ {
+			n := models.Node{
+				Name:        fmt.Sprintf("shared-node-%02d", i+1),
+				LinkHost:    sharedHost,
+				Link:        fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@%s:%d", sharedHost, 20000+i),
+				LinkHash:    fmt.Sprintf("hash-large-retry-%02d", i+1),
+				DelayStatus: constants.StatusUntested,
+			}
+			if err := n.Add(); err != nil {
+				t.Fatalf("add node %d: %v", i, err)
+			}
+			allNodes = append(allNodes, n)
+			switch {
+			case i < healthyCount:
+				healthyIDs[n.ID] = true
+			case i < healthyCount+rescueCount:
+				rescueIDs[n.ID] = true
+			default:
+				deadIDs[n.ID] = true
+			}
+		}
+
+		buf := make([]byte, 12)
+		_, _ = rand.Read(buf)
+		token := hex.EncodeToString(buf)
+
+		var (
+			mu                 sync.Mutex
+			attemptsByNode     = map[int]int{}
+			retryConcSeen      []int
+			retryTimeoutSeen   []int
+			retryBatchSizes    []int
+			retryHTTPBatches   int
+			retryActiveBatches int
+			retryMaxBatches    int
+		)
+
+		runner, err := probe.NewRunner(probe.ServerConfig{
+			Token:          token,
+			Region:         "CN-Large-Retry",
+			MaxConcurrency: 64,
+			ProbeFunc: func(_ context.Context, req probe.BatchProbeRequest, item probe.ProbeNodeInput) probe.ProbeNodeResult {
+				mu.Lock()
+				attemptsByNode[item.NodeID]++
+				attempt := attemptsByNode[item.NodeID]
+				if attempt == 2 {
+					retryConcSeen = append(retryConcSeen, req.Concurrency)
+					retryTimeoutSeen = append(retryTimeoutSeen, req.TimeoutSeconds)
+					retryBatchSizes = append(retryBatchSizes, len(req.Nodes))
+				}
+				mu.Unlock()
+
+				if attempt == 2 {
+					time.Sleep(5 * time.Millisecond)
+				}
+
+				switch {
+				case healthyIDs[item.NodeID]:
+					return probe.ProbeNodeResult{NodeID: item.NodeID, DelayStatus: constants.StatusSuccess, DelayMs: 35}
+				case rescueIDs[item.NodeID] && attempt >= 2:
+					return probe.ProbeNodeResult{NodeID: item.NodeID, DelayStatus: constants.StatusSuccess, DelayMs: 62}
+				default:
+					return probe.ProbeNodeResult{NodeID: item.NodeID, DelayStatus: constants.StatusTimeout, DelayMs: -1}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		baseHandler := runner.Handler()
+		wrappedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/probe/batch" {
+				body, _ := io.ReadAll(r.Body)
+				_ = r.Body.Close()
+				if strings.Contains(string(body), `"concurrency":8`) {
+					mu.Lock()
+					retryHTTPBatches++
+					retryActiveBatches++
+					if retryActiveBatches > retryMaxBatches {
+						retryMaxBatches = retryActiveBatches
+					}
+					mu.Unlock()
+					defer func() {
+						mu.Lock()
+						retryActiveBatches--
+						mu.Unlock()
+					}()
+				}
+				r.Body = io.NopCloser(strings.NewReader(string(body)))
+			}
+			baseHandler.ServeHTTP(w, r)
+		})
+
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		srv := httptest.NewUnstartedServer(wrappedHandler)
+		srv.Listener = ln
+		srv.Start()
+		t.Cleanup(srv.Close)
+
+		RunSpeedTestWithConfig(allNodes, models.TaskTriggerManual, "大批量共享入口复测", &SpeedTestConfig{
+			ExecutorType: models.NodeCheckExecutorRemote,
+			ProbeURL:     srv.URL,
+			ProbeToken:   token,
+			Mode:         "tcp",
+			Timeout:      5 * time.Second,
+		})
+
+		mu.Lock()
+		for _, n := range allNodes {
+			wantAttempts := 2
+			if healthyIDs[n.ID] {
+				wantAttempts = 1
+			}
+			if attemptsByNode[n.ID] != wantAttempts {
+				mu.Unlock()
+				t.Fatalf("node %d (%s) attempts = %d, want %d (must never skip any failed node)", n.ID, n.Name, attemptsByNode[n.ID], wantAttempts)
+			}
+		}
+		if len(retryConcSeen) != failedCount {
+			mu.Unlock()
+			t.Fatalf("retry probe count = %d, want %d", len(retryConcSeen), failedCount)
+		}
+		for _, c := range retryConcSeen {
+			if c != 8 {
+				mu.Unlock()
+				t.Fatalf("large retry concurrency = %d, want 8", c)
+			}
+		}
+		for _, ts := range retryTimeoutSeen {
+			if ts != 5 {
+				mu.Unlock()
+				t.Fatalf("large retry timeout = %d, want 5", ts)
+			}
+		}
+		for _, sz := range retryBatchSizes {
+			if sz > 16 {
+				mu.Unlock()
+				t.Fatalf("large retry batch size = %d, want <= 16", sz)
+			}
+		}
+		// 50 个异常节点按 batchSize=16 分为 16+16+16+2 = 4 批，2 路流水线并发
+		if retryHTTPBatches != 4 || retryMaxBatches > 2 {
+			mu.Unlock()
+			t.Fatalf("large retry batches=%d maxConcurrentBatches=%d, want batches=4 maxConcurrent<=2", retryHTTPBatches, retryMaxBatches)
+		}
+		mu.Unlock()
+
+		fakeTM.mu.Lock()
+		completed := fakeTM.completed
+		totalUpdatesAtComplete := append([]int(nil), fakeTM.totalUpdatesAtComplete...)
+		totalDetails := append([]fakeTotalUpdate(nil), fakeTM.totalUpdateDetails...)
+		overflows := append([]string(nil), fakeTM.totalOverflowErrors...)
+		events := append([]fakeProgressEvent(nil), fakeTM.progressEvents...)
+		fakeTM.mu.Unlock()
+
+		if completed != 1 {
+			t.Fatalf("expected CompleteTask=1, got %d", completed)
+		}
+		if len(overflows) > 0 {
+			t.Fatalf("UpdateTotal progress overflow detected: %v", overflows)
+		}
+		if !slices.Equal(totalUpdatesAtComplete, []int{totalNodes + failedCount, totalNodes}) {
+			t.Fatalf("totalUpdatesAtComplete = %v, want [%d %d]", totalUpdatesAtComplete, totalNodes+failedCount, totalNodes)
+		}
+		if len(totalDetails) != 2 || totalDetails[0].currentProgress > totalDetails[0].total || totalDetails[1].currentProgress != totalNodes || totalDetails[1].total != totalNodes {
+			t.Fatalf("unexpected totalUpdateDetails: %+v", totalDetails)
+		}
+
+		primaryCount := 0
+		retryEvents := make([]fakeProgressEvent, 0, failedCount+2)
+		for _, ev := range events {
+			phase, _ := ev.result["phase"].(string)
+			mode, _ := ev.result["mode"].(string)
+			if phase == "remote_probe" {
+				primaryCount++
+				if mode != "tcp" {
+					t.Fatalf("primary progress mode = %q, want tcp", mode)
+				}
+			} else if phase == "remote_probe_retry" {
+				if mode != "tcp" {
+					t.Fatalf("retry progress mode = %q, want tcp", mode)
+				}
+				retryEvents = append(retryEvents, ev)
+			}
+		}
+		if primaryCount != totalNodes {
+			t.Fatalf("primary progress events = %d, want %d", primaryCount, totalNodes)
+		}
+		if len(retryEvents) != failedCount+2 {
+			t.Fatalf("retry progress events = %d, want %d (0/M through M/M + final reset)", len(retryEvents), failedCount+2)
+		}
+		for i := 0; i <= failedCount; i++ {
+			ev := retryEvents[i]
+			if ev.progress != totalNodes+i {
+				t.Fatalf("retry event %d progress = %d, want %d", i, ev.progress, totalNodes+i)
+			}
+			if rc, _ := ev.result["retryCurrent"].(int); rc != i {
+				t.Fatalf("retry event %d retryCurrent = %#v, want %d", i, ev.result["retryCurrent"], i)
+			}
+			if rt, _ := ev.result["retryTotal"].(int); rt != failedCount {
+				t.Fatalf("retry event %d retryTotal = %#v, want %d", i, ev.result["retryTotal"], failedCount)
+			}
+		}
+		finalReset := retryEvents[failedCount+1]
+		if finalReset.progress != totalNodes || finalReset.currentItem != fmt.Sprintf("二次复核完成 (%d/%d)", failedCount, failedCount) {
+			t.Fatalf("unexpected final retry reset event: %+v", finalReset)
+		}
+
+		for _, orig := range allNodes {
+			var got models.Node
+			got.ID = orig.ID
+			if err := got.GetByID(); err != nil {
+				t.Fatalf("GetByID(%d): %v", orig.ID, err)
+			}
+			if deadIDs[orig.ID] {
+				if got.DelayStatus != constants.StatusTimeout {
+					t.Fatalf("dead node %d status = %s, want timeout", orig.ID, got.DelayStatus)
+				}
+			} else if got.DelayStatus != constants.StatusSuccess {
+				t.Fatalf("healthy/rescued node %d status = %s, want success", orig.ID, got.DelayStatus)
+			}
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for atomic.LoadInt32(tagCount) == 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if atomic.LoadInt32(tagCount) != 1 {
+			t.Fatalf("expected auto-tag triggered once, got %d", atomic.LoadInt32(tagCount))
+		}
+	})
+
+	t.Run("zero-rescued retry still emits 0/M..M/M live progress and restores total before complete", func(t *testing.T) {
+		fakeTM, tagCount := setupRemoteSpeedTestEnv(t)
+
+		const totalNodes = 10
+		nodes := make([]models.Node, 0, totalNodes)
+		for i := 0; i < totalNodes; i++ {
+			n := models.Node{
+				Name:        fmt.Sprintf("all-dead-%02d", i+1),
+				LinkHost:    "dead-relay.example.com",
+				Link:        fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@dead-relay.example.com:%d", 21000+i),
+				LinkHash:    fmt.Sprintf("hash-zero-rescue-%02d", i+1),
+				DelayStatus: constants.StatusUntested,
+			}
+			if err := n.Add(); err != nil {
+				t.Fatalf("add node %d: %v", i, err)
+			}
+			nodes = append(nodes, n)
+		}
+
+		buf := make([]byte, 12)
+		_, _ = rand.Read(buf)
+		token := hex.EncodeToString(buf)
+
+		var retryConc []int
+		var concMu sync.Mutex
+		runner, err := probe.NewRunner(probe.ServerConfig{
+			Token:  token,
+			Region: "CN-AllDead",
+			ProbeFunc: func(_ context.Context, req probe.BatchProbeRequest, item probe.ProbeNodeInput) probe.ProbeNodeResult {
+				if req.Concurrency <= 4 {
+					concMu.Lock()
+					retryConc = append(retryConc, req.Concurrency)
+					concMu.Unlock()
+				}
+				return probe.ProbeNodeResult{
+					NodeID:      item.NodeID,
+					DelayStatus: constants.StatusTimeout,
+					DelayMs:     -1,
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		srv := httptest.NewUnstartedServer(runner.Handler())
+		srv.Listener = ln
+		srv.Start()
+		t.Cleanup(srv.Close)
+
+		RunSpeedTestWithConfig(nodes, models.TaskTriggerManual, "全超时复测进度透明", &SpeedTestConfig{
+			ExecutorType: models.NodeCheckExecutorRemote,
+			ProbeURL:     srv.URL,
+			ProbeToken:   token,
+			Mode:         "tcp",
+			Timeout:      5 * time.Second,
+		})
+
+		concMu.Lock()
+		if len(retryConc) != totalNodes {
+			concMu.Unlock()
+			t.Fatalf("expected all %d dead nodes retried, got %d", totalNodes, len(retryConc))
+		}
+		for _, c := range retryConc {
+			if c != 4 {
+				concMu.Unlock()
+				t.Fatalf("small retry concurrency = %d, want 4", c)
+			}
+		}
+		concMu.Unlock()
+
+		fakeTM.mu.Lock()
+		completed := fakeTM.completed
+		totalUpdatesAtComplete := append([]int(nil), fakeTM.totalUpdatesAtComplete...)
+		totalDetails := append([]fakeTotalUpdate(nil), fakeTM.totalUpdateDetails...)
+		overflows := append([]string(nil), fakeTM.totalOverflowErrors...)
+		events := append([]fakeProgressEvent(nil), fakeTM.progressEvents...)
+		fakeTM.mu.Unlock()
+
+		if completed != 1 {
+			t.Fatalf("expected CompleteTask=1, got %d", completed)
+		}
+		if len(overflows) > 0 {
+			t.Fatalf("UpdateTotal progress overflow detected: %v", overflows)
+		}
+		if !slices.Equal(totalUpdatesAtComplete, []int{20, 10}) {
+			t.Fatalf("totalUpdatesAtComplete = %v, want [20 10]", totalUpdatesAtComplete)
+		}
+		if len(totalDetails) != 2 || totalDetails[0].currentProgress > totalDetails[0].total || totalDetails[1].currentProgress != totalNodes || totalDetails[1].total != totalNodes {
+			t.Fatalf("unexpected totalUpdateDetails: %+v", totalDetails)
+		}
+
+		retryEvents := make([]fakeProgressEvent, 0, totalNodes+2)
+		for _, ev := range events {
+			if phase, _ := ev.result["phase"].(string); phase == "remote_probe_retry" {
+				retryEvents = append(retryEvents, ev)
+			}
+		}
+		if len(retryEvents) != totalNodes+2 {
+			t.Fatalf("expected %d live retry events (0/M..M/M + final reset) even when 0 nodes rescued, got %d", totalNodes+2, len(retryEvents))
+		}
+		for i := 0; i <= totalNodes; i++ {
+			ev := retryEvents[i]
+			wantStatus := "failed"
+			if i == 0 {
+				wantStatus = "progress"
+			}
+			if gotStatus, _ := ev.result["status"].(string); gotStatus != wantStatus {
+				t.Fatalf("retry event %d status = %q, want %q", i, gotStatus, wantStatus)
+			}
+			if ev.progress != totalNodes+i {
+				t.Fatalf("retry event %d progress = %d, want %d", i, ev.progress, totalNodes+i)
+			}
+			wantPrefix := fmt.Sprintf("二次复核 (%d/%d) · ", i, totalNodes)
+			if !strings.HasPrefix(ev.currentItem, wantPrefix) {
+				t.Fatalf("retry event %d currentItem = %q, want prefix %q", i, ev.currentItem, wantPrefix)
+			}
+		}
+		finalReset := retryEvents[totalNodes+1]
+		if finalReset.progress != totalNodes || finalReset.currentItem != fmt.Sprintf("二次复核完成 (%d/%d)", totalNodes, totalNodes) {
+			t.Fatalf("unexpected final retry reset event: %+v", finalReset)
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for atomic.LoadInt32(tagCount) == 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if atomic.LoadInt32(tagCount) != 1 {
+			t.Fatalf("expected auto-tag triggered once, got %d", atomic.LoadInt32(tagCount))
+		}
+	})
+
+	t.Run("mihomo mode propagates mode metadata and keeps single-worker retry", func(t *testing.T) {
+		fakeTM, tagCount := setupRemoteSpeedTestEnv(t)
+
+		nodes := make([]models.Node, 0, 2)
+		for i := 0; i < 2; i++ {
+			n := models.Node{
+				Name:        fmt.Sprintf("bw-node-%d", i+1),
+				Link:        fmt.Sprintf("ss://YWVzLTI1Ni1nY206cGFzcw@bw.example.com:%d", 22000+i),
+				LinkHash:    fmt.Sprintf("hash-bw-retry-%d", i+1),
+				DelayStatus: constants.StatusUntested,
+			}
+			if err := n.Add(); err != nil {
+				t.Fatalf("add node %d: %v", i, err)
+			}
+			nodes = append(nodes, n)
+		}
+
+		buf := make([]byte, 12)
+		_, _ = rand.Read(buf)
+		token := hex.EncodeToString(buf)
+
+		var (
+			mu        sync.Mutex
+			attempts  = map[int]int{}
+			retryConc []int
+		)
+		runner, err := probe.NewRunner(probe.ServerConfig{
+			Token:  token,
+			Region: "CN-Mihomo",
+			ProbeFunc: func(_ context.Context, req probe.BatchProbeRequest, item probe.ProbeNodeInput) probe.ProbeNodeResult {
+				mu.Lock()
+				attempts[item.NodeID]++
+				att := attempts[item.NodeID]
+				if att == 2 {
+					retryConc = append(retryConc, req.Concurrency)
+				}
+				mu.Unlock()
+				if att == 1 {
+					return probe.ProbeNodeResult{
+						NodeID:      item.NodeID,
+						DelayStatus: constants.StatusTimeout,
+						DelayMs:     -1,
+						SpeedStatus: constants.StatusError,
+					}
+				}
+				return probe.ProbeNodeResult{
+					NodeID:      item.NodeID,
+					DelayStatus: constants.StatusSuccess,
+					DelayMs:     45,
+					SpeedStatus: constants.StatusSuccess,
+					SpeedMBps:   12.5,
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		srv := httptest.NewUnstartedServer(runner.Handler())
+		srv.Listener = ln
+		srv.Start()
+		t.Cleanup(srv.Close)
+
+		RunSpeedTestWithConfig(nodes, models.TaskTriggerManual, "带宽模式复测", &SpeedTestConfig{
+			ExecutorType:     models.NodeCheckExecutorRemote,
+			ProbeURL:         srv.URL,
+			ProbeToken:       token,
+			Mode:             "mihomo",
+			SpeedConcurrency: 4,
+			Timeout:          5 * time.Second,
+		})
+
+		mu.Lock()
+		if len(retryConc) != 2 || retryConc[0] != 1 || retryConc[1] != 1 {
+			mu.Unlock()
+			t.Fatalf("mihomo retry concurrency = %v, want [1 1]", retryConc)
+		}
+		mu.Unlock()
+
+		fakeTM.mu.Lock()
+		events := append([]fakeProgressEvent(nil), fakeTM.progressEvents...)
+		fakeTM.mu.Unlock()
+
+		seenPrimaryMihomo := 0
+		seenRetryMihomo := 0
+		for _, ev := range events {
+			phase, _ := ev.result["phase"].(string)
+			mode, _ := ev.result["mode"].(string)
+			if phase == "remote_probe" && mode == "mihomo" {
+				seenPrimaryMihomo++
+			}
+			if phase == "remote_probe_retry" && mode == "mihomo" {
+				seenRetryMihomo++
+			}
+		}
+		if seenPrimaryMihomo != 2 || seenRetryMihomo != 4 {
+			t.Fatalf("mihomo mode events: primary=%d (want 2), retry=%d (want 4)", seenPrimaryMihomo, seenRetryMihomo)
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for atomic.LoadInt32(tagCount) == 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if atomic.LoadInt32(tagCount) != 1 {
+			t.Fatalf("expected auto-tag triggered once, got %d", atomic.LoadInt32(tagCount))
+		}
+	})
 }

@@ -4515,7 +4515,8 @@
     },
     "phase": {
       "latency": "Latency",
-      "speed": "Speed"
+      "speed": "Speed",
+      "retry": "Retry Check"
     },
     "time": {
       "seconds": "{{count}}s",

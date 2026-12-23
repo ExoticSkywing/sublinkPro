@@ -127,8 +127,8 @@ const savePosition = (position) => {
 const FabTaskItem = ({ task, currentTime, theme, tokens }) => {
   const { t } = useTranslation();
   const progress = useMemo(() => {
-    if (!task.total || task.total === 0) return 0;
-    return Math.round((task.current / task.total) * 100);
+    if (!task.total || task.total <= 0) return 0;
+    return Math.min(100, Math.max(0, Math.round((task.current / task.total) * 100)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task.current, task.total]);
 
@@ -437,10 +437,10 @@ const TaskProgressFab = () => {
   const overallProgress = useMemo(() => {
     if (taskList.length === 0) return 0;
     const totalProgress = taskList.reduce((sum, task) => {
-      if (!task.total || task.total === 0) return sum;
-      return sum + (task.current / task.total) * 100;
+      if (!task.total || task.total <= 0) return sum;
+      return sum + Math.min(100, Math.max(0, (task.current / task.total) * 100));
     }, 0);
-    return Math.round(totalProgress / taskList.length);
+    return Math.min(100, Math.max(0, Math.round(totalProgress / taskList.length)));
   }, [taskList]);
 
   // Check if any task is still running

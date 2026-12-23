@@ -4513,7 +4513,8 @@
     },
     "phase": {
       "latency": "延迟",
-      "speed": "速度"
+      "speed": "速度",
+      "retry": "二次复核"
     },
     "time": {
       "seconds": "{{count}}秒",

@@ -113,8 +113,10 @@ export function TaskProgressProvider({ children }) {
       newTasks.set(taskId, {
         ...existing,
         ...taskData,
-        // Preserve existing startTime unless new one is provided
+        // Preserve existing startTime, result, and traffic when incoming payload omits them or sends null
         startTime: taskData.startTime || existing.startTime,
+        result: taskData.result ?? existing.result,
+        traffic: taskData.traffic ?? existing.traffic,
         lastUpdate: Date.now()
       });
       return newTasks;

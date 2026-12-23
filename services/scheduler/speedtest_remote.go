@@ -24,9 +24,15 @@ const (
 	defaultRemoteMaxAutoConcurrency = 36
 	// defaultRemoteFallbackConcurrency 探针未上报 MaxConcurrency 时的默认总并发数
 	defaultRemoteFallbackConcurrency = 24
-	// remoteRetryBatchSize 二次低并发复测单批最大节点数
+	// remoteRetryBatchSize 二次低并发复测默认单批最大节点数（<=36 节点 / mihomo 模式）
 	remoteRetryBatchSize = 12
-	// remoteRetryConcurrency 二次低并发复测并发度
+	// remoteRetryLargeBatchSize 大批量二次复测（>36 节点）单批最大节点数
+	remoteRetryLargeBatchSize = 16
+	// remoteRetrySmallThreshold 小批量串行复测上限（<=12 维持 1x4 极低并发）
+	remoteRetrySmallThreshold = 12
+	// remoteRetryMediumThreshold 中批量复测上限（13..36 使用 2x5）
+	remoteRetryMediumThreshold = 36
+	// remoteRetryConcurrency 小批量二次低并发复测并发度
 	remoteRetryConcurrency = 4
 )
 
@@ -797,6 +803,7 @@ func executeRemoteSpeedTestStage(
 					_ = tm.UpdateProgress(taskID, currentCompleted, displayItem, map[string]any{
 						"status":  statusStr,
 						"phase":   "remote_probe",
+						"mode":    speedTestMode,
 						"latency": converted.result.DelayTime,
 						"speed":   converted.result.Speed,
 					})
@@ -834,6 +841,7 @@ func executeRemoteSpeedTestStage(
 			speedTestMode,
 			preserveSpeed,
 			timeoutSec,
+			reqConc,
 			unlockProviders,
 			totalNodes,
 			speedTestResults,
@@ -849,6 +857,35 @@ func executeRemoteSpeedTestStage(
 	return false
 }
 
+// resolveRemoteRetrySchedule 根据待复核异常节点规模、测速模式与首轮并发度计算温和的自适应复测并发计划。
+// 遵循不越界原则：100% 异常节点均会执行真实二次探测，同时控制总并发显著低于首轮并发以避免触发共享入口限流。
+func resolveRemoteRetrySchedule(totalCandidates int, speedTestMode string, primaryReqConc int) (pipelineWorkers, batchSize, perBatchConc int) {
+	if speedTestMode == "mihomo" {
+		return 1, remoteRetryBatchSize, 1
+	}
+
+	switch {
+	case totalCandidates <= remoteRetrySmallThreshold:
+		pipelineWorkers = 1
+		batchSize = remoteRetryBatchSize
+		perBatchConc = remoteRetryConcurrency
+	case totalCandidates <= remoteRetryMediumThreshold:
+		pipelineWorkers = 2
+		batchSize = remoteRetryBatchSize
+		perBatchConc = 5
+	default:
+		pipelineWorkers = 2
+		batchSize = remoteRetryLargeBatchSize
+		perBatchConc = 8
+	}
+
+	if primaryReqConc > 0 && primaryReqConc < pipelineWorkers*perBatchConc {
+		cappedTotal := max(primaryReqConc, remoteRetryConcurrency)
+		perBatchConc = max((cappedTotal+pipelineWorkers-1)/pipelineWorkers, 1)
+	}
+	return pipelineWorkers, batchSize, perBatchConc
+}
+
 func runRemoteRetryStage(
 	ctx context.Context,
 	taskID string,
@@ -860,6 +897,7 @@ func runRemoteRetryStage(
 	speedTestMode string,
 	preserveSpeed bool,
 	timeoutSec int,
+	primaryReqConc int,
 	unlockProviders []string,
 	totalNodes int,
 	speedTestResults *[]models.SpeedTestResult,
@@ -870,6 +908,57 @@ func runRemoteRetryStage(
 	cancelled *bool,
 	recordTraffic func(n models.Node, bytesDownloaded int64),
 ) {
+	candidateByNodeID := make(map[int]remoteRetryCandidate, len(retryCandidates))
+	var retrySkipNodes, retryNeedNodes []models.Node
+	for _, cand := range retryCandidates {
+		if _, exists := candidateByNodeID[cand.node.ID]; exists {
+			continue
+		}
+		candidateByNodeID[cand.node.ID] = cand
+		if cand.skipQuality {
+			retrySkipNodes = append(retrySkipNodes, cand.node)
+		} else {
+			retryNeedNodes = append(retryNeedNodes, cand.node)
+		}
+	}
+
+	totalCandidates := len(candidateByNodeID)
+	if totalCandidates == 0 {
+		return
+	}
+	if ctx.Err() != nil {
+		*cancelled = true
+		utils.Info("远端探测任务在二次复测前已取消 (已完成: %d/%d)", *completedCount, totalNodes)
+		return
+	}
+
+	var (
+		retryMu      sync.Mutex
+		retryAborted bool
+		rescuedCount int
+		retriedDone  int
+	)
+
+	if tm != nil && taskID != "" {
+		_ = tm.UpdateTotal(taskID, totalNodes+totalCandidates)
+		defer func() {
+			if !*cancelled && ctx.Err() == nil {
+				retryMu.Lock()
+				done := retriedDone
+				retryMu.Unlock()
+				restoredProgress := min(int(*completedCount), totalNodes)
+				_ = tm.UpdateProgress(taskID, restoredProgress, fmt.Sprintf("二次复核完成 (%d/%d)", done, totalCandidates), map[string]any{
+					"status":       "progress",
+					"phase":        "remote_probe_retry",
+					"mode":         speedTestMode,
+					"retryCurrent": done,
+					"retryTotal":   totalCandidates,
+				})
+				_ = tm.UpdateTotal(taskID, totalNodes)
+			}
+		}()
+	}
+
 	cooldown := remoteRetryCooldown
 	if cooldown > 0 {
 		timer := time.NewTimer(cooldown)
@@ -887,97 +976,147 @@ func runRemoteRetryStage(
 		return
 	}
 
-	candidateByNodeID := make(map[int]remoteRetryCandidate, len(retryCandidates))
-	var retrySkipNodes, retryNeedNodes []models.Node
-	for _, cand := range retryCandidates {
-		if _, exists := candidateByNodeID[cand.node.ID]; exists {
-			continue
-		}
-		candidateByNodeID[cand.node.ID] = cand
-		if cand.skipQuality {
-			retrySkipNodes = append(retrySkipNodes, cand.node)
-		} else {
-			retryNeedNodes = append(retryNeedNodes, cand.node)
-		}
-	}
-
 	retrySkipNodes = interleaveNodesByEntryHost(retrySkipNodes)
 	retryNeedNodes = interleaveNodesByEntryHost(retryNeedNodes)
 
-	retryChunks := make([]remoteBatchJob, 0, (len(retrySkipNodes)+remoteRetryBatchSize-1)/remoteRetryBatchSize+(len(retryNeedNodes)+remoteRetryBatchSize-1)/remoteRetryBatchSize)
-	retryChunks = appendRemoteBatchJobs(retryChunks, retrySkipNodes, true, remoteRetryBatchSize)
-	retryChunks = appendRemoteBatchJobs(retryChunks, retryNeedNodes, false, remoteRetryBatchSize)
+	pipelineWorkers, retryBatchSize, retryPerBatchConc := resolveRemoteRetrySchedule(totalCandidates, speedTestMode, primaryReqConc)
+	retryChunks := make([]remoteBatchJob, 0, (len(retrySkipNodes)+retryBatchSize-1)/retryBatchSize+(len(retryNeedNodes)+retryBatchSize-1)/retryBatchSize)
+	retryChunks = appendRemoteBatchJobs(retryChunks, retrySkipNodes, true, retryBatchSize)
+	retryChunks = appendRemoteBatchJobs(retryChunks, retryNeedNodes, false, retryBatchSize)
+	if len(retryChunks) == 0 {
+		return
+	}
+	if pipelineWorkers > len(retryChunks) {
+		pipelineWorkers = len(retryChunks)
+	}
+	if pipelineWorkers < 1 {
+		pipelineWorkers = 1
+	}
 
-	retryTimeoutSec := min(max(timeoutSec+2, 7), 15)
-	rescuedCount := 0
-	rescuedIDs := make(map[int]bool, len(candidateByNodeID))
+	if tm != nil && ctx.Err() == nil {
+		firstCandidate := retryChunks[0].chunk[0]
+		firstCandidateDisplay := formatNodeDisplayItem(firstCandidate.Name, firstCandidate.Group, firstCandidate.Source)
+		_ = tm.UpdateProgress(taskID, int(*completedCount), fmt.Sprintf("二次复核 (0/%d) · %s", totalCandidates, firstCandidateDisplay), map[string]any{
+			"status":       "progress",
+			"phase":        "remote_probe_retry",
+			"mode":         speedTestMode,
+			"retryCurrent": 0,
+			"retryTotal":   totalCandidates,
+		})
+	}
 
+	retryTimeoutSec := min(max(timeoutSec, 4), 15)
+
+	retryCtx, retryCancel := context.WithCancel(ctx)
+	defer retryCancel()
+
+	retryJobsCh := make(chan remoteBatchJob, len(retryChunks))
 	for _, job := range retryChunks {
-		if ctx.Err() != nil {
-			*cancelled = true
-			utils.Info("远端探测任务在二次复测阶段已取消 (已完成: %d/%d)", *completedCount, totalNodes)
-			return
-		}
+		retryJobsCh <- job
+	}
+	close(retryJobsCh)
 
-		retryReq, _ := buildRemoteBatchRequest(
-			job.chunk,
-			job.skipQuality,
-			config,
-			speedTestMode,
-			retryTimeoutSec,
-			remoteRetryConcurrency,
-			unlockProviders,
-		)
-		retryResp, retryErr := probeClient.ProbeBatch(ctx, activeProbeURL, retryReq)
-		if retryErr != nil {
-			if ctx.Err() != nil {
-				*cancelled = true
-				utils.Info("远端探测任务在二次复测阶段已取消 (已完成: %d/%d)", *completedCount, totalNodes)
+	var (
+		processedIDs = make(map[int]bool, totalCandidates)
+		wg           sync.WaitGroup
+	)
+
+	workerFn := func() {
+		defer wg.Done()
+		for job := range retryJobsCh {
+			if retryCtx.Err() != nil {
 				return
 			}
-			utils.Warn("远端探针二次复测批次请求失败，保留首轮探测结果: %v", retryErr)
-			break
-		}
-		if retryResp == nil {
-			continue
-		}
 
-		nowStr := time.Now().Format("2006-01-02 15:04:05")
-		for _, itemRes := range retryResp.Results {
-			cand, ok := candidateByNodeID[itemRes.NodeID]
-			if !ok || rescuedIDs[itemRes.NodeID] {
+			retryReq, _ := buildRemoteBatchRequest(
+				job.chunk,
+				job.skipQuality,
+				config,
+				speedTestMode,
+				retryTimeoutSec,
+				retryPerBatchConc,
+				unlockProviders,
+			)
+			retryResp, retryErr := probeClient.ProbeBatch(retryCtx, activeProbeURL, retryReq)
+			if retryErr != nil {
+				if ctx.Err() != nil {
+					retryMu.Lock()
+					*cancelled = true
+					retryMu.Unlock()
+					retryCancel()
+					return
+				}
+				if retryCtx.Err() != nil {
+					return
+				}
+				retryMu.Lock()
+				if !retryAborted {
+					retryAborted = true
+					utils.Warn("远端探针二次复测批次请求失败，保留首轮探测结果: %v", retryErr)
+					retryCancel()
+				}
+				retryMu.Unlock()
+				return
+			}
+			if retryResp == nil {
 				continue
 			}
 
-			converted := convertRemoteProbeResult(cand.node, itemRes, speedTestMode, preserveSpeed, cand.skipQuality, config, nowStr, recordTraffic)
-			if !converted.isSuccess {
-				continue
-			}
+			nowStr := time.Now().Format("2006-01-02 15:04:05")
+			retryMu.Lock()
+			for _, itemRes := range retryResp.Results {
+				cand, ok := candidateByNodeID[itemRes.NodeID]
+				if !ok || processedIDs[itemRes.NodeID] {
+					continue
+				}
+				processedIDs[itemRes.NodeID] = true
+				retriedDone++
 
-			(*speedTestResults)[cand.resultIdx] = converted.result
-			*successCount++
-			*failCount--
-			if converted.countedQualitySkip && qualitySkippedCount != nil {
-				*qualitySkippedCount++
-			}
-			rescuedIDs[itemRes.NodeID] = true
-			rescuedCount++
+				converted := convertRemoteProbeResult(cand.node, itemRes, speedTestMode, preserveSpeed, cand.skipQuality, config, nowStr, recordTraffic)
+				itemStatus := "failed"
+				progressMeta := map[string]any{
+					"status":       itemStatus,
+					"phase":        "remote_probe_retry",
+					"mode":         speedTestMode,
+					"retryCurrent": retriedDone,
+					"retryTotal":   totalCandidates,
+				}
+				if converted.isSuccess {
+					(*speedTestResults)[cand.resultIdx] = converted.result
+					*successCount++
+					*failCount--
+					if converted.countedQualitySkip && qualitySkippedCount != nil {
+						*qualitySkippedCount++
+					}
+					rescuedCount++
+					progressMeta["status"] = "success"
+					progressMeta["latency"] = converted.result.DelayTime
+					progressMeta["speed"] = converted.result.Speed
+				}
 
-			if tm != nil {
-				displayItem := formatNodeDisplayItem(cand.node.Name, cand.node.Group, cand.node.Source)
-				_ = tm.UpdateProgress(taskID, int(*completedCount), displayItem, map[string]any{
-					"status":  "success",
-					"phase":   "remote_probe_retry",
-					"latency": converted.result.DelayTime,
-					"speed":   converted.result.Speed,
-				})
+				if tm != nil {
+					displayItem := formatNodeDisplayItem(cand.node.Name, cand.node.Group, cand.node.Source)
+					_ = tm.UpdateProgress(taskID, totalNodes+retriedDone, fmt.Sprintf("二次复核 (%d/%d) · %s", retriedDone, totalCandidates, displayItem), progressMeta)
+				}
 			}
+			retryMu.Unlock()
 		}
 	}
 
-	totalCandidates := len(candidateByNodeID)
-	utils.Info("[二次复测] 远端探针低并发复核 %d 个异常节点完成：成功捞回 %d 个，确认不可用 %d 个",
-		totalCandidates, rescuedCount, totalCandidates-rescuedCount)
+	wg.Add(pipelineWorkers)
+	for i := 0; i < pipelineWorkers; i++ {
+		go workerFn()
+	}
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		*cancelled = true
+		utils.Info("远端探测任务在二次复测阶段已取消 (已完成: %d/%d)", *completedCount, totalNodes)
+		return
+	}
+
+	utils.Info("[二次复测] 远端探针自适应复核 %d 个异常节点完成 (流水线=%d, 批大小=%d, 每批并发=%d, 超时=%ds)：成功捞回 %d 个，确认不可用 %d 个",
+		totalCandidates, pipelineWorkers, retryBatchSize, retryPerBatchConc, retryTimeoutSec, rescuedCount, totalCandidates-rescuedCount)
 }
 
 func triggerProbeFailSafe(taskID string, tm TaskManagerInterface, cause error) {
