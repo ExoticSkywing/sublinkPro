@@ -323,7 +323,10 @@ func DecodeVLESSURL(s string) (VLESS, error) {
 	if fingerprint == "" {
 		fingerprint = sanitizeCertificateFingerprint(u.Query().Get("hpkp"))
 	}
-	sni := u.Query().Get("sni")
+	sni := strings.TrimSpace(u.Query().Get("sni"))
+	if sni == "" {
+		sni = strings.TrimSpace(u.Query().Get("peer"))
+	}
 	ech := u.Query().Get("ech")
 	path := u.Query().Get("path")
 	host := u.Query().Get("host")

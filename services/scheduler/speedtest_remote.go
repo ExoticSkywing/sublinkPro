@@ -241,6 +241,79 @@ func appendRemoteBatchJobs(dst []remoteBatchJob, list []models.Node, skipQuality
 	return dst
 }
 
+// normalizeRemoteProbeLink 为仅携带 Shadowrocket peer= 参数而缺省 sni= 的 TLS 代理链接
+// 无损补齐查询参数 sni=，使未升级的远端探针二进制也能正确携带 TLS SNI，且绝不改写原链的
+// userinfo、password、host:port、其他查询参数或 #fragment。
+func normalizeRemoteProbeLink(rawLink string) string {
+	lower := strings.ToLower(rawLink)
+	supported := false
+	for _, prefix := range []string{
+		"trojan://",
+		"vless://",
+		"hy2://",
+		"hysteria2://",
+		"tuic://",
+		"anytls://",
+		"https://",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			supported = true
+			break
+		}
+	}
+	if !supported {
+		return rawLink
+	}
+
+	head := rawLink
+	fragment := ""
+	if hashIdx := strings.IndexByte(rawLink, '#'); hashIdx >= 0 {
+		head = rawLink[:hashIdx]
+		fragment = rawLink[hashIdx:]
+	}
+
+	qIdx := strings.IndexByte(head, '?')
+	if qIdx < 0 {
+		return rawLink
+	}
+	rawQuery := head[qIdx+1:]
+	if rawQuery == "" {
+		return rawLink
+	}
+
+	q, _ := url.ParseQuery(rawQuery)
+	if strings.TrimSpace(q.Get("sni")) != "" {
+		return rawLink
+	}
+	peer := strings.TrimSpace(q.Get("peer"))
+	if peer == "" {
+		return rawLink
+	}
+
+	escapedSNI := url.QueryEscape(peer)
+	if q.Has("sni") {
+		parts := strings.Split(rawQuery, "&")
+		replaced := false
+		for i, part := range parts {
+			rawKey, _, _ := strings.Cut(part, "=")
+			if key, err := url.QueryUnescape(rawKey); err == nil && key == "sni" {
+				parts[i] = "sni=" + escapedSNI
+				replaced = true
+				break
+			}
+		}
+		if replaced {
+			return head[:qIdx+1] + strings.Join(parts, "&") + fragment
+		}
+	}
+
+	sep := "&"
+	if strings.HasSuffix(rawQuery, "&") {
+		sep = ""
+	}
+	return head[:qIdx+1] + rawQuery + sep + "sni=" + escapedSNI + fragment
+}
+
 func buildRemoteBatchRequest(
 	chunk []models.Node,
 	skipQuality bool,
@@ -266,10 +339,10 @@ func buildRemoteBatchRequest(
 		inputs = append(inputs, probe.ProbeNodeInput{
 			NodeID:           n.ID,
 			Name:             n.Name,
-			Link:             n.Link,
+			Link:             normalizeRemoteProbeLink(n.Link),
 			ClashExtra:       n.ClashExtra,
 			DialerName:       dialerName,
-			DialerLink:       dialerLink,
+			DialerLink:       normalizeRemoteProbeLink(dialerLink),
 			DialerClashExtra: dialerExtra,
 		})
 		nodeByID[n.ID] = n

@@ -965,3 +965,32 @@ func TestVlessXHTTPExtraAcceptsOlderFieldNames(t *testing.T) {
 		t.Fatalf("xhttp-opts = %#v, want %#v", opts, want)
 	}
 }
+
+func TestVLESSPeerFallbackToSNI(t *testing.T) {
+	peerOnly := "vless://12345678-1234-1234-1234-123456789abc@relay.example.com:443?security=tls&type=tcp&peer=sni.example.com#VLESSPeer"
+	decoded, err := DecodeVLESSURL(peerOnly)
+	if err != nil {
+		t.Fatalf("DecodeVLESSURL peer-only failed: %v", err)
+	}
+	assertEqualString(t, "VLESSPeerFallbackSNI", "sni.example.com", decoded.Query.Sni)
+
+	proxy, err := LinkToProxy(Urls{Url: peerOnly}, OutputConfig{})
+	if err != nil {
+		t.Fatalf("LinkToProxy peer-only failed: %v", err)
+	}
+	assertEqualString(t, "VLESSProxyServername", "sni.example.com", proxy.Servername)
+
+	explicit := "vless://12345678-1234-1234-1234-123456789abc@relay.example.com:443?security=tls&type=tcp&sni=explicit.example.com&peer=fallback.example.com#VLESSExplicit"
+	decodedExplicit, err := DecodeVLESSURL(explicit)
+	if err != nil {
+		t.Fatalf("DecodeVLESSURL explicit failed: %v", err)
+	}
+	assertEqualString(t, "VLESSExplicitSNI", "explicit.example.com", decodedExplicit.Query.Sni)
+
+	blankSNI := "vless://12345678-1234-1234-1234-123456789abc@relay.example.com:443?security=tls&type=tcp&sni=%20&peer=sni.example.com#VLESSBlankSNI"
+	decodedBlank, err := DecodeVLESSURL(blankSNI)
+	if err != nil {
+		t.Fatalf("DecodeVLESSURL blank sni failed: %v", err)
+	}
+	assertEqualString(t, "VLESSBlankSNIFallback", "sni.example.com", decodedBlank.Query.Sni)
+}

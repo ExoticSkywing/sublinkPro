@@ -108,3 +108,32 @@ func TestTuicNameModification(t *testing.T) {
 
 	t.Logf("✓ TUIC 名称修改测试通过: %s -> %s", original.Name, final.Name)
 }
+
+func TestTuicPeerFallbackToSNI(t *testing.T) {
+	peerOnly := "tuic://12345678-1234-1234-1234-123456789abc:test-password@relay.example.com:443?peer=sni.example.com&allow_insecure=1#TUICPeer"
+	decoded, err := DecodeTuicURL(peerOnly)
+	if err != nil {
+		t.Fatalf("DecodeTuicURL peer-only failed: %v", err)
+	}
+	assertEqualString(t, "TuicPeerFallbackSNI", "sni.example.com", decoded.Sni)
+
+	proxy, err := LinkToProxy(Urls{Url: peerOnly}, OutputConfig{})
+	if err != nil {
+		t.Fatalf("LinkToProxy peer-only failed: %v", err)
+	}
+	assertEqualString(t, "TuicProxySni", "sni.example.com", proxy.Sni)
+
+	explicit := "tuic://12345678-1234-1234-1234-123456789abc:test-password@relay.example.com:443?sni=explicit.example.com&peer=fallback.example.com#TUICExplicit"
+	decodedExplicit, err := DecodeTuicURL(explicit)
+	if err != nil {
+		t.Fatalf("DecodeTuicURL explicit failed: %v", err)
+	}
+	assertEqualString(t, "TuicExplicitSNI", "explicit.example.com", decodedExplicit.Sni)
+
+	blankSNI := "tuic://12345678-1234-1234-1234-123456789abc:test-password@relay.example.com:443?sni=%20&peer=sni.example.com#TUICBlankSNI"
+	decodedBlank, err := DecodeTuicURL(blankSNI)
+	if err != nil {
+		t.Fatalf("DecodeTuicURL blank sni failed: %v", err)
+	}
+	assertEqualString(t, "TuicBlankSNIFallback", "sni.example.com", decodedBlank.Sni)
+}

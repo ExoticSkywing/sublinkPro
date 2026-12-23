@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -388,5 +389,50 @@ func TestIsHTTPLink(t *testing.T) {
 				t.Errorf("IsHTTPLink() = %v, want %v", result, tt.expected)
 			}
 		})
+	}
+}
+
+func TestHTTPPeerFallbackToSNI(t *testing.T) {
+	peerOnly := "https://user:pass@relay.example.com:8443?skip-cert-verify=true&peer=sni.example.com#HTTPSPeer"
+	decoded, err := DecodeHTTPURL(peerOnly)
+	if err != nil {
+		t.Fatalf("DecodeHTTPURL peer-only failed: %v", err)
+	}
+	if decoded.SNI != "sni.example.com" {
+		t.Fatalf("DecodeHTTPURL() SNI = %q, want %q", decoded.SNI, "sni.example.com")
+	}
+
+	proxy, err := LinkToProxy(Urls{Url: peerOnly}, OutputConfig{})
+	if err != nil {
+		t.Fatalf("LinkToProxy peer-only failed: %v", err)
+	}
+	if proxy.Sni != "sni.example.com" {
+		t.Fatalf("LinkToProxy() Sni = %q, want %q", proxy.Sni, "sni.example.com")
+	}
+
+	surgeLine, _, err := buildHTTPProxySurgeLine(peerOnly, OutputConfig{})
+	if err != nil {
+		t.Fatalf("buildHTTPProxySurgeLine peer-only failed: %v", err)
+	}
+	if !strings.Contains(surgeLine, ", sni=sni.example.com") {
+		t.Fatalf("Surge line missing sni fallback: %s", surgeLine)
+	}
+
+	explicit := "https://user:pass@relay.example.com:8443?sni=explicit.example.com&peer=fallback.example.com#HTTPSExplicit"
+	decodedExplicit, err := DecodeHTTPURL(explicit)
+	if err != nil {
+		t.Fatalf("DecodeHTTPURL explicit failed: %v", err)
+	}
+	if decodedExplicit.SNI != "explicit.example.com" {
+		t.Fatalf("DecodeHTTPURL() explicit SNI = %q, want %q", decodedExplicit.SNI, "explicit.example.com")
+	}
+
+	blankSNI := "https://user:pass@relay.example.com:8443?sni=%20&peer=sni.example.com#HTTPSBlankSNI"
+	decodedBlank, err := DecodeHTTPURL(blankSNI)
+	if err != nil {
+		t.Fatalf("DecodeHTTPURL blank sni failed: %v", err)
+	}
+	if decodedBlank.SNI != "sni.example.com" {
+		t.Fatalf("DecodeHTTPURL() blank sni fallback = %q, want %q", decodedBlank.SNI, "sni.example.com")
 	}
 }

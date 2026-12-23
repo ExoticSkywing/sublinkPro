@@ -85,7 +85,11 @@ func DecodeAnyTLSURL(s string) (AnyTLS, error) {
 		fmt.Println("AnyTLS SkipCertVerify conversion failed:", err)
 		return AnyTLS{}, err
 	}
-	anyTLS.SNI = u.Query().Get("sni")
+	sni := strings.TrimSpace(u.Query().Get("sni"))
+	if sni == "" {
+		sni = strings.TrimSpace(u.Query().Get("peer"))
+	}
+	anyTLS.SNI = sni
 	anyTLS.ALPN = splitVMessALPN(u.Query().Get("alpn"))
 	anyTLS.ClientFingerprint = u.Query().Get("fp")
 	anyTLS.Fingerprint = sanitizeCertificateFingerprint(u.Query().Get("fingerprint"))

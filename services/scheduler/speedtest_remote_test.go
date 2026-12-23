@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sublink/constants"
@@ -1900,5 +1901,186 @@ func TestRemoteProbeHealthDefaultsAndColdStartWakeup(t *testing.T) {
 	}
 	if atomic.LoadInt32(tagCount) != 1 {
 		t.Fatalf("expected auto-tag triggered once, got %d", atomic.LoadInt32(tagCount))
+	}
+}
+
+func TestNormalizeRemoteProbeLink(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    string
+		wantSNI string
+	}{
+		{
+			name:    "trojan peer only with special password and fragment",
+			input:   "trojan://p@ss+w%21rd:123@relay.example.com:10094?allowInsecure=1&peer=sni.example.com#Node%201%20[IEPL]/测试",
+			want:    "trojan://p@ss+w%21rd:123@relay.example.com:10094?allowInsecure=1&peer=sni.example.com&sni=sni.example.com#Node%201%20[IEPL]/测试",
+			wantSNI: "sni.example.com",
+		},
+		{
+			name:    "trojan uppercase scheme without fragment",
+			input:   "TROJAN://pw@relay.example.com:10094?peer=sni.example.com",
+			want:    "TROJAN://pw@relay.example.com:10094?peer=sni.example.com&sni=sni.example.com",
+			wantSNI: "sni.example.com",
+		},
+		{
+			name:    "trojan explicit sni preserved unchanged",
+			input:   "trojan://pw@relay.example.com:10094?allowInsecure=1&sni=explicit.example.com&peer=fallback.example.com#Node1",
+			want:    "trojan://pw@relay.example.com:10094?allowInsecure=1&sni=explicit.example.com&peer=fallback.example.com#Node1",
+			wantSNI: "explicit.example.com",
+		},
+		{
+			name:    "trojan empty sni replaced in place so url.Query().Get(sni) succeeds",
+			input:   "trojan://pw@relay.example.com:10094?sni=&allowInsecure=1&peer=sni.example.com#Node1",
+			want:    "trojan://pw@relay.example.com:10094?sni=sni.example.com&allowInsecure=1&peer=sni.example.com#Node1",
+			wantSNI: "sni.example.com",
+		},
+		{
+			name:    "trojan trailing ampersand avoids double separator",
+			input:   "trojan://pw@relay.example.com:10094?peer=sni.example.com&#Node1",
+			want:    "trojan://pw@relay.example.com:10094?peer=sni.example.com&sni=sni.example.com#Node1",
+			wantSNI: "sni.example.com",
+		},
+		{
+			name:    "vless peer only",
+			input:   "vless://12345678-1234-1234-1234-123456789abc@relay.example.com:443?security=tls&type=tcp&peer=sni.example.com#VLESS1",
+			want:    "vless://12345678-1234-1234-1234-123456789abc@relay.example.com:443?security=tls&type=tcp&peer=sni.example.com&sni=sni.example.com#VLESS1",
+			wantSNI: "sni.example.com",
+		},
+		{
+			name:    "hy2 peer only",
+			input:   "hy2://pw@relay.example.com:443?peer=sni.example.com&insecure=1#HY2",
+			want:    "hy2://pw@relay.example.com:443?peer=sni.example.com&insecure=1&sni=sni.example.com#HY2",
+			wantSNI: "sni.example.com",
+		},
+		{
+			name:    "hysteria2 peer only",
+			input:   "hysteria2://pw@relay.example.com:443/?peer=sni.example.com&insecure=1#HY2Full",
+			want:    "hysteria2://pw@relay.example.com:443/?peer=sni.example.com&insecure=1&sni=sni.example.com#HY2Full",
+			wantSNI: "sni.example.com",
+		},
+		{
+			name:    "tuic peer only",
+			input:   "tuic://12345678-1234-1234-1234-123456789abc:pw@relay.example.com:443?peer=sni.example.com#TUIC1",
+			want:    "tuic://12345678-1234-1234-1234-123456789abc:pw@relay.example.com:443?peer=sni.example.com&sni=sni.example.com#TUIC1",
+			wantSNI: "sni.example.com",
+		},
+		{
+			name:    "anytls peer only",
+			input:   "anytls://pw@relay.example.com:443?peer=sni.example.com#AnyTLS1",
+			want:    "anytls://pw@relay.example.com:443?peer=sni.example.com&sni=sni.example.com#AnyTLS1",
+			wantSNI: "sni.example.com",
+		},
+		{
+			name:    "https peer only",
+			input:   "https://user:pw@relay.example.com:8443?peer=sni.example.com#HTTPS1",
+			want:    "https://user:pw@relay.example.com:8443?peer=sni.example.com&sni=sni.example.com#HTTPS1",
+			wantSNI: "sni.example.com",
+		},
+		{
+			name:  "peer only inside fragment ignored",
+			input: "trojan://pw@relay.example.com:443#Node?peer=sni.example.com",
+			want:  "trojan://pw@relay.example.com:443#Node?peer=sni.example.com",
+		},
+		{
+			name:  "whitespace only peer unchanged",
+			input: "trojan://pw@relay.example.com:443?peer=%20%20#Node",
+			want:  "trojan://pw@relay.example.com:443?peer=%20%20#Node",
+		},
+		{
+			name:  "unsupported scheme unchanged",
+			input: "ss://YWVzLTI1Ni1nY206cGFzcw@relay.example.com:8388?peer=sni.example.com#SS1",
+			want:  "ss://YWVzLTI1Ni1nY206cGFzcw@relay.example.com:8388?peer=sni.example.com#SS1",
+		},
+		{
+			name:  "plain http scheme unchanged",
+			input: "http://user:pw@relay.example.com:8080?peer=sni.example.com#HTTP1",
+			want:  "http://user:pw@relay.example.com:8080?peer=sni.example.com#HTTP1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := normalizeRemoteProbeLink(tc.input)
+			if got != tc.want {
+				t.Fatalf("normalizeRemoteProbeLink(%q)\n got: %q\nwant: %q", tc.input, got, tc.want)
+			}
+			if tc.wantSNI != "" {
+				parsed, err := url.Parse(got)
+				if err != nil {
+					t.Fatalf("url.Parse(%q) failed: %v", got, err)
+				}
+				if gotSNI := parsed.Query().Get("sni"); gotSNI != tc.wantSNI {
+					t.Fatalf("parsed sni = %q, want %q (link=%q)", gotSNI, tc.wantSNI, got)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildRemoteBatchRequestNormalizesLinkAndDialerLinkWithoutMutatingDB(t *testing.T) {
+	setupRemoteSpeedTestEnv(t)
+
+	origDialerLink := "trojan://dialer+pw%21@dialer.example.com:10443?allowInsecure=1&peer=dialer-sni.example.com#Dialer%201"
+	dialerNode := models.Node{
+		Name:     "前置节点-Trojan",
+		Link:     origDialerLink,
+		LinkHash: "hash-dialer-peer-sni",
+	}
+	if err := dialerNode.Add(); err != nil {
+		t.Fatalf("add dialer node: %v", err)
+	}
+
+	origTargetLink := "trojan://target+pw%21@relay.example.com:10094?allowInsecure=1&peer=target-sni.example.com#Target%201"
+	targetNode := models.Node{
+		Name:            "目标节点-Trojan",
+		Link:            origTargetLink,
+		LinkHash:        "hash-target-peer-sni",
+		DialerProxyName: dialerNode.Name,
+	}
+	if err := targetNode.Add(); err != nil {
+		t.Fatalf("add target node: %v", err)
+	}
+
+	req, _ := buildRemoteBatchRequest(
+		[]models.Node{targetNode},
+		false,
+		&SpeedTestConfig{Mode: "tcp"},
+		"tcp",
+		5,
+		4,
+		nil,
+	)
+
+	if len(req.Nodes) != 1 {
+		t.Fatalf("expected 1 node input, got %d", len(req.Nodes))
+	}
+	wantTargetLink := "trojan://target+pw%21@relay.example.com:10094?allowInsecure=1&peer=target-sni.example.com&sni=target-sni.example.com#Target%201"
+	wantDialerLink := "trojan://dialer+pw%21@dialer.example.com:10443?allowInsecure=1&peer=dialer-sni.example.com&sni=dialer-sni.example.com#Dialer%201"
+	if req.Nodes[0].Link != wantTargetLink {
+		t.Fatalf("request Link mismatch:\n got: %q\nwant: %q", req.Nodes[0].Link, wantTargetLink)
+	}
+	if req.Nodes[0].DialerLink != wantDialerLink {
+		t.Fatalf("request DialerLink mismatch:\n got: %q\nwant: %q", req.Nodes[0].DialerLink, wantDialerLink)
+	}
+
+	// Ensure original in-memory struct and DB records were never mutated.
+	if targetNode.Link != origTargetLink {
+		t.Fatalf("in-memory targetNode.Link mutated: %q", targetNode.Link)
+	}
+	var dbTarget, dbDialer models.Node
+	dbTarget.ID = targetNode.ID
+	dbDialer.ID = dialerNode.ID
+	if err := dbTarget.GetByID(); err != nil {
+		t.Fatalf("get dbTarget: %v", err)
+	}
+	if err := dbDialer.GetByID(); err != nil {
+		t.Fatalf("get dbDialer: %v", err)
+	}
+	if dbTarget.Link != origTargetLink {
+		t.Fatalf("DB target Link mutated: %q", dbTarget.Link)
+	}
+	if dbDialer.Link != origDialerLink {
+		t.Fatalf("DB dialer Link mutated: %q", dbDialer.Link)
 	}
 }

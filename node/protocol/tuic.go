@@ -81,7 +81,10 @@ func DecodeTuicURL(s string) (Tuic, error) {
 	if alpns == "" {
 		alpn = nil
 	}
-	sni := u.Query().Get("sni")
+	sni := strings.TrimSpace(u.Query().Get("sni"))
+	if sni == "" {
+		sni = strings.TrimSpace(u.Query().Get("peer"))
+	}
 	Udprelay_mode := u.Query().Get("udp_relay_mode")
 	Disablesni, _ := strconv.Atoi(u.Query().Get("disable_sni"))
 	// 解析security参数，判断是否启用TLS

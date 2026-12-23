@@ -396,12 +396,16 @@ func buildTrojanProxy(link Urls, config OutputConfig) (Proxy, error) {
 		grpcOpts = buildTrojanGRPCOpts(trojan.Query)
 	}
 	skipCert := config.Cert || trojan.Query.AllowInsecure == 1
+	sni := strings.TrimSpace(trojan.Query.Sni)
+	if sni == "" {
+		sni = strings.TrimSpace(trojan.Query.Peer)
+	}
 	var realityOpts map[string]any
 	if trojan.Query.Security == "reality" {
 		realityOpts = map[string]any{"public-key": trojan.Query.Pbk, "short-id": trojan.Query.Sid, "spider-x": trojan.Query.SpiderX, "mldsa65-verify": trojan.Query.Mldsa65Verify}
 		DeleteOpts(realityOpts)
 	}
-	return Proxy{Name: trojan.Name, Type: "trojan", Server: trojan.Hostname, Port: FlexPort(utils.GetPortInt(trojan.Port)), Password: trojan.Password, Client_fingerprint: trojan.Query.Fp, Fingerprint: trojan.Query.Fingerprint, Sni: trojan.Query.Sni, Network: trojanClashNetwork(trojan.Query.Type), Flow: trojan.Query.Flow, Alpn: trojan.Query.Alpn, Ws_opts: wsOpts, Grpc_opts: grpcOpts, Reality_opts: realityOpts, Udp: config.Udp, Skip_cert_verify: skipCert, Dialer_proxy: link.DialerProxyName}, nil
+	return Proxy{Name: trojan.Name, Type: "trojan", Server: trojan.Hostname, Port: FlexPort(utils.GetPortInt(trojan.Port)), Password: trojan.Password, Client_fingerprint: trojan.Query.Fp, Fingerprint: trojan.Query.Fingerprint, Sni: sni, Network: trojanClashNetwork(trojan.Query.Type), Flow: trojan.Query.Flow, Alpn: trojan.Query.Alpn, Ws_opts: wsOpts, Grpc_opts: grpcOpts, Reality_opts: realityOpts, Udp: config.Udp, Skip_cert_verify: skipCert, Dialer_proxy: link.DialerProxyName}, nil
 }
 
 func buildTrojanWSOpts(query TrojanQuery) map[string]any {
@@ -683,8 +687,12 @@ func buildTrojanSurgeLine(link string, config OutputConfig) (string, string, err
 	server := replaceSurgeHost(trojan.Hostname, config)
 	skipCert := config.Cert || trojan.Query.AllowInsecure == 1
 	line := fmt.Sprintf("%s = trojan, %s, %d, password=%s, udp-relay=%t, skip-cert-verify=%t", trojan.Name, server, utils.GetPortInt(trojan.Port), trojan.Password, config.Udp, skipCert)
-	if trojan.Query.Sni != "" {
-		line = fmt.Sprintf("%s, sni=%s", line, trojan.Query.Sni)
+	sni := strings.TrimSpace(trojan.Query.Sni)
+	if sni == "" {
+		sni = strings.TrimSpace(trojan.Query.Peer)
+	}
+	if sni != "" {
+		line = fmt.Sprintf("%s, sni=%s", line, sni)
 	}
 	return line, trojan.Name, nil
 }

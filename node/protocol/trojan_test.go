@@ -2,9 +2,13 @@ package protocol
 
 import (
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // TestTrojanEncodeDecode 测试 Trojan 编解码完整性
@@ -455,4 +459,86 @@ func TestTrojanTCPDoesNotEmitTransportOptions(t *testing.T) {
 	if len(proxy.Ws_opts) != 0 || len(proxy.Grpc_opts) != 0 {
 		t.Fatalf("TCP transport must not emit nested opts: ws=%#v grpc=%#v", proxy.Ws_opts, proxy.Grpc_opts)
 	}
+}
+
+func TestTrojanPeerFallbackToSNI(t *testing.T) {
+	peerOnlyLink := "trojan://pw@relay.example.com:10094?allowInsecure=1&peer=sni.example.com#Node1"
+
+	// DecodeTrojanURL preserves Peer/Sni separation for round-trip editing.
+	decoded, err := DecodeTrojanURL(peerOnlyLink)
+	if err != nil {
+		t.Fatalf("DecodeTrojanURL failed: %v", err)
+	}
+	assertEqualString(t, "DecodedPeer", "sni.example.com", decoded.Query.Peer)
+	assertEqualString(t, "DecodedSni", "", decoded.Query.Sni)
+
+	// LinkToProxy resolves peer -> Sni and does not emit Clash YAML peer field for trojan.
+	proxy, err := LinkToProxy(Urls{Url: peerOnlyLink}, OutputConfig{})
+	if err != nil {
+		t.Fatalf("LinkToProxy failed: %v", err)
+	}
+	assertEqualString(t, "ProxySni", "sni.example.com", proxy.Sni)
+	assertEqualBool(t, "ProxySkipCertVerify", true, proxy.Skip_cert_verify)
+	assertEqualString(t, "ProxyPeerEmpty", "", proxy.Peer)
+
+	proxyYAML, err := yaml.Marshal(proxy)
+	if err != nil {
+		t.Fatalf("yaml.Marshal failed: %v", err)
+	}
+	assertContains(t, "ProxyYAMLSni", string(proxyYAML), "sni: sni.example.com")
+	if strings.Contains(string(proxyYAML), "peer:") {
+		t.Fatalf("Clash trojan YAML must not emit peer field, got:\n%s", string(proxyYAML))
+	}
+
+	// Surge line falls back to peer as sni=.
+	surgeLine, surgeName, err := buildTrojanSurgeLine(peerOnlyLink, OutputConfig{})
+	if err != nil {
+		t.Fatalf("buildTrojanSurgeLine failed: %v", err)
+	}
+	assertEqualString(t, "SurgeName", "Node1", surgeName)
+	assertContains(t, "SurgeSNI", surgeLine, ", sni=sni.example.com")
+	assertContains(t, "SurgeSkipCert", surgeLine, "skip-cert-verify=true")
+
+	// Clash -> Loon round-trip preserves resolved SNI (tls-name for TCP, sni for gRPC).
+	tplPath := filepath.Join(t.TempDir(), "template.yaml")
+	if err := os.WriteFile(tplPath, []byte("port: 7890\nproxies: []\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: []\n"), 0o600); err != nil {
+		t.Fatalf("write template: %v", err)
+	}
+	grpcPeerLink := "trojan://pw@relay.example.com:10094?allowInsecure=1&type=grpc&serviceName=svc&peer=sni.example.com#NodeGRPC"
+	clashYAML, err := EncodeClash([]Urls{{Url: peerOnlyLink}, {Url: grpcPeerLink}}, OutputConfig{Clash: tplPath, Udp: true})
+	if err != nil {
+		t.Fatalf("EncodeClash failed: %v", err)
+	}
+	loonOut, err := EncodeLoonFromClashYAML(clashYAML)
+	if err != nil {
+		t.Fatalf("EncodeLoonFromClashYAML failed: %v", err)
+	}
+	loonLines := strings.Split(loonOut, "\n")
+	if len(loonLines) != 2 {
+		t.Fatalf("expected 2 Loon lines, got %d:\n%s", len(loonLines), loonOut)
+	}
+	assertContains(t, "LoonTrojanTCPSNI", loonLines[0], "tls-name=sni.example.com")
+	assertContains(t, "LoonTrojanGRPCSNI", loonLines[1], "sni=sni.example.com")
+
+	// Explicit sni takes precedence over peer.
+	explicitLink := "trojan://pw@relay.example.com:10094?allowInsecure=1&sni=explicit.example.com&peer=fallback.example.com#NodeExplicit"
+	explicitProxy, err := LinkToProxy(Urls{Url: explicitLink}, OutputConfig{})
+	if err != nil {
+		t.Fatalf("LinkToProxy explicit failed: %v", err)
+	}
+	assertEqualString(t, "ExplicitProxySni", "explicit.example.com", explicitProxy.Sni)
+
+	explicitSurge, _, err := buildTrojanSurgeLine(explicitLink, OutputConfig{})
+	if err != nil {
+		t.Fatalf("buildTrojanSurgeLine explicit failed: %v", err)
+	}
+	assertContains(t, "ExplicitSurgeSNI", explicitSurge, ", sni=explicit.example.com")
+
+	// Whitespace-only sni falls back to trimmed peer.
+	blankSNILink := "trojan://pw@relay.example.com:10094?sni=%20%20&peer=%20sni.example.com%20#NodeBlank"
+	blankProxy, err := LinkToProxy(Urls{Url: blankSNILink}, OutputConfig{})
+	if err != nil {
+		t.Fatalf("LinkToProxy blank sni failed: %v", err)
+	}
+	assertEqualString(t, "BlankSNIFallback", "sni.example.com", blankProxy.Sni)
 }

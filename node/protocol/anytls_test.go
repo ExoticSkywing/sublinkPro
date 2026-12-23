@@ -269,3 +269,38 @@ func TestAnyTLSWithoutOptionalFields(t *testing.T) {
 
 	t.Logf("✓ AnyTLS 最小配置测试通过，名称: %s", decoded.Name)
 }
+
+func TestAnyTLSPeerFallbackToSNI(t *testing.T) {
+	peerOnly := "anytls://password@relay.example.com:443?peer=sni.example.com&insecure=1#AnyTLSPeer"
+	decoded, err := DecodeAnyTLSURL(peerOnly)
+	if err != nil {
+		t.Fatalf("DecodeAnyTLSURL peer-only failed: %v", err)
+	}
+	assertEqualString(t, "AnyTLSPeerFallbackSNI", "sni.example.com", decoded.SNI)
+
+	proxy, err := LinkToProxy(Urls{Url: peerOnly}, OutputConfig{})
+	if err != nil {
+		t.Fatalf("LinkToProxy peer-only failed: %v", err)
+	}
+	assertEqualString(t, "AnyTLSProxySni", "sni.example.com", proxy.Sni)
+
+	surgeLine, _, err := buildAnyTLSSurgeLine(peerOnly, OutputConfig{})
+	if err != nil {
+		t.Fatalf("buildAnyTLSSurgeLine peer-only failed: %v", err)
+	}
+	assertContains(t, "AnyTLSSurgeSNI", surgeLine, ", sni=sni.example.com")
+
+	explicit := "anytls://password@relay.example.com:443?sni=explicit.example.com&peer=fallback.example.com#AnyTLSExplicit"
+	decodedExplicit, err := DecodeAnyTLSURL(explicit)
+	if err != nil {
+		t.Fatalf("DecodeAnyTLSURL explicit failed: %v", err)
+	}
+	assertEqualString(t, "AnyTLSExplicitSNI", "explicit.example.com", decodedExplicit.SNI)
+
+	blankSNI := "anytls://password@relay.example.com:443?sni=%20&peer=sni.example.com#AnyTLSBlankSNI"
+	decodedBlank, err := DecodeAnyTLSURL(blankSNI)
+	if err != nil {
+		t.Fatalf("DecodeAnyTLSURL blank sni failed: %v", err)
+	}
+	assertEqualString(t, "AnyTLSBlankSNIFallback", "sni.example.com", decodedBlank.SNI)
+}

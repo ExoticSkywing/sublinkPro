@@ -165,7 +165,11 @@ func DecodeHTTPURL(s string) (HTTP, error) {
 	if skipCert := query.Get("skip-cert-verify"); skipCert != "" {
 		httpProxy.SkipCertVerify = (skipCert == "true" || skipCert == "1")
 	}
-	if sni := query.Get("sni"); sni != "" {
+	sni := strings.TrimSpace(query.Get("sni"))
+	if sni == "" {
+		sni = strings.TrimSpace(query.Get("peer"))
+	}
+	if sni != "" {
 		httpProxy.SNI = sni
 	}
 
