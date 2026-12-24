@@ -13,6 +13,7 @@ import MuiBreadcrumbs from '@mui/material/Breadcrumbs';
 import Box from '@mui/material/Box';
 
 // project imports
+import { DASHBOARD_PATH } from 'config';
 import navigation from 'menu-items';
 
 // assets
@@ -163,7 +164,7 @@ export default function Breadcrumbs({
                 separator={separatorIcon}
                 sx={{ '& .MuiBreadcrumbs-separator': { width: 16, ml: 1.25, mr: 1.25 } }}
               >
-                <Typography component={Link} to="/" variant="h6" sx={{ ...linkSX, color: 'text.secondary' }}>
+                <Typography component={Link} to={DASHBOARD_PATH} variant="h6" sx={{ ...linkSX, color: 'text.secondary' }}>
                   {icons && <HomeTwoToneIcon style={iconSX} />}
                   {icon && !icons && <HomeIcon style={{ ...iconSX, marginRight: 0 }} />}
                   {(!icon || icons) && t('navigation.items.dashboard', 'Dashboard')}
@@ -211,7 +212,7 @@ export default function Breadcrumbs({
         separator={separatorIcon}
         sx={{ '& .MuiBreadcrumbs-separator': { width: 16, mx: 0.75 } }}
       >
-        <Typography component={Link} to="/" variant="h6" sx={{ ...linkSX, color: 'text.secondary' }}>
+        <Typography component={Link} to={DASHBOARD_PATH} variant="h6" sx={{ ...linkSX, color: 'text.secondary' }}>
           {icons && <HomeTwoToneIcon style={{ ...iconSX }} />}
           {icon && !icons && <HomeIcon style={{ ...iconSX, marginRight: 0 }} />}
           {(!icon || icons) && t('navigation.items.dashboard', 'Dashboard')}

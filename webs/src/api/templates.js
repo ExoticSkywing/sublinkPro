@@ -139,7 +139,11 @@ export async function streamTemplateAIEditSession(data, handlers = {}) {
 
   if (response.status === 401) {
     localStorage.removeItem('accessToken');
-    window.location.href = '/login';
+    const basePath = window.__APP_CONFIG__?.basePath || import.meta.env.VITE_APP_BASE_NAME || '/';
+    const loginPath = basePath.replace(/\/+$/, '') + '/admin/login';
+    if (window.location.pathname !== loginPath) {
+      window.location.href = loginPath;
+    }
   }
 
   if (!response.ok) {

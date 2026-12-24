@@ -18,6 +18,7 @@ import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline';
 
 // Styles
 import 'assets/scss/error.css';
+import { DASHBOARD_PATH } from 'config';
 
 // Error configurations for different error types
 const ERROR_CONFIG = {
@@ -139,7 +140,7 @@ export default function ErrorPage({ statusCode = 404, customTitle, customDescrip
   const displayDescription = customDescription || t(descriptionKey, description);
 
   const handleGoHome = () => {
-    navigate('/dashboard/default');
+    navigate(DASHBOARD_PATH);
   };
 
   const handleGoBack = () => {

@@ -185,7 +185,6 @@ export default function ProfileSection() {
   const handleLogout = async () => {
     try {
       await logout();
-      navigate('/pages/login3');
     } catch (error) {
       console.error('退出登录失败:', error);
     }
@@ -193,12 +192,12 @@ export default function ProfileSection() {
 
   const handlePersonalCenter = () => {
     setOpen(false);
-    navigate('/system/settings');
+    navigate('/admin/system/settings');
   };
 
   const handleApiKeys = () => {
     setOpen(false);
-    navigate('/accesskey');
+    navigate('/admin/accesskey');
   };
 
   const handleBackup = async () => {

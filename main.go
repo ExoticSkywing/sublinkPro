@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	stdpath "path"
 	"path/filepath"
 	"strings"
 	"sublink/api"
@@ -90,6 +91,159 @@ func registerRobotsRoute(r *gin.Engine) {
 	r.HEAD("/robots.txt", serveRobotsTxt)
 }
 
+// registerFrontendStaticRoutes 挂载根路径 Stealth 404、静态资源目录和可选自定义 basePath 入口。
+func registerFrontendStaticRoutes(r *gin.Engine, staticRoot fs.FS, webBasePath string) {
+	// 无论 webBasePath 是否为空，根目录始终返回 Stealth 404
+	r.GET("/", serveStealth404HTML)
+	r.HEAD("/", serveStealth404HTML)
+
+	if staticRoot == nil {
+		return
+	}
+
+	staticFiles, err := fs.Sub(staticRoot, "static")
+	if err != nil {
+		utils.Error("加载静态文件失败: %v", err)
+		return
+	}
+
+	base := normalizeStealthWebBasePath(webBasePath)
+
+	// 创建注入配置的 index.html 处理函数
+	serveIndexHTML := func(c *gin.Context) {
+		if api.RejectPreviewCrawler(c) {
+			return
+		}
+		data, err := fs.ReadFile(staticFiles, "index.html")
+		if err != nil {
+			_ = c.Error(err)
+			return
+		}
+		servePublicHTML(c, data, "text/html; charset=utf-8", base)
+	}
+
+	// 静态资源始终挂载到根路径
+	// 因为 Vite 构建后的 index.html 中资源路径是绝对的（/assets/xxx）
+	assetsFiles, _ := fs.Sub(staticFiles, "assets")
+	r.StaticFS("/assets", http.FS(assetsFiles))
+	imagesFiles, _ := fs.Sub(staticFiles, "images")
+	r.StaticFS("/images", http.FS(imagesFiles))
+
+	// 自定义 basePath 入口（带斜杠和不带斜杠）
+	if base != "" {
+		r.GET(base, serveIndexHTML)
+		r.GET(base+"/", serveIndexHTML)
+	}
+}
+
+// registerWebNoRoute 挂载 SPA 回退与静态文件兜底路由，非管理后台路径统一返回 Stealth 404。
+func registerWebNoRoute(r *gin.Engine, staticRoot fs.FS, webBasePath string) {
+	base := normalizeStealthWebBasePath(webBasePath)
+
+	r.NoRoute(func(c *gin.Context) {
+		if api.RejectPreviewCrawler(c) {
+			return
+		}
+		origPath := c.Request.URL.Path
+
+		// API 请求直接返回 404
+		if strings.HasPrefix(origPath, "/api/") {
+			c.JSON(http.StatusNotFound, gin.H{"error": "API route not found"})
+			return
+		}
+
+		// 订阅请求（/c/、/d/、/paraspace/）由路由处理，这里不应该到达
+		// 如果到达这里说明订阅链接无效
+		if strings.HasPrefix(origPath, "/c/") || strings.HasPrefix(origPath, "/d/") || strings.HasPrefix(origPath, "/paraspace/") {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Subscription not found"})
+			return
+		}
+
+		relPath := origPath
+		// 如果设置了 webBasePath，检查路径是否在 basePath 下
+		// 注意：/assets/ 和 /images/ 由 StaticFS 处理，不会到达这里
+		if base != "" {
+			// 不在 basePath 下的请求返回 Stealth 404（站点隐藏）
+			if !strings.HasPrefix(origPath, base+"/") && origPath != base {
+				// 允许访问根路径下的静态文件（sw.js, manifest.webmanifest 等）
+				// 这些文件需要在根路径下才能让 PWA 正常工作
+				if !isRootStaticFile(origPath) {
+					serveStealth404HTML(c)
+					return
+				}
+			} else {
+				// 去掉 basePath 前缀，得到相对路径
+				relPath = strings.TrimPrefix(origPath, base)
+			}
+		}
+
+		// 生产环境：尝试从 embed 文件系统提供精确静态文件（显式禁止直接读取 index.html）
+		if staticRoot != nil {
+			staticFiles, err := fs.Sub(staticRoot, "static")
+			if err != nil {
+				c.String(http.StatusInternalServerError, "Internal Server Error")
+				return
+			}
+
+			cleanRel := stdpath.Clean("/" + relPath)
+			filePath := strings.TrimPrefix(cleanRel, "/")
+
+			// 禁止直接请求 /index.html（或 <basePath>/index.html）绕过路由白名单
+			if strings.EqualFold(filePath, "index.html") {
+				serveStealth404HTML(c)
+				return
+			}
+
+			if filePath != "" {
+				// 尝试读取请求的文件
+				data, err := fs.ReadFile(staticFiles, filePath)
+				if err == nil {
+					// 文件存在，根据扩展名设置 Content-Type
+					contentType := getContentType(filePath)
+					// Service Worker 特殊处理
+					if filePath == "sw.js" {
+						c.Header("Service-Worker-Allowed", "/")
+						c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
+					}
+					// 如果是 HTML 文件，注入配置
+					if strings.HasSuffix(filePath, ".html") {
+						servePublicHTML(c, data, contentType, base)
+					} else if filePath == "manifest.webmanifest" {
+						// PWA manifest 特殊处理：修改 start_url
+						manifest := injectBasePathToManifest(string(data), base)
+						c.Data(http.StatusOK, contentType, []byte(manifest))
+					} else {
+						c.Data(http.StatusOK, contentType, data)
+					}
+					return
+				}
+			}
+
+			// 仅允许管理后台 SPA 路径回退到 index.html
+			if !isAllowedAdminSPAPath(origPath, base) {
+				serveStealth404HTML(c)
+				return
+			}
+
+			// 文件不存在且属于允许的后台 SPA 路由，返回 index.html (SPA fallback)
+			data, err := fs.ReadFile(staticFiles, "index.html")
+			if err != nil {
+				serveStealth404HTML(c)
+				return
+			}
+			servePublicHTML(c, data, "text/html; charset=utf-8", base)
+		} else {
+			// 开发环境 fallback：同样执行管理后台 SPA 路径白名单拦截
+			if !isAllowedAdminSPAPath(origPath, base) {
+				serveStealth404HTML(c)
+				return
+			}
+			c.Header("X-Robots-Tag", api.RobotsNoIndexHeader)
+			c.File("./static/index.html")
+		}
+	})
+}
+
 // servePublicHTML 向正常浏览器输出注入前端配置的 HTML，并对链接预览爬虫返回空 404。
 func servePublicHTML(c *gin.Context, data []byte, contentType string, basePath string) {
 	if api.RejectPreviewCrawler(c) {
@@ -113,14 +267,18 @@ func injectConfigToHTML(html string, basePath string) string {
 // injectBasePathToManifest 修改 PWA manifest 中的 start_url
 // 确保从主屏幕启动时导航到正确的路径
 func injectBasePathToManifest(manifest string, basePath string) string {
-	if basePath == "" {
+	base := normalizeStealthWebBasePath(basePath)
+	if base == "" {
 		return manifest
 	}
-	// 将 "start_url": "/" 替换为 "start_url": "/basePath/"
-	startURL := fmt.Sprintf(`"start_url":"%s/"`, basePath)
-	result := strings.Replace(manifest, `"start_url":"/"`, startURL, 1)
-	// 也处理可能的空格情况
-	result = strings.Replace(result, `"start_url": "/"`, startURL, 1)
+	// 将 "start_url":"/admin" 替换为 "start_url":"/basePath/admin"
+	adminStartURL := fmt.Sprintf(`"start_url":"%s/admin"`, base)
+	result := strings.Replace(manifest, `"start_url":"/admin"`, adminStartURL, 1)
+	result = strings.Replace(result, `"start_url": "/admin"`, adminStartURL, 1)
+	// 保留旧版 "start_url":"/" 回退替换兼容
+	rootStartURL := fmt.Sprintf(`"start_url":"%s/"`, base)
+	result = strings.Replace(result, `"start_url":"/"`, rootStartURL, 1)
+	result = strings.Replace(result, `"start_url": "/"`, rootStartURL, 1)
 	return result
 }
 
@@ -630,48 +788,8 @@ func Run() {
 	// 始终返回禁止收录的 robots.txt
 	registerRobotsRoute(r)
 
-	// 设置静态资源路径
-	// 生产环境才启用内嵌静态文件服务
-	if StaticFiles != nil {
-		staticFiles, err := fs.Sub(StaticFiles, "static")
-		if err != nil {
-			utils.Error("加载静态文件失败: %v", err)
-		} else {
-			// 创建注入配置的 index.html 处理函数
-			serveIndexHTML := func(c *gin.Context) {
-				if api.RejectPreviewCrawler(c) {
-					return
-				}
-				data, err := fs.ReadFile(staticFiles, "index.html")
-				if err != nil {
-					_ = c.Error(err)
-					return
-				}
-				servePublicHTML(c, data, "text/html; charset=utf-8", webBasePath)
-			}
-
-			// 静态资源始终挂载到根路径
-			// 因为 Vite 构建后的 index.html 中资源路径是绝对的（/assets/xxx）
-			assetsFiles, _ := fs.Sub(staticFiles, "assets")
-			r.StaticFS("/assets", http.FS(assetsFiles))
-			imagesFiles, _ := fs.Sub(staticFiles, "images")
-			r.StaticFS("/images", http.FS(imagesFiles))
-
-			// basePath 路由处理
-			if webBasePath != "" {
-				// basePath 入口（带斜杠和不带斜杠）
-				r.GET(webBasePath, serveIndexHTML)
-				r.GET(webBasePath+"/", serveIndexHTML)
-				// 根路径返回 404（站点隐藏）
-				r.GET("/", func(c *gin.Context) {
-					c.String(404, "Not Found")
-				})
-			} else {
-				// 默认情况：根路径返回 index.html
-				r.GET("/", serveIndexHTML)
-			}
-		}
-	}
+	// 挂载根路径 Stealth 404 及内嵌静态资源路由
+	registerFrontendStaticRoutes(r, StaticFiles, webBasePath)
 	// 注册路由
 	routers.User(r)
 	routers.AccessKey(r)
@@ -700,95 +818,7 @@ func Run() {
 
 	// 处理前端路由 (SPA History Mode) 和静态文件
 	// 必须在所有 backend 路由注册之后注册
-	r.NoRoute(func(c *gin.Context) {
-		if api.RejectPreviewCrawler(c) {
-			return
-		}
-		path := c.Request.URL.Path
-
-		// API 请求直接返回 404
-		if strings.HasPrefix(path, "/api/") {
-			c.JSON(404, gin.H{"error": "API route not found"})
-			return
-		}
-
-		// 订阅请求（/c/）由路由处理，这里不应该到达
-		// 如果到达这里说明订阅链接无效
-		if strings.HasPrefix(path, "/c/") || strings.HasPrefix(path, "/d/") || strings.HasPrefix(path, "/paraspace/") {
-			c.JSON(404, gin.H{"error": "Subscription not found"})
-			return
-		}
-
-		// 如果设置了 webBasePath，检查路径是否在 basePath 下
-		// 注意：/assets/ 和 /images/ 由 StaticFS 处理，不会到达这里
-		if webBasePath != "" {
-			// 不在 basePath 下的请求返回 404（站点隐藏）
-			// 排除静态资源目录（它们已由 StaticFS 处理）
-			if !strings.HasPrefix(path, webBasePath+"/") && path != webBasePath {
-				// 允许访问根路径下的静态文件（sw.js, manifest.webmanifest 等）
-				// 这些文件需要在根路径下才能让 PWA 正常工作
-				if isRootStaticFile(path) {
-					// 继续处理，不返回 404
-				} else {
-					c.String(404, "Not Found")
-					return
-				}
-			} else {
-				// 去掉 basePath 前缀，得到相对路径
-				path = strings.TrimPrefix(path, webBasePath)
-			}
-		}
-
-		// 生产环境：尝试从 embed 文件系统提供静态文件
-		if StaticFiles != nil {
-			staticFiles, err := fs.Sub(StaticFiles, "static")
-			if err != nil {
-				c.String(500, "Internal Server Error")
-				return
-			}
-
-			// 去掉路径开头的斜杠
-			filePath := strings.TrimPrefix(path, "/")
-			if filePath == "" {
-				filePath = "index.html"
-			}
-
-			// 尝试读取请求的文件
-			data, err := fs.ReadFile(staticFiles, filePath)
-			if err == nil {
-				// 文件存在，根据扩展名设置 Content-Type
-				contentType := getContentType(filePath)
-				// Service Worker 特殊处理
-				if filePath == "sw.js" {
-					c.Header("Service-Worker-Allowed", "/")
-					c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
-				}
-				// 如果是 HTML 文件，注入配置
-				if strings.HasSuffix(filePath, ".html") {
-					servePublicHTML(c, data, contentType, webBasePath)
-				} else if filePath == "manifest.webmanifest" {
-					// PWA manifest 特殊处理：修改 start_url
-					manifest := injectBasePathToManifest(string(data), webBasePath)
-					c.Data(200, contentType, []byte(manifest))
-				} else {
-					c.Data(200, contentType, data)
-				}
-				return
-			}
-
-			// 文件不存在，返回 index.html (SPA fallback)
-			data, err = fs.ReadFile(staticFiles, "index.html")
-			if err != nil {
-				c.String(404, "Index file not found")
-				return
-			}
-			servePublicHTML(c, data, "text/html; charset=utf-8", webBasePath)
-		} else {
-			// 开发环境 fallback
-			c.Header("X-Robots-Tag", api.RobotsNoIndexHeader)
-			c.File("./static/index.html")
-		}
-	})
+	registerWebNoRoute(r, StaticFiles, webBasePath)
 
 	server := &http.Server{
 		Addr:    fmt.Sprintf("0.0.0.0:%d", port),

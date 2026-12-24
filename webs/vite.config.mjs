@@ -62,7 +62,7 @@ export default defineConfig(({ mode }) => {
           theme_color: '#2296f3',
           background_color: '#ffffff',
           display: 'fullscreen',
-          start_url: '/',
+          start_url: '/admin',
           icons: [
             {
               src: 'icon-192.png',

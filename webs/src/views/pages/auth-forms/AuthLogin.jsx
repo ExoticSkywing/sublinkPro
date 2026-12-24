@@ -19,6 +19,7 @@ import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
 
 // project imports
+import { DASHBOARD_PATH } from 'config';
 import AnimateButton from 'ui-component/extended/AnimateButton';
 import CustomFormControl from 'ui-component/extended/Form/CustomFormControl';
 import TurnstileDialog from 'ui-component/TurnstileDialog';
@@ -145,7 +146,7 @@ export default function AuthLogin() {
 
       if (result.success) {
         resetMfaState();
-        navigate('/dashboard/default');
+        navigate(DASHBOARD_PATH, { replace: true });
       } else if (result.mfaRequired && result.challenge) {
         setMfaChallenge(result.challenge);
         setUseRecoveryCode(false);
@@ -220,7 +221,7 @@ export default function AuthLogin() {
 
       if (result.success) {
         resetMfaState();
-        navigate('/dashboard/default');
+        navigate(DASHBOARD_PATH, { replace: true });
       } else {
         setError(result.message || t('auth.mfa.verifyFailed'));
         if (useRecoveryCode) {

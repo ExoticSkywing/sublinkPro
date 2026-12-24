@@ -194,7 +194,7 @@ export function AuthProvider({ children }) {
 
       // 使用window.location.href确保完全刷新（与request.js保持一致）
       const basePath = window.__APP_CONFIG__?.basePath || import.meta.env.VITE_APP_BASE_NAME || '/';
-      const loginPath = basePath.replace(/\/+$/, '') + '/login';
+      const loginPath = basePath.replace(/\/+$/, '') + '/admin/login';
 
       if (window.location.pathname !== loginPath) {
         window.location.href = loginPath;
@@ -439,7 +439,7 @@ export function AuthProvider({ children }) {
       setUser(null);
       setIsAuthenticated(false);
       disconnectSSE();
-      navigate('/login');
+      navigate('/admin/login', { replace: true });
     }
   };
 

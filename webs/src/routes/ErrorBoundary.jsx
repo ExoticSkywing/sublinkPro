@@ -2,6 +2,7 @@ import { isRouteErrorResponse, useRouteError } from 'react-router-dom';
 
 // project imports
 import ErrorPage from 'views/pages/errors/ErrorPage';
+import Stealth404 from 'views/pages/errors/Stealth404';
 
 // ==============================|| ELEMENT ERROR - COMMON ||============================== //
 
@@ -11,7 +12,7 @@ export default function ErrorBoundary() {
   if (isRouteErrorResponse(error)) {
     // Handle specific HTTP error codes
     if (error.status === 404) {
-      return <ErrorPage statusCode={404} />;
+      return <Stealth404 />;
     }
 
     if (error.status === 401) {
