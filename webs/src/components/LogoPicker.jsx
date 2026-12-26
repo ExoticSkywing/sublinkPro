@@ -19,124 +19,15 @@ import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 
 // icons
-import * as TablerIcons from '@tabler/icons-react';
 import ClearIcon from '@mui/icons-material/Clear';
 import SearchIcon from '@mui/icons-material/Search';
 
 // local components
 import AirportLogo from 'views/airports/component/AirportLogo';
+import { AIRPORT_ICON_LIST, getAirportIcon } from 'views/airports/component/airportIcons';
 
 // 精选的 Tabler 图标列表
-const ICON_LIST = [
-  'IconPlane',
-  'IconPlaneTilt',
-  'IconPlaneArrival',
-  'IconPlaneDeparture',
-  'IconRocket',
-  'IconRocketOff',
-  'IconSatellite',
-  'IconWorld',
-  'IconWorldWww',
-  'IconCloud',
-  'IconCloudComputing',
-  'IconServer',
-  'IconServerBolt',
-  'IconDatabase',
-  'IconShield',
-  'IconShieldCheck',
-  'IconShieldLock',
-  'IconLock',
-  'IconLockOpen',
-  'IconKey',
-  'IconFingerprint',
-  'IconEye',
-  'IconEyeOff',
-  'IconBolt',
-  'IconFlame',
-  'IconZap',
-  'IconStar',
-  'IconStarFilled',
-  'IconHeart',
-  'IconDiamond',
-  'IconCrown',
-  'IconTrophy',
-  'IconMedal',
-  'IconAward',
-  'IconFlag',
-  'IconFlagFilled',
-  'IconBookmark',
-  'IconTag',
-  'IconTags',
-  'IconHome',
-  'IconBuilding',
-  'IconBuildingSkyscraper',
-  'IconCastle',
-  'IconNetwork',
-  'IconTopology',
-  'IconRouter',
-  'IconWifi',
-  'IconAntenna',
-  'IconArrowsExchange',
-  'IconRefresh',
-  'IconDownload',
-  'IconUpload',
-  'IconBrandGithub',
-  'IconBrandGoogle',
-  'IconBrandTelegram',
-  'IconBrandDiscord',
-  'IconCode',
-  'IconTerminal',
-  'IconApi',
-  'IconBraces',
-  'IconBrackets',
-  'IconCpu',
-  'IconDevices',
-  'IconDeviceDesktop',
-  'IconDeviceMobile',
-  'IconGlobe',
-  'IconMap',
-  'IconMapPin',
-  'IconCompass',
-  'IconNavigation',
-  'IconSun',
-  'IconMoon',
-  'IconCloudSun',
-  'IconSnowflake',
-  'IconRainbow',
-  'IconLeaf',
-  'IconTree',
-  'IconFlower',
-  'IconSeeding',
-  'IconCat',
-  'IconDog',
-  'IconFish',
-  'IconBird',
-  'IconButterfly',
-  'IconMusic',
-  'IconHeadphones',
-  'IconMicrophone',
-  'IconVolume',
-  'IconPhoto',
-  'IconCamera',
-  'IconVideo',
-  'IconMovie',
-  'IconPalette',
-  'IconBrush',
-  'IconPencil',
-  'IconPen',
-  'IconMessage',
-  'IconMail',
-  'IconBell',
-  'IconBellRinging',
-  'IconSettings',
-  'IconAdjustments',
-  'IconTool',
-  'IconWrench',
-  'IconUser',
-  'IconUsers',
-  'IconUserCircle',
-  'IconUserShield'
-];
+const ICON_LIST = AIRPORT_ICON_LIST;
 
 // 常用 Emoji 列表
 const EMOJI_LIST = [
@@ -523,7 +414,7 @@ export default function LogoPicker({ value, onChange, name }) {
                 }}
               >
                 {filteredIcons.map((iconName) => {
-                  const IconComponent = TablerIcons[iconName];
+                  const IconComponent = getAirportIcon(iconName);
                   if (!IconComponent) return null;
                   const isSelected = value === `icon:${iconName}`;
                   return (

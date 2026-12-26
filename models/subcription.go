@@ -30,6 +30,7 @@ type Subcription struct {
 	Config                string    `gorm:"embedded"`
 	Nodes                 []Node    `gorm:"-" json:"-"`
 	SubLogs               []SubLogs `gorm:"foreignKey:SubcriptionID;"` // 一对多关系 约束父表被删除子表记录跟着删除
+	SubLogCount           int       `gorm:"-" json:"SubLogCount"`      // 访问日志条数（列表接口只返回计数，明细改由 /api/v1/subcription/logs 按需获取）
 	CreateDate            string
 	NodesWithSort         []NodeWithSort    `gorm:"-" json:"Nodes"`
 	Groups                []string          `gorm:"-" json:"-"`      // 内部使用，不返回给前端
@@ -1003,6 +1004,8 @@ func batchLoadSubcriptionRelations(subs []Subcription) error {
 		nodesWithSort := make([]NodeWithSort, 0, len(nodeInfos))
 		for _, ni := range nodeInfos {
 			if node, ok := nodeCache.Get(ni.ID); ok {
+				// 列表接口无需下发单节点 5KB+ 的 PurityDetail，node 为值拷贝不会修改 nodeCache
+				node.PurityDetail = ""
 				nodesWithSort = append(nodesWithSort, NodeWithSort{
 					Node: node,
 					Sort: ni.Sort,
@@ -1109,8 +1112,34 @@ func batchLoadSubcriptionRelations(subs []Subcription) error {
 		subs[i].ScriptsWithSort = scriptsWithSort
 	}
 
+	// 列表接口仅填充 SubLogCount，不再把数千条全量 SubLogs 塞进订阅列表响应体
+	logCountMap := make(map[int]int, len(subIDs))
+	if database.DB != nil {
+		var logCountRows []struct {
+			SubcriptionID int `gorm:"column:subcription_id"`
+			Count         int `gorm:"column:count"`
+		}
+		if err := database.DB.Model(&SubLogs{}).
+			Select("subcription_id, COUNT(*) AS count").
+			Where("subcription_id IN ?", subIDs).
+			Group("subcription_id").
+			Scan(&logCountRows).Error; err == nil {
+			for _, row := range logCountRows {
+				logCountMap[row.SubcriptionID] = row.Count
+			}
+		} else {
+			for _, sid := range subIDs {
+				logCountMap[sid] = len(GetSubLogsBySubcriptionID(sid))
+			}
+		}
+	} else {
+		for _, sid := range subIDs {
+			logCountMap[sid] = len(GetSubLogsBySubcriptionID(sid))
+		}
+	}
 	for i := range subs {
-		subs[i].SubLogs = GetSubLogsBySubcriptionID(subs[i].ID)
+		subs[i].SubLogs = []SubLogs{}
+		subs[i].SubLogCount = logCountMap[subs[i].ID]
 	}
 
 	return nil

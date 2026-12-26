@@ -14,6 +14,7 @@ func Subcription(r *gin.Engine) {
 		SubcriptionGroup.POST("/add", api.SubAdd)
 		SubcriptionGroup.DELETE("/delete", api.SubDel)
 		SubcriptionGroup.GET("/get", api.SubGet)
+		SubcriptionGroup.GET("/logs", api.SubGetLogs)
 		SubcriptionGroup.POST("/update", api.SubUpdate)
 		SubcriptionGroup.POST("/sort", api.SubSort)
 		SubcriptionGroup.POST("/batch-sort", api.SubBatchSort)           // 批量排序接口

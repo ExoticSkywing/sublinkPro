@@ -108,15 +108,17 @@ export default function PurityReportCard({
   ip = '',
   defaultExpanded = false,
   checking = false,
+  loadingDetail = false,
   onDeepCheck = null,
   onOpenSettings = null,
   onCopy = null,
   sx
 }) {
   const theme = useTheme();
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { isDark } = useResolvedColorScheme();
   const tokens = useMemo(() => getNodeThemeTokens(theme, isDark), [theme, isDark]);
+  const isZh = (i18n.resolvedLanguage || i18n.language || '').toLowerCase().startsWith('zh');
 
   const parsed = useMemo(
     () => parsePurityDetail(report !== undefined && report !== null ? report : node?.PurityDetail),
@@ -1874,6 +1876,16 @@ export default function PurityReportCard({
         ) : (
           renderV1Body()
         )
+      ) : loadingDetail ? (
+        <Stack spacing={0.85} sx={{ mt: 1.25 }}>
+          <LinearProgress sx={{ borderRadius: 1, height: 3 }} />
+          <Stack direction="row" alignItems="center" spacing={0.75}>
+            <CircularProgress size={13} />
+            <Typography variant="caption" color="text.secondary" sx={{ fontSize: 11.5 }}>
+              {t('nodes.purity.panel.loadingDetail', isZh ? '正在加载多源 IP 纯净度详情...' : 'Loading IP purity details...')}
+            </Typography>
+          </Stack>
+        </Stack>
       ) : (
         <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1, lineHeight: 1.5, fontSize: 11.5 }}>
           {t('nodes.purity.panel.emptyHint')}
@@ -1889,6 +1901,7 @@ PurityReportCard.propTypes = {
   ip: PropTypes.string,
   defaultExpanded: PropTypes.bool,
   checking: PropTypes.bool,
+  loadingDetail: PropTypes.bool,
   onDeepCheck: PropTypes.func,
   onOpenSettings: PropTypes.func,
   onCopy: PropTypes.func,

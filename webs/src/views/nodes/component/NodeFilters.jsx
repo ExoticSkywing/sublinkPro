@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import PropTypes from 'prop-types';
 
@@ -49,7 +49,7 @@ const NEGATIVE_TAG_PATTERN = /不达标|失败|超时|异常|淘汰|bad|fail|tim
 
 const getTagOptionName = (option) => (typeof option === 'string' ? option : option?.name || '');
 
-export default function NodeFilters({
+const NodeFilters = memo(function NodeFilters({
   searchQuery,
   setSearchQuery,
   groupFilter,
@@ -96,8 +96,8 @@ export default function NodeFilters({
   const { t } = useTranslation();
   const theme = useTheme();
   const { isDark } = useResolvedColorScheme();
-  const tokens = getNodeThemeTokens(theme, isDark);
-  const fieldControlSx = getNodeFieldControlSx(tokens);
+  const tokens = useMemo(() => getNodeThemeTokens(theme, isDark), [theme, isDark]);
+  const fieldControlSx = useMemo(() => getNodeFieldControlSx(tokens), [tokens]);
   const unlockProviderOptions = getUnlockProviderOptions();
   const normalizedUnlockRules = Array.isArray(unlockRules) ? unlockRules : [];
   const [unlockExpanded, setUnlockExpanded] = useState(false);
@@ -819,7 +819,7 @@ export default function NodeFilters({
       </Button>
     </Stack>
   );
-}
+});
 
 NodeFilters.propTypes = {
   searchQuery: PropTypes.string.isRequired,
@@ -865,3 +865,5 @@ NodeFilters.propTypes = {
   protocolOptions: PropTypes.array.isRequired,
   onReset: PropTypes.func.isRequired
 };
+
+export default NodeFilters;

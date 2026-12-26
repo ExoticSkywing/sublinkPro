@@ -1674,8 +1674,9 @@ func TestRemoteProbeSecondChanceLowConcurrencyRetry(t *testing.T) {
 	if completed != 1 || failed != 0 {
 		t.Fatalf("expected CompleteTask=1 failed=0, got completed=%d failed=%d", completed, failed)
 	}
-	if !slices.Equal(totalUpdatesAtComplete, []int{41, 24}) {
-		t.Fatalf("totalUpdatesAtComplete = %v, want [41 24]", totalUpdatesAtComplete)
+	// 24 节点先进入二次复测扩展 (24+17=41 -> 24)，随后进入 purity_enrich 为 3 个未命中缓存的唯一落地 IP 扩展 (24+3=27 -> 24)
+	if !slices.Equal(totalUpdatesAtComplete, []int{41, 24, 27, 24}) {
+		t.Fatalf("totalUpdatesAtComplete = %v, want [41 24 27 24]", totalUpdatesAtComplete)
 	}
 	if gotSucc, _ := resData["success"].(int32); gotSucc != 20 {
 		t.Fatalf("resultData[success] = %#v, want 20", resData["success"])

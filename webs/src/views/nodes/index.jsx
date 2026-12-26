@@ -24,7 +24,7 @@ import TravelExploreIcon from '@mui/icons-material/TravelExplore';
 // project imports
 import MainCard from 'ui-component/cards/MainCard';
 import TaskProgressPanel from 'components/TaskProgressPanel';
-import { useTaskProgress } from 'contexts/TaskProgressContext';
+import { useTaskProgressActions } from 'contexts/TaskProgressContext';
 import ConfirmDialog from 'components/ConfirmDialog';
 import Pagination from 'components/Pagination';
 import IPDetailsDialog from 'components/IPDetailsDialog';
@@ -77,6 +77,53 @@ import { buildImportPayloads } from './component/nodeImportUtils';
 
 // utils
 import { buildUnlockRulesPayload, setUnlockMeta, SPEED_TEST_TCP_OPTIONS, SPEED_TEST_MIHOMO_OPTIONS } from './utils';
+
+// 模块级元数据短期缓存（60s TTL）：切换侧边栏标签回到节点管理时瞬时渲染筛选项，无 7 路瀑布请求
+const NODE_METADATA_CACHE_TTL_MS = 60 * 1000;
+let nodeMetadataCache = {
+  data: null,
+  fetchedAt: 0,
+  inFlight: null
+};
+
+const getFreshNodeMetadataCache = () => {
+  if (nodeMetadataCache.data && Date.now() - nodeMetadataCache.fetchedAt < NODE_METADATA_CACHE_TTL_MS) {
+    return nodeMetadataCache.data;
+  }
+  return null;
+};
+
+const invalidateNodeMetadataCache = () => {
+  nodeMetadataCache = {
+    data: null,
+    fetchedAt: 0,
+    inFlight: null
+  };
+};
+
+const patchNodeMetadataCache = (partial) => {
+  if (nodeMetadataCache.data) {
+    nodeMetadataCache = {
+      ...nodeMetadataCache,
+      data: { ...nodeMetadataCache.data, ...partial },
+      fetchedAt: Date.now()
+    };
+  }
+};
+
+const buildTagColorMap = (tags = []) => {
+  const colorMap = {};
+  tags.forEach((tag) => {
+    colorMap[tag.name] = tag.color || '#1976d2';
+  });
+  return colorMap;
+};
+
+const buildUnlockDiscreteSignature = (rules) =>
+  JSON.stringify((Array.isArray(rules) ? rules : []).map((rule) => [rule?.provider || '', rule?.status || '']));
+
+const buildUnlockKeywordSignature = (rules) =>
+  JSON.stringify((Array.isArray(rules) ? rules : []).map((rule) => (rule?.keyword || '').trim()));
 
 // 列宽默认配置
 const DEFAULT_COLUMN_WIDTHS = {
@@ -140,8 +187,18 @@ export default function NodeList() {
     [location.pathname, location.search, navigate]
   );
 
-  // Task progress for auto-refresh
-  const { registerOnComplete, unregisterOnComplete } = useTaskProgress();
+  // Task progress actions (stable reference; never re-renders NodeList on SSE progress ticks)
+  const { registerOnComplete, unregisterOnComplete } = useTaskProgressActions();
+
+  // 初始化读取未过期的模块级元数据缓存，切页返回即刻可见筛选项
+  const initialMetadataRef = useRef(undefined);
+  if (initialMetadataRef.current === undefined) {
+    initialMetadataRef.current = getFreshNodeMetadataCache();
+    if (initialMetadataRef.current?.unlockMeta) {
+      setUnlockMeta(initialMetadataRef.current.unlockMeta);
+    }
+  }
+  const initialMetadata = initialMetadataRef.current;
 
   const [nodes, setNodes] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -155,14 +212,14 @@ export default function NodeList() {
     action: null
   });
 
-  const openConfirm = (title, content, action) => {
+  const openConfirm = useCallback((title, content, action) => {
     setConfirmInfo({ title, content, action });
     setConfirmOpen(true);
-  };
+  }, []);
 
-  const handleConfirmClose = () => {
+  const handleConfirmClose = useCallback(() => {
     setConfirmOpen(false);
-  };
+  }, []);
   // 节点表单
   const [nodeDialogOpen, setNodeDialogOpen] = useState(false);
   const [isEditNode, setIsEditNode] = useState(false);
@@ -195,7 +252,7 @@ export default function NodeList() {
   // 过滤器
   const [searchQuery, setSearchQuery] = useState('');
   const [groupFilter, setGroupFilter] = useState('');
-  const [sourceFilter, setSourceFilter] = useState(() => getSourceFilterFromQuery(window.location.search));
+  const [sourceFilter, setSourceFilter] = useState(() => getSourceFilterFromQuery(location.search));
   const [maxDelay, setMaxDelay] = useState('');
   const [minSpeed, setMinSpeed] = useState('');
   const [maxFraudScore, setMaxFraudScore] = useState('');
@@ -282,11 +339,11 @@ export default function NodeList() {
 
   // 国家筛选
   const [countryFilter, setCountryFilter] = useState([]);
-  const [countryOptions, setCountryOptions] = useState([]);
+  const [countryOptions, setCountryOptions] = useState(() => initialMetadata?.countries || []);
   // 从后端获取的分组和来源选项
-  const [groupOptions, setGroupOptions] = useState([]);
-  const [sourceOptions, setSourceOptions] = useState([]);
-  const [protocolOptions, setProtocolOptions] = useState([]);
+  const [groupOptions, setGroupOptions] = useState(() => initialMetadata?.groups || []);
+  const [sourceOptions, setSourceOptions] = useState(() => initialMetadata?.sources || []);
+  const [protocolOptions, setProtocolOptions] = useState(() => initialMetadata?.protocols || []);
 
   // 代理节点选择 - 从后端获取的完整节点列表
   const [proxyNodeOptions, setProxyNodeOptions] = useState([]);
@@ -311,8 +368,8 @@ export default function NodeList() {
   // 标签相关状态
   const [tagFilter, setTagFilter] = useState([]);
   const [excludeTagFilter, setExcludeTagFilter] = useState([]);
-  const [tagOptions, setTagOptions] = useState([]);
-  const [tagColorMap, setTagColorMap] = useState({});
+  const [tagOptions, setTagOptions] = useState(() => initialMetadata?.tags || []);
+  const [tagColorMap, setTagColorMap] = useState(() => initialMetadata?.tagColorMap || {});
   const [batchTagDialogOpen, setBatchTagDialogOpen] = useState(false);
   const [batchTagValue, setBatchTagValue] = useState([]);
   const [batchRemoveTagDialogOpen, setBatchRemoveTagDialogOpen] = useState(false);
@@ -327,20 +384,53 @@ export default function NodeList() {
   const [detailsNode, setDetailsNode] = useState(null);
 
   // 协议 UI 元数据
-  const [protocolMeta, setProtocolMeta] = useState([]);
+  const [protocolMeta, setProtocolMeta] = useState(() => initialMetadata?.protocolMeta || []);
 
   const [snackbar, setSnackbar] = useState({ open: false, message: '', severity: 'success' });
 
   // 后端已完成过滤和排序，直接使用 nodes 数组
   const filteredNodes = nodes;
 
-  // 防抖定时器引用
+  // 防抖定时器与请求/筛选状态引用
+  const isMountedRef = useRef(true);
+  const isFirstMountRef = useRef(true);
+  const prevQuerySnapshotRef = useRef(null);
+  const forceImmediateFetchRef = useRef(false);
   const debounceTimerRef = useRef(null);
+  const fetchRequestIdRef = useRef(0);
+  const prevFilterValuesRef = useRef(null);
+  const filterVersionRef = useRef(0);
+  const pendingFilterClearRef = useRef(false);
+  const isBatchProfileSelectRef = useRef(false);
+  const latestProtocolMetaRef = useRef(protocolMeta);
+  latestProtocolMetaRef.current = protocolMeta;
+  const latestUnlockMetaRef = useRef(initialMetadata?.unlockMeta || null);
+  const tagOptionsRef = useRef(tagOptions);
+  tagOptionsRef.current = tagOptions;
+  const selectedNodesRef = useRef(selectedNodes);
+  selectedNodesRef.current = selectedNodes;
+  const filteredNodesRef = useRef(filteredNodes);
+  filteredNodesRef.current = filteredNodes;
+  const totalItemsRef = useRef(totalItems);
+  totalItemsRef.current = totalItems;
+
+  const showMessage = useCallback((message, severity = 'success') => {
+    setSnackbar({ open: true, message, severity });
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // 获取节点列表（支持过滤和分页参数）
   // 注意：不依赖 page/rowsPerPage，而是通过参数传递，避免触发 filter useEffect 循环
   const fetchNodes = useCallback(
-    async (filterParams = {}) => {
+    async (filterParams = {}, options = {}) => {
+      const { clearSelection = false } = options;
+      const requestId = ++fetchRequestIdRef.current;
       setLoading(true);
       try {
         // 构建过滤参数
@@ -377,28 +467,148 @@ export default function NodeList() {
         if (filterParams.sortOrder) params.sortOrder = filterParams.sortOrder;
 
         // 分页参数必须通过 filterParams 传递
-        params.page = (filterParams.page ?? 0) + 1; // 后端是1-indexed
+        const requestedPage = filterParams.page ?? 0;
+        params.page = requestedPage + 1; // 后端是1-indexed
         params.pageSize = filterParams.pageSize ?? 20;
 
         const response = await getNodes(params);
+        if (requestId !== fetchRequestIdRef.current) return;
+
         // 处理分页响应
-        if (response.data && response.data.items !== undefined) {
-          setNodes(response.data.items || []);
-          setTotalItems(response.data.total || 0);
+        const isPaginated = Boolean(response.data && response.data.items !== undefined);
+        const items = isPaginated ? response.data.items || [] : response.data || [];
+        const responseTotal = isPaginated ? response.data.total || 0 : items.length;
+
+        setNodes(items);
+        setTotalItems(responseTotal);
+
+        if (clearSelection) {
+          setSelectedNodes((prev) => (prev.length > 0 ? [] : prev));
         } else {
-          // 向后兼容：老格式直接返回数组
-          setNodes(response.data || []);
-          setTotalItems((response.data || []).length);
+          // 防御性校验：非分页或单页完整结果时，裁剪不在当前结果中的残留/已删除节点 ID
+          const isSingleOrCompletePage =
+            !isPaginated ||
+            (responseTotal === 0 && items.length === 0) ||
+            (requestedPage === 0 && (responseTotal || items.length) <= items.length);
+          if (isSingleOrCompletePage) {
+            const validIds = new Set(items.map((item) => item.ID));
+            setSelectedNodes((prev) => {
+              if (prev.length === 0) return prev;
+              const next = prev.filter((node) => validIds.has(node.ID));
+              return next.length === prev.length ? prev : next;
+            });
+          }
         }
       } catch (error) {
+        if (requestId !== fetchRequestIdRef.current) return;
         console.error(error);
         showMessage(error.message || t('nodes.page.messages.loadFailed'), 'error');
       } finally {
-        setLoading(false);
+        if (requestId === fetchRequestIdRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [t]
+    [showMessage, t]
   );
+
+  // 批量应用元数据状态（在单次 React 渲染批处理中完成）
+  const applyMetadataState = useCallback((meta) => {
+    if (!meta || !isMountedRef.current) return;
+    if (meta.countries !== undefined) setCountryOptions(meta.countries);
+    if (meta.groups !== undefined) setGroupOptions(meta.groups);
+    if (meta.sources !== undefined) setSourceOptions(meta.sources);
+    if (meta.tags !== undefined) {
+      setTagOptions(meta.tags);
+      setTagColorMap(meta.tagColorMap || buildTagColorMap(meta.tags));
+    }
+    if (meta.protocolMeta !== undefined) setProtocolMeta(meta.protocolMeta);
+    if (meta.protocols !== undefined) setProtocolOptions(meta.protocols);
+    if (meta.unlockMeta !== undefined) {
+      latestUnlockMetaRef.current = meta.unlockMeta;
+      setUnlockMeta(meta.unlockMeta);
+    }
+  }, []);
+
+  // 批量加载 7 路元数据（Promise.all 单次 flush + 60s 模块级 TTL 缓存）
+  const loadInitialMetadata = useCallback(async () => {
+    const cached = getFreshNodeMetadataCache();
+    if (cached) {
+      applyMetadataState(cached);
+      return;
+    }
+
+    if (!nodeMetadataCache.inFlight) {
+      nodeMetadataCache.inFlight = Promise.all([
+        getNodeCountries().catch((err) => {
+          console.error(err);
+          return null;
+        }),
+        getNodeGroups().catch((err) => {
+          console.error(err);
+          return null;
+        }),
+        getNodeSources().catch((err) => {
+          console.error(err);
+          return null;
+        }),
+        getTags().catch((err) => {
+          console.error(err);
+          return null;
+        }),
+        getProtocolUIMeta().catch((err) => {
+          console.error(err);
+          return null;
+        }),
+        getNodeProtocols().catch((err) => {
+          console.error(err);
+          return null;
+        }),
+        getNodeCheckMeta().catch((err) => {
+          console.error(err);
+          return null;
+        })
+      ])
+        .then(([countriesRes, groupsRes, sourcesRes, tagsRes, protocolMetaRes, protocolsRes, checkMetaRes]) => {
+          const allSucceeded = Boolean(
+            countriesRes && groupsRes && sourcesRes && tagsRes && protocolMetaRes && protocolsRes && checkMetaRes
+          );
+          const nextMeta = {};
+          if (countriesRes) nextMeta.countries = countriesRes.data || [];
+          if (groupsRes) nextMeta.groups = [...(groupsRes.data || [])].sort();
+          if (sourcesRes) nextMeta.sources = [...(sourcesRes.data || [])].sort();
+          if (tagsRes) {
+            const tags = tagsRes.data || [];
+            nextMeta.tags = tags;
+            nextMeta.tagColorMap = buildTagColorMap(tags);
+          }
+          if (protocolMetaRes) nextMeta.protocolMeta = protocolMetaRes.data || [];
+          if (protocolsRes) nextMeta.protocols = protocolsRes.data || [];
+          if (checkMetaRes) nextMeta.unlockMeta = checkMetaRes.data || {};
+
+          if (allSucceeded) {
+            nodeMetadataCache = {
+              data: nextMeta,
+              fetchedAt: Date.now(),
+              inFlight: null
+            };
+          } else {
+            nodeMetadataCache.inFlight = null;
+          }
+          return nextMeta;
+        })
+        .catch((err) => {
+          console.error(err);
+          nodeMetadataCache.inFlight = null;
+          return null;
+        });
+    }
+
+    const nextMeta = await nodeMetadataCache.inFlight;
+    if (nextMeta) {
+      applyMetadataState(nextMeta);
+    }
+  }, [applyMetadataState]);
 
   // 获取代理节点选项（用于订阅下载代理选择）
   const fetchProxyNodes = useCallback(async () => {
@@ -414,57 +624,10 @@ export default function NodeList() {
     }
   }, [proxyNodeOptions.length]);
 
-  // 初始化加载
+  // 初始化加载：仅发 1 次列表请求 + 1 次批量元数据加载
   useEffect(() => {
     fetchNodes({ page: 0, pageSize: rowsPerPage, source: getSourceFilterFromQuery(location.search) });
-    // 请求国家代码列表
-    getNodeCountries()
-      .then((res) => {
-        setCountryOptions(res.data || []);
-      })
-      .catch(console.error);
-    // 请求分组列表
-    getNodeGroups()
-      .then((res) => {
-        setGroupOptions((res.data || []).sort());
-      })
-      .catch(console.error);
-    // 请求来源列表
-    getNodeSources()
-      .then((res) => {
-        setSourceOptions((res.data || []).sort());
-      })
-      .catch(console.error);
-    // 请求标签列表
-    getTags()
-      .then((res) => {
-        const tags = res.data || [];
-        setTagOptions(tags);
-        // 构建标签颜色映射
-        const colorMap = {};
-        tags.forEach((tag) => {
-          colorMap[tag.name] = tag.color || '#1976d2';
-        });
-        setTagColorMap(colorMap);
-      })
-      .catch(console.error);
-    // 请求协议 UI 元数据
-    getProtocolUIMeta()
-      .then((res) => {
-        setProtocolMeta(res.data || []);
-      })
-      .catch(console.error);
-    // 请求协议列表
-    getNodeProtocols()
-      .then((res) => {
-        setProtocolOptions(res.data || []);
-      })
-      .catch(console.error);
-    getNodeCheckMeta()
-      .then((res) => {
-        setUnlockMeta(res.data || {});
-      })
-      .catch(console.error);
+    loadInitialMetadata();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -477,47 +640,177 @@ export default function NodeList() {
     syncSourceFilterToQuery(sourceFilter);
   }, [sourceFilter, syncSourceFilterToQuery]);
 
-  // 监听过滤条件变化，带防抖发送请求到后端
+  // 仅在筛选条件发生变化时清空已选节点（排序和分页变化保留当前筛选下的多页选择）
   useEffect(() => {
-    // 清除之前的定时器
-    if (debounceTimerRef.current) {
-      clearTimeout(debounceTimerRef.current);
+    const currentFilterValues = [
+      searchQuery,
+      groupFilter,
+      sourceFilter,
+      maxDelay,
+      minSpeed,
+      maxFraudScore,
+      speedStatusFilter,
+      delayStatusFilter,
+      protocolFilter,
+      residentialType,
+      ipType,
+      qualityStatus,
+      purityTiers,
+      unlockRules,
+      unlockRuleMode,
+      countryFilter,
+      tagFilter,
+      excludeTagFilter
+    ];
+
+    if (prevFilterValuesRef.current === null) {
+      prevFilterValuesRef.current = currentFilterValues;
+      return;
     }
 
-    // 设置防抖延迟
-    debounceTimerRef.current = setTimeout(() => {
-      const filterParams = {
-        search: searchQuery,
-        group: groupFilter,
-        source: sourceFilter,
-        maxDelay: maxDelay,
-        minSpeed: minSpeed,
-        maxFraudScore: maxFraudScore,
-        speedStatus: speedStatusFilter,
-        delayStatus: delayStatusFilter,
-        protocol: protocolFilter,
-        residentialType: residentialType,
-        ipType: ipType,
-        qualityStatus: qualityStatus,
-        purityTiers: purityTiers,
-        unlockRules: unlockRules,
-        unlockRuleMode: unlockRuleMode,
-        countries: countryFilter,
-        tags: tagFilter,
-        excludeTags: excludeTagFilter,
-        sortBy: sortBy,
-        sortOrder: sortOrder,
-        page: 0, // 筛选条件变化时重置到第一页
-        pageSize: rowsPerPage
-      };
-      setPage(0); // 重置分页
-      fetchNodes(filterParams);
-    }, 300); // 300ms 防抖延迟
+    const hasFilterChanged = currentFilterValues.some((value, index) => !Object.is(value, prevFilterValuesRef.current[index]));
+    prevFilterValuesRef.current = currentFilterValues;
+    if (!hasFilterChanged) {
+      return;
+    }
 
-    // 清理函数
+    filterVersionRef.current += 1;
+    pendingFilterClearRef.current = true;
+    setSelectedNodes((prev) => (prev.length > 0 ? [] : prev));
+  }, [
+    searchQuery,
+    groupFilter,
+    sourceFilter,
+    maxDelay,
+    minSpeed,
+    maxFraudScore,
+    speedStatusFilter,
+    delayStatusFilter,
+    protocolFilter,
+    residentialType,
+    ipType,
+    qualityStatus,
+    purityTiers,
+    unlockRules,
+    unlockRuleMode,
+    countryFilter,
+    tagFilter,
+    excludeTagFilter
+  ]);
+
+  // 监听查询条件变化：
+  // 1) 首屏 mount 由 isFirstMountRef 跳过，杜绝双请求；
+  // 2) 离散点击控件（分组/来源/状态/协议/纯净度/国家/标签/解锁规则模式/排序/每页数量）0ms 立即请求；
+  // 3) 文本输入控件（搜索/延迟阈值/速度阈值/欺诈分阈值/解锁关键词输入）250ms 防抖请求。
+  useEffect(() => {
+    const unlockPayload = buildUnlockRulesPayload(unlockRules);
+    const unlockDiscreteSig = buildUnlockDiscreteSignature(unlockRules);
+    const unlockKeywordSig = buildUnlockKeywordSignature(unlockRules);
+
+    const currentSnapshot = {
+      discrete: [
+        groupFilter,
+        sourceFilter,
+        speedStatusFilter,
+        delayStatusFilter,
+        protocolFilter,
+        residentialType,
+        ipType,
+        qualityStatus,
+        purityTiers,
+        countryFilter,
+        tagFilter,
+        excludeTagFilter,
+        unlockRuleMode,
+        sortBy,
+        sortOrder,
+        rowsPerPage,
+        unlockDiscreteSig
+      ],
+      typed: [searchQuery, maxDelay, minSpeed, maxFraudScore, unlockKeywordSig],
+      unlockPayload
+    };
+
+    if (isFirstMountRef.current) {
+      isFirstMountRef.current = false;
+      prevQuerySnapshotRef.current = currentSnapshot;
+      return undefined;
+    }
+
+    const prevSnapshot = prevQuerySnapshotRef.current;
+    prevQuerySnapshotRef.current = currentSnapshot;
+
+    const coreDiscreteChanged =
+      !prevSnapshot || currentSnapshot.discrete.slice(0, 16).some((value, index) => !Object.is(value, prevSnapshot.discrete[index]));
+    const coreTypedChanged =
+      Boolean(prevSnapshot) && currentSnapshot.typed.slice(0, 4).some((value, index) => !Object.is(value, prevSnapshot.typed[index]));
+    const unlockPayloadChanged = !prevSnapshot || currentSnapshot.unlockPayload !== prevSnapshot.unlockPayload;
+    const unlockDiscreteChanged =
+      unlockPayloadChanged && (!prevSnapshot || !Object.is(currentSnapshot.discrete[16], prevSnapshot.discrete[16]));
+    const unlockTypedChanged =
+      unlockPayloadChanged && !unlockDiscreteChanged && (!prevSnapshot || !Object.is(currentSnapshot.typed[4], prevSnapshot.typed[4]));
+
+    const forceImmediate = forceImmediateFetchRef.current;
+    forceImmediateFetchRef.current = false;
+
+    const hasDiscreteChange = coreDiscreteChanged || unlockDiscreteChanged || forceImmediate;
+    const hasTypedChange = coreTypedChanged || unlockTypedChanged;
+
+    if (!hasDiscreteChange && !hasTypedChange) {
+      return undefined;
+    }
+
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+
+    const filterParams = {
+      search: searchQuery,
+      group: groupFilter,
+      source: sourceFilter,
+      maxDelay: maxDelay,
+      minSpeed: minSpeed,
+      maxFraudScore: maxFraudScore,
+      speedStatus: speedStatusFilter,
+      delayStatus: delayStatusFilter,
+      protocol: protocolFilter,
+      residentialType: residentialType,
+      ipType: ipType,
+      qualityStatus: qualityStatus,
+      purityTiers: purityTiers,
+      unlockRules: unlockRules,
+      unlockRuleMode: unlockRuleMode,
+      countries: countryFilter,
+      tags: tagFilter,
+      excludeTags: excludeTagFilter,
+      sortBy: sortBy,
+      sortOrder: sortOrder,
+      page: 0, // 筛选/排序/每页数量变化时重置到第一页
+      pageSize: rowsPerPage
+    };
+
+    const runFetch = () => {
+      const shouldClearSelection = pendingFilterClearRef.current;
+      pendingFilterClearRef.current = false;
+      setPage(0);
+      fetchNodes(filterParams, { clearSelection: shouldClearSelection });
+    };
+
+    if (hasDiscreteChange) {
+      runFetch();
+      return undefined;
+    }
+
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      runFetch();
+    }, 250);
+
     return () => {
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
       }
     };
   }, [
@@ -545,16 +838,16 @@ export default function NodeList() {
     rowsPerPage
   ]);
 
-  const showMessage = (message, severity = 'success') => {
-    setSnackbar({ open: true, message, severity });
-  };
+  const copyToClipboard = useCallback(
+    (text) => {
+      navigator.clipboard.writeText(text);
+      showMessage(t('common.copied'));
+    },
+    [showMessage, t]
+  );
 
-  const copyToClipboard = (text) => {
-    navigator.clipboard.writeText(text);
-    showMessage(t('common.copied'));
-  };
-
-  const resetFilters = () => {
+  const resetFilters = useCallback(() => {
+    forceImmediateFetchRef.current = true;
     setSearchQuery('');
     setGroupFilter('');
     setSourceFilter('');
@@ -575,9 +868,10 @@ export default function NodeList() {
     setUnlockRuleMode('or');
     setSortBy('');
     setSortOrder('asc');
-  };
+    setSelectedNodes([]);
+  }, []);
 
-  const getCurrentFilters = () => ({
+  const currentFiltersSnapshot = {
     search: searchQuery,
     group: groupFilter,
     source: sourceFilter,
@@ -600,9 +894,13 @@ export default function NodeList() {
     sortOrder: sortOrder,
     page: page,
     pageSize: rowsPerPage
-  });
+  };
+  const latestFiltersRef = useRef(currentFiltersSnapshot);
+  latestFiltersRef.current = currentFiltersSnapshot;
 
-  const buildNodeListParams = (filters, pagination = {}) => {
+  const getCurrentFilters = useCallback(() => latestFiltersRef.current, []);
+
+  const buildNodeListParams = useCallback((filters, pagination = {}) => {
     const params = {};
     if (filters.search) params.search = filters.search;
     if (filters.group) params.group = filters.group;
@@ -637,78 +935,64 @@ export default function NodeList() {
     if (pagination.page !== undefined) params.page = pagination.page;
     if (pagination.pageSize !== undefined) params.pageSize = pagination.pageSize;
     return params;
-  };
-
-  // 刷新下拉框选项数据
-  const refreshFilterOptions = useCallback(() => {
-    // 刷新国家选项
-    getNodeCountries()
-      .then((res) => {
-        setCountryOptions(res.data || []);
-      })
-      .catch(console.error);
-    // 刷新分组选项
-    getNodeGroups()
-      .then((res) => {
-        setGroupOptions((res.data || []).sort());
-      })
-      .catch(console.error);
-    // 刷新来源选项
-    getNodeSources()
-      .then((res) => {
-        setSourceOptions((res.data || []).sort());
-      })
-      .catch(console.error);
-    // 刷新标签选项
-    getTags()
-      .then((res) => {
-        const tags = res.data || [];
-        setTagOptions(tags);
-        const colorMap = {};
-        tags.forEach((tag) => {
-          colorMap[tag.name] = tag.color || '#1976d2';
-        });
-        setTagColorMap(colorMap);
-      })
-      .catch(console.error);
-    // 刷新协议选项
-    getNodeProtocols()
-      .then((res) => {
-        setProtocolOptions(res.data || []);
-      })
-      .catch(console.error);
   }, []);
 
+  // 刷新下拉框选项数据（失效缓存 + Promise.all 单次 flush）
+  const refreshFilterOptions = useCallback(async () => {
+    invalidateNodeMetadataCache();
+    const [countriesRes, groupsRes, sourcesRes, tagsRes, protocolsRes] = await Promise.all([
+      getNodeCountries().catch((err) => {
+        console.error(err);
+        return null;
+      }),
+      getNodeGroups().catch((err) => {
+        console.error(err);
+        return null;
+      }),
+      getNodeSources().catch((err) => {
+        console.error(err);
+        return null;
+      }),
+      getTags().catch((err) => {
+        console.error(err);
+        return null;
+      }),
+      getNodeProtocols().catch((err) => {
+        console.error(err);
+        return null;
+      })
+    ]);
+
+    const nextMeta = {};
+    if (countriesRes) nextMeta.countries = countriesRes.data || [];
+    if (groupsRes) nextMeta.groups = [...(groupsRes.data || [])].sort();
+    if (sourcesRes) nextMeta.sources = [...(sourcesRes.data || [])].sort();
+    if (tagsRes) {
+      const tags = tagsRes.data || [];
+      nextMeta.tags = tags;
+      nextMeta.tagColorMap = buildTagColorMap(tags);
+    }
+    if (protocolsRes) nextMeta.protocols = protocolsRes.data || [];
+
+    applyMetadataState(nextMeta);
+
+    if (countriesRes && groupsRes && sourcesRes && tagsRes && protocolsRes && latestUnlockMetaRef.current) {
+      nodeMetadataCache = {
+        data: {
+          ...nextMeta,
+          protocolMeta: latestProtocolMetaRef.current,
+          unlockMeta: latestUnlockMetaRef.current
+        },
+        fetchedAt: Date.now(),
+        inFlight: null
+      };
+    }
+  }, [applyMetadataState]);
+
   const handleRefresh = useCallback(() => {
-    fetchNodes(getCurrentFilters());
+    fetchNodes(latestFiltersRef.current);
     refreshFilterOptions();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    fetchNodes,
-    refreshFilterOptions,
-    searchQuery,
-    groupFilter,
-    sourceFilter,
-    maxDelay,
-    minSpeed,
-    maxFraudScore,
-    speedStatusFilter,
-    delayStatusFilter,
-    protocolFilter,
-    countryFilter,
-    tagFilter,
-    excludeTagFilter,
-    residentialType,
-    ipType,
-    qualityStatus,
-    purityTiers,
-    unlockRules,
-    unlockRuleMode,
-    sortBy,
-    sortOrder,
-    page,
-    rowsPerPage
-  ]);
+  }, [fetchNodes, refreshFilterOptions]);
 
   // 监听任务完成，自动刷新节点列表
   useEffect(() => {
@@ -739,18 +1023,19 @@ export default function NodeList() {
     setNodeDialogOpen(true);
   };
 
-  const handleEditNode = (node) => {
+  const handleEditNode = useCallback((node) => {
     setIsEditNode(true);
     setCurrentNode(node);
     setUploadedFiles([]);
     // 解析节点的标签，将字符串转换为标签对象数组
     let nodeTags = [];
     if (node.Tags) {
+      const currentTagOptions = tagOptionsRef.current || [];
       const tagNames = node.Tags.split(',')
-        .map((t) => t.trim())
-        .filter((t) => t);
+        .map((tag) => tag.trim())
+        .filter((tag) => tag);
       nodeTags = tagNames.map((name) => {
-        const found = tagOptions.find((t) => t.name === name);
+        const found = currentTagOptions.find((tag) => tag.name === name);
         return found || { name, color: '#1976d2' };
       });
     }
@@ -764,49 +1049,54 @@ export default function NodeList() {
       tags: nodeTags
     });
     setNodeDialogOpen(true);
-  };
+  }, []);
 
-  const handleOpenRawProtocol = (node) => {
+  const handleOpenRawProtocol = useCallback((node) => {
     setRawProtocolNode(node);
     setRawProtocolDialogOpen(true);
-  };
+  }, []);
 
-  const handleCloseRawProtocol = () => {
+  const handleCloseRawProtocol = useCallback(() => {
     setRawProtocolDialogOpen(false);
     setRawProtocolNode(null);
-  };
+  }, []);
 
-  const handleRawProtocolUpdate = () => {
+  const handleRawProtocolUpdate = useCallback(() => {
     handleRefresh();
-  };
+  }, [handleRefresh]);
 
-  const handleDeleteNode = async (node) => {
-    const displayName = node.EffectiveName || node.Name || node.LinkName;
-    openConfirm(t('nodes.page.confirm.deleteTitle'), t('nodes.page.confirm.deleteOne', { name: displayName }), async () => {
-      try {
-        await deleteNode({ id: node.ID });
-        showMessage(t('nodes.page.messages.deleteSuccess'));
-        handleRefresh();
-      } catch (error) {
-        console.error(error);
-        showMessage(error.message || t('nodes.page.messages.deleteFailed'), 'error');
-      }
-    });
-  };
+  const handleDeleteNode = useCallback(
+    async (node) => {
+      const displayName = node.EffectiveName || node.Name || node.LinkName;
+      openConfirm(t('nodes.page.confirm.deleteTitle'), t('nodes.page.confirm.deleteOne', { name: displayName }), async () => {
+        try {
+          await deleteNode({ id: node.ID });
+          setSelectedNodes((prev) => (prev.some((item) => item.ID === node.ID) ? prev.filter((item) => item.ID !== node.ID) : prev));
+          showMessage(t('nodes.page.messages.deleteSuccess'));
+          handleRefresh();
+        } catch (error) {
+          console.error(error);
+          showMessage(error.message || t('nodes.page.messages.deleteFailed'), 'error');
+        }
+      });
+    },
+    [handleRefresh, openConfirm, showMessage, t]
+  );
 
-  const handleBatchDelete = async () => {
-    if (selectedNodes.length === 0) {
+  const handleBatchDelete = useCallback(async () => {
+    const currentSelected = selectedNodesRef.current;
+    if (currentSelected.length === 0) {
       showMessage(t('nodes.page.messages.selectDeleteRequired'), 'warning');
       return;
     }
     openConfirm(
       t('nodes.page.confirm.batchDeleteTitle'),
-      t('nodes.page.confirm.batchDelete', { count: selectedNodes.length }),
+      t('nodes.page.confirm.batchDelete', { count: currentSelected.length }),
       async () => {
         try {
-          const ids = selectedNodes.map((node) => node.ID);
+          const ids = currentSelected.map((node) => node.ID);
           await deleteNodesBatch(ids);
-          showMessage(t('nodes.page.messages.batchDeleteSuccess', { count: selectedNodes.length }));
+          showMessage(t('nodes.page.messages.batchDeleteSuccess', { count: currentSelected.length }));
           setSelectedNodes([]);
           handleRefresh();
         } catch (error) {
@@ -815,19 +1105,20 @@ export default function NodeList() {
         }
       }
     );
-  };
+  }, [handleRefresh, openConfirm, showMessage, t]);
 
-  const handleBatchExport = async () => {
-    if (selectedNodes.length === 0) {
+  const handleBatchExport = useCallback(async () => {
+    const currentSelected = selectedNodesRef.current;
+    if (currentSelected.length === 0) {
       showMessage(t('nodes.page.messages.selectExportRequired'), 'warning');
       return;
     }
 
     try {
-      let exportNodes = selectedNodes;
-      if (selectedNodes.some((node) => !node.Link)) {
-        const selectedIds = new Set(selectedNodes.map((node) => node.ID));
-        const response = await getNodes(buildNodeListParams(getCurrentFilters(), { page: 1, pageSize: selectedNodes.length }));
+      let exportNodes = currentSelected;
+      if (currentSelected.some((node) => !node.Link)) {
+        const selectedIds = new Set(currentSelected.map((node) => node.ID));
+        const response = await getNodes(buildNodeListParams(getCurrentFilters(), { page: 1, pageSize: currentSelected.length }));
         const allNodes = response.data?.items !== undefined ? response.data.items || [] : response.data || [];
         exportNodes = allNodes.filter((node) => selectedIds.has(node.ID));
       }
@@ -854,17 +1145,17 @@ export default function NodeList() {
       console.error(error);
       showMessage(error.message || t('nodes.page.messages.exportLinksFailed'), 'error');
     }
-  };
+  }, [buildNodeListParams, getCurrentFilters, showMessage, t]);
 
   // 批量修改分组
-  const handleBatchGroup = () => {
-    if (selectedNodes.length === 0) {
+  const handleBatchGroup = useCallback(() => {
+    if (selectedNodesRef.current.length === 0) {
       showMessage(t('nodes.page.messages.selectModifyRequired'), 'warning');
       return;
     }
     setBatchGroupValue('');
     setBatchGroupDialogOpen(true);
-  };
+  }, [showMessage, t]);
 
   const handleSubmitBatchGroup = async () => {
     try {
@@ -874,10 +1165,14 @@ export default function NodeList() {
       setSelectedNodes([]);
       setBatchGroupDialogOpen(false);
       fetchNodes(getCurrentFilters());
-      // 刷新分组选项
-      getNodeGroups().then((res) => {
-        setGroupOptions((res.data || []).sort());
-      });
+      // 刷新分组选项并同步元数据缓存
+      getNodeGroups()
+        .then((res) => {
+          const nextGroups = [...(res.data || [])].sort();
+          setGroupOptions(nextGroups);
+          patchNodeMetadataCache({ groups: nextGroups });
+        })
+        .catch(() => invalidateNodeMetadataCache());
     } catch (error) {
       console.error(error);
       showMessage(error.message || t('nodes.page.messages.batchGroupFailed'), 'error');
@@ -885,15 +1180,15 @@ export default function NodeList() {
   };
 
   // 批量修改前置代理
-  const handleBatchDialerProxy = () => {
-    if (selectedNodes.length === 0) {
+  const handleBatchDialerProxy = useCallback(() => {
+    if (selectedNodesRef.current.length === 0) {
       showMessage(t('nodes.page.messages.selectModifyRequired'), 'warning');
       return;
     }
     setBatchDialerProxyValue('');
     fetchProxyNodes();
     setBatchDialerProxyDialogOpen(true);
-  };
+  }, [fetchProxyNodes, showMessage, t]);
 
   const handleSubmitBatchDialerProxy = async () => {
     try {
@@ -910,14 +1205,14 @@ export default function NodeList() {
   };
 
   // 批量修改来源
-  const handleBatchSource = () => {
-    if (selectedNodes.length === 0) {
+  const handleBatchSource = useCallback(() => {
+    if (selectedNodesRef.current.length === 0) {
       showMessage(t('nodes.page.messages.selectModifyRequired'), 'warning');
       return;
     }
     setBatchSourceValue('');
     setBatchSourceDialogOpen(true);
-  };
+  }, [showMessage, t]);
 
   const handleSubmitBatchSource = async () => {
     try {
@@ -929,10 +1224,14 @@ export default function NodeList() {
       setSelectedNodes([]);
       setBatchSourceDialogOpen(false);
       fetchNodes(getCurrentFilters());
-      // 刷新来源选项
-      getNodeSources().then((res) => {
-        setSourceOptions((res.data || []).sort());
-      });
+      // 刷新来源选项并同步元数据缓存
+      getNodeSources()
+        .then((res) => {
+          const nextSources = [...(res.data || [])].sort();
+          setSourceOptions(nextSources);
+          patchNodeMetadataCache({ sources: nextSources });
+        })
+        .catch(() => invalidateNodeMetadataCache());
     } catch (error) {
       console.error(error);
       showMessage(error.message || t('nodes.page.messages.batchSourceFailed'), 'error');
@@ -940,14 +1239,14 @@ export default function NodeList() {
   };
 
   // 批量修改国家
-  const handleBatchCountry = () => {
-    if (selectedNodes.length === 0) {
+  const handleBatchCountry = useCallback(() => {
+    if (selectedNodesRef.current.length === 0) {
       showMessage(t('nodes.page.messages.selectModifyRequired'), 'warning');
       return;
     }
     setBatchCountryValue('');
     setBatchCountryDialogOpen(true);
-  };
+  }, [showMessage, t]);
 
   const handleSubmitBatchCountry = async () => {
     try {
@@ -957,10 +1256,14 @@ export default function NodeList() {
       setSelectedNodes([]);
       setBatchCountryDialogOpen(false);
       fetchNodes(getCurrentFilters());
-      // 刷新国家选项
-      getNodeCountries().then((res) => {
-        setCountryOptions(res.data || []);
-      });
+      // 刷新国家选项并同步元数据缓存
+      getNodeCountries()
+        .then((res) => {
+          const nextCountries = res.data || [];
+          setCountryOptions(nextCountries);
+          patchNodeMetadataCache({ countries: nextCountries });
+        })
+        .catch(() => invalidateNodeMetadataCache());
     } catch (error) {
       console.error(error);
       showMessage(error.message || t('nodes.page.messages.batchCountryFailed'), 'error');
@@ -968,24 +1271,25 @@ export default function NodeList() {
   };
 
   // 批量设置标签
-  const handleBatchTag = () => {
-    if (selectedNodes.length === 0) {
+  const handleBatchTag = useCallback(() => {
+    if (selectedNodesRef.current.length === 0) {
       showMessage(t('nodes.page.messages.selectTagRequired'), 'warning');
       return;
     }
     setBatchTagValue([]);
     setBatchTagDialogOpen(true);
-  };
+  }, [showMessage, t]);
 
   const handleSubmitBatchTag = async () => {
     try {
       const ids = selectedNodes.map((node) => node.ID);
-      const tagNames = batchTagValue.map((t) => t.name || t);
+      const tagNames = batchTagValue.map((tag) => tag.name || tag);
       // 使用新的批量设置标签API（覆盖模式）
       await batchSetNodeTags({ nodeIds: ids, tagNames: tagNames });
       showMessage(t('nodes.page.messages.batchTagSuccess', { count: selectedNodes.length }));
       setSelectedNodes([]);
       setBatchTagDialogOpen(false);
+      invalidateNodeMetadataCache();
       fetchNodes(getCurrentFilters());
     } catch (error) {
       console.error(error);
@@ -994,23 +1298,24 @@ export default function NodeList() {
   };
 
   // 批量移除标签
-  const handleBatchRemoveTag = () => {
-    if (selectedNodes.length === 0) {
+  const handleBatchRemoveTag = useCallback(() => {
+    if (selectedNodesRef.current.length === 0) {
       showMessage(t('nodes.page.messages.selectRemoveTagRequired'), 'warning');
       return;
     }
     setBatchRemoveTagValue([]);
     setBatchRemoveTagDialogOpen(true);
-  };
+  }, [showMessage, t]);
 
   const handleSubmitBatchRemoveTag = async () => {
     try {
       const ids = selectedNodes.map((node) => node.ID);
-      const tagNames = batchRemoveTagValue.map((t) => t.name || t);
+      const tagNames = batchRemoveTagValue.map((tag) => tag.name || tag);
       await batchRemoveNodeTags({ nodeIds: ids, tagNames: tagNames });
       showMessage(t('nodes.page.messages.batchRemoveTagSuccess', { count: selectedNodes.length }));
       setSelectedNodes([]);
       setBatchRemoveTagDialogOpen(false);
+      invalidateNodeMetadataCache();
       fetchNodes(getCurrentFilters());
     } catch (error) {
       console.error(error);
@@ -1158,14 +1463,32 @@ export default function NodeList() {
       return;
     }
     const ids = selectedNodes.map((node) => node.ID);
+    isBatchProfileSelectRef.current = true;
     setProfileSelectNodeIds(ids);
     setProfileSelectOpen(true);
   };
 
-  const handleSingleSpeedTest = (node) => {
+  const handleSingleSpeedTest = useCallback((node) => {
+    isBatchProfileSelectRef.current = false;
     setProfileSelectNodeIds([node.ID]);
     setProfileSelectOpen(true);
-  };
+  }, []);
+
+  const handleProfileSelectClose = useCallback(() => {
+    setProfileSelectOpen(false);
+    isBatchProfileSelectRef.current = false;
+  }, []);
+
+  const handleProfileSelectSuccess = useCallback(
+    (message, severity = 'success') => {
+      showMessage(message, severity);
+      if (severity !== 'error' && isBatchProfileSelectRef.current) {
+        setSelectedNodes([]);
+        isBatchProfileSelectRef.current = false;
+      }
+    },
+    [showMessage]
+  );
 
   // 当前页选中统计（O(n)）
   const currentPageCount = filteredNodes.length;
@@ -1179,84 +1502,119 @@ export default function NodeList() {
     return count;
   }, [filteredNodes, selectedNodes]);
 
-  // 全选 / 取消全选当前页（保留其他页已选节点，支持翻页累加）
-  const handleSelectCurrentPage = (event) => {
+  // 全选 / 取消全选当前页（单页结果全量替换/清空，多页时保留其他页已选节点支持翻页累加）
+  const handleSelectCurrentPage = useCallback((event) => {
     const checked = Boolean(event?.target?.checked);
-    if (filteredNodes.length === 0) return;
+    const pageNodes = filteredNodesRef.current;
+    if (pageNodes.length === 0) return;
+
+    const isSinglePage = totalItemsRef.current <= pageNodes.length;
 
     if (checked) {
-      setSelectedNodes((prev) => {
-        const existingIds = new Set(prev.map((n) => n.ID));
-        const additions = filteredNodes.filter((node) => !existingIds.has(node.ID));
-        return additions.length > 0 ? [...prev, ...additions] : prev;
-      });
+      if (isSinglePage) {
+        setSelectedNodes([...pageNodes]);
+      } else {
+        setSelectedNodes((prev) => {
+          const existingIds = new Set(prev.map((n) => n.ID));
+          const additions = pageNodes.filter((node) => !existingIds.has(node.ID));
+          return additions.length > 0 ? [...prev, ...additions] : prev;
+        });
+      }
+    } else if (isSinglePage) {
+      setSelectedNodes([]);
     } else {
-      const currentPageIds = new Set(filteredNodes.map((node) => node.ID));
+      const currentPageIds = new Set(pageNodes.map((node) => node.ID));
       setSelectedNodes((prev) => prev.filter((node) => !currentPageIds.has(node.ID)));
     }
-  };
+  }, []);
 
   // 选择所有（获取符合当前筛选条件的所有节点ID）
-  const handleSelectAll = async (event) => {
-    if (event.target.checked) {
-      try {
-        // 从后端获取所有符合筛选条件的节点ID
-        const filters = getCurrentFilters();
-        const params = {};
-        if (filters.search) params.search = filters.search;
-        if (filters.group) params.group = filters.group;
-        if (filters.source) params.source = filters.source;
-        if (filters.maxDelay) params.maxDelay = filters.maxDelay;
-        if (filters.minSpeed) params.minSpeed = filters.minSpeed;
-        if (filters.maxFraudScore) params.maxFraudScore = filters.maxFraudScore;
-        if (filters.speedStatus) params.speedStatus = filters.speedStatus;
-        if (filters.delayStatus) params.delayStatus = filters.delayStatus;
-        if (filters.protocol) params.protocol = filters.protocol;
-        if (filters.residentialType) params.residentialType = filters.residentialType;
-        if (filters.ipType) params.ipType = filters.ipType;
-        if (filters.qualityStatus) params.qualityStatus = filters.qualityStatus;
-        if (filters.purityTiers && filters.purityTiers.length > 0) {
-          params['purityTiers[]'] = filters.purityTiers;
-        }
-        if (filters.unlockRules?.some((rule) => rule.provider || rule.status || rule.keyword)) {
-          params.unlockRules = buildUnlockRulesPayload(filters.unlockRules);
-          params.unlockRuleMode = filters.unlockRuleMode || 'or';
-        }
-        if (filters.countries && filters.countries.length > 0) {
-          params['countries[]'] = filters.countries;
-        }
-        if (filters.tags && filters.tags.length > 0) {
-          params['tags[]'] = filters.tags.map((t) => t.name || t);
-        }
-        if (filters.excludeTags && filters.excludeTags.length > 0) {
-          params['excludeTags[]'] = filters.excludeTags.map((t) => t.name || t);
-        }
+  const handleSelectAll = useCallback(
+    async (event) => {
+      if (event.target.checked) {
+        const currentFilterVersion = filterVersionRef.current;
+        try {
+          // 从后端获取所有符合筛选条件的节点ID
+          const filters = getCurrentFilters();
+          const params = {};
+          if (filters.search) params.search = filters.search;
+          if (filters.group) params.group = filters.group;
+          if (filters.source) params.source = filters.source;
+          if (filters.maxDelay) params.maxDelay = filters.maxDelay;
+          if (filters.minSpeed) params.minSpeed = filters.minSpeed;
+          if (filters.maxFraudScore) params.maxFraudScore = filters.maxFraudScore;
+          if (filters.speedStatus) params.speedStatus = filters.speedStatus;
+          if (filters.delayStatus) params.delayStatus = filters.delayStatus;
+          if (filters.protocol) params.protocol = filters.protocol;
+          if (filters.residentialType) params.residentialType = filters.residentialType;
+          if (filters.ipType) params.ipType = filters.ipType;
+          if (filters.qualityStatus) params.qualityStatus = filters.qualityStatus;
+          if (filters.purityTiers && filters.purityTiers.length > 0) {
+            params['purityTiers[]'] = filters.purityTiers;
+          }
+          if (filters.unlockRules?.some((rule) => rule.provider || rule.status || rule.keyword)) {
+            params.unlockRules = buildUnlockRulesPayload(filters.unlockRules);
+            params.unlockRuleMode = filters.unlockRuleMode || 'or';
+          }
+          if (filters.countries && filters.countries.length > 0) {
+            params['countries[]'] = filters.countries;
+          }
+          if (filters.tags && filters.tags.length > 0) {
+            params['tags[]'] = filters.tags.map((tag) => tag.name || tag);
+          }
+          if (filters.excludeTags && filters.excludeTags.length > 0) {
+            params['excludeTags[]'] = filters.excludeTags.map((tag) => tag.name || tag);
+          }
 
-        const response = await getNodeIds(params);
-        const allIds = response.data || [];
+          const response = await getNodeIds(params);
+          if (filterVersionRef.current !== currentFilterVersion) return;
+          const allIds = response.data || [];
 
-        // 将ID转换为节点对象（只包含ID，用于后续操作）
-        const selectedObjs = allIds.map((id) => ({ ID: id }));
-        setSelectedNodes(selectedObjs);
-        showMessage(t('nodes.page.messages.selectedAll', { count: allIds.length }));
-      } catch (error) {
-        console.error('获取所有节点ID失败:', error);
-        // 回退方案：只选择当前页
-        setSelectedNodes(filteredNodes);
+          // 将ID转换为节点对象（只包含ID，用于后续操作）
+          const selectedObjs = allIds.map((id) => ({ ID: id }));
+          setSelectedNodes(selectedObjs);
+          showMessage(t('nodes.page.messages.selectedAll', { count: allIds.length }));
+        } catch (error) {
+          if (filterVersionRef.current !== currentFilterVersion) return;
+          console.error('获取所有节点ID失败:', error);
+          // 回退方案：只选择当前页
+          setSelectedNodes([...filteredNodesRef.current]);
+        }
+      } else {
+        setSelectedNodes([]);
       }
-    } else {
-      setSelectedNodes([]);
-    }
-  };
+    },
+    [getCurrentFilters, showMessage, t]
+  );
 
-  const handleSelectNode = (node) => {
-    const isSelected = selectedNodes.some((n) => n.ID === node.ID);
-    if (isSelected) {
-      setSelectedNodes(selectedNodes.filter((n) => n.ID !== node.ID));
-    } else {
-      setSelectedNodes([...selectedNodes, node]);
-    }
-  };
+  const handleClearSelection = useCallback(() => {
+    setSelectedNodes([]);
+  }, []);
+
+  const handleSelectNode = useCallback((node) => {
+    setSelectedNodes((prev) => {
+      const isSelected = prev.some((n) => n.ID === node.ID);
+      if (isSelected) {
+        return prev.filter((n) => n.ID !== node.ID);
+      }
+      return [...prev, node];
+    });
+  }, []);
+
+  const handleIPClick = useCallback((ip) => {
+    setSelectedIP(ip);
+    setIpDialogOpen(true);
+  }, []);
+
+  const handleViewDetails = useCallback((node) => {
+    setDetailsNode(node);
+    setDetailsPanelOpen(true);
+  }, []);
+
+  const handleCloseDetailsPanel = useCallback(() => {
+    setDetailsPanelOpen(false);
+    setDetailsNode(null);
+  }, []);
 
   const resolveTagFilterOption = useCallback(
     (tagName) => {
@@ -1300,21 +1658,24 @@ export default function NodeList() {
   );
 
   // 排序处理
-  const handleSort = (field) => {
-    if (sortBy === field) {
-      // 如果点击同一列，切换排序顺序或清除排序
-      if (sortOrder === 'asc') {
-        setSortOrder('desc');
+  const handleSort = useCallback(
+    (field) => {
+      if (sortBy === field) {
+        // 如果点击同一列，切换排序顺序或清除排序
+        if (sortOrder === 'asc') {
+          setSortOrder('desc');
+        } else {
+          setSortBy('');
+          setSortOrder('asc');
+        }
       } else {
-        setSortBy('');
+        // 如果点击不同列，设置新的排序
+        setSortBy(field);
         setSortOrder('asc');
       }
-    } else {
-      // 如果点击不同列，设置新的排序
-      setSortBy(field);
-      setSortOrder('asc');
-    }
-  };
+    },
+    [sortBy, sortOrder]
+  );
 
   // 列宽调整处理
   const handleColumnResize = useCallback((columnKey, newWidth) => {
@@ -1502,7 +1863,7 @@ export default function NodeList() {
         currentPageSelectedCount={currentPageSelectedCount}
         onSelectCurrentPage={handleSelectCurrentPage}
         onSelectAll={handleSelectAll}
-        onClearSelection={() => setSelectedNodes([])}
+        onClearSelection={handleClearSelection}
         onDelete={handleBatchDelete}
         onGroup={handleBatchGroup}
         onSource={handleBatchSource}
@@ -1532,17 +1893,11 @@ export default function NodeList() {
           tagColorMap={tagColorMap}
           protocolMeta={protocolMeta}
           onSelect={handleSelectNode}
-          onIPClick={(ip) => {
-            setSelectedIP(ip);
-            setIpDialogOpen(true);
-          }}
+          onIPClick={handleIPClick}
           onCopy={copyToClipboard}
           onQuickIncludeTag={handleQuickIncludeTag}
           onQuickExcludeTag={handleQuickExcludeTag}
-          onViewDetails={(node) => {
-            setDetailsNode(node);
-            setDetailsPanelOpen(true);
-          }}
+          onViewDetails={handleViewDetails}
         />
       ) : (
         <NodeTable
@@ -1561,18 +1916,12 @@ export default function NodeList() {
           onSort={handleSort}
           onSpeedTest={handleSingleSpeedTest}
           onCopy={copyToClipboard}
-          onIPClick={(ip) => {
-            setSelectedIP(ip);
-            setIpDialogOpen(true);
-          }}
+          onIPClick={handleIPClick}
           onEdit={handleEditNode}
           onDelete={handleDeleteNode}
           onQuickIncludeTag={handleQuickIncludeTag}
           onQuickExcludeTag={handleQuickExcludeTag}
-          onViewDetails={(node) => {
-            setDetailsNode(node);
-            setDetailsPanelOpen(true);
-          }}
+          onViewDetails={handleViewDetails}
           onColumnResize={handleColumnResize}
           onOpenRawProtocol={handleOpenRawProtocol}
         />
@@ -1589,213 +1938,226 @@ export default function NodeList() {
         }}
         onPageSizeChange={(e) => {
           const newValue = parseInt(e.target.value, 10);
-          setRowsPerPage(newValue);
           localStorage.setItem('nodes_rowsPerPage', newValue);
           setPage(0);
-          // 触发数据重新加载
-          fetchNodes({ ...getCurrentFilters(), page: 0, pageSize: newValue });
+          setRowsPerPage(newValue);
         }}
         pageSizeOptions={[10, 20, 50, 100]}
       />
 
-      {/* 添加/编辑节点对话框 */}
-      <NodeDialog
-        open={nodeDialogOpen}
-        isEdit={isEditNode}
-        nodeForm={nodeForm}
-        setNodeForm={setNodeForm}
-        uploadedFiles={uploadedFiles}
-        setUploadedFiles={setUploadedFiles}
-        submitting={submittingNode}
-        groupOptions={groupOptions}
-        proxyNodeOptions={proxyNodeOptions}
-        loadingProxyNodes={loadingProxyNodes}
-        tagOptions={tagOptions}
-        onClose={handleCloseNodeDialog}
-        onSubmit={handleSubmitNode}
-        onFetchProxyNodes={fetchProxyNodes}
-      />
+      {/* 按需挂载对话框与抽屉：关闭时不挂载 17 组重量级 MUI 子树 */}
+      {nodeDialogOpen && (
+        <NodeDialog
+          open={nodeDialogOpen}
+          isEdit={isEditNode}
+          nodeForm={nodeForm}
+          setNodeForm={setNodeForm}
+          uploadedFiles={uploadedFiles}
+          setUploadedFiles={setUploadedFiles}
+          submitting={submittingNode}
+          groupOptions={groupOptions}
+          proxyNodeOptions={proxyNodeOptions}
+          loadingProxyNodes={loadingProxyNodes}
+          tagOptions={tagOptions}
+          onClose={handleCloseNodeDialog}
+          onSubmit={handleSubmitNode}
+          onFetchProxyNodes={fetchProxyNodes}
+        />
+      )}
 
-      {/* 测速设置对话框 */}
-      <SpeedTestDialog
-        open={speedTestDialogOpen}
-        speedTestForm={speedTestForm}
-        setSpeedTestForm={setSpeedTestForm}
-        groupOptions={groupOptions}
-        tagOptions={tagOptions}
-        onClose={() => setSpeedTestDialogOpen(false)}
-        onSubmit={handleSubmitSpeedTest}
-        onRunSpeedTest={handleRunSpeedTest}
-        onModeChange={handleSpeedModeChange}
-      />
+      {speedTestDialogOpen && (
+        <SpeedTestDialog
+          open={speedTestDialogOpen}
+          speedTestForm={speedTestForm}
+          setSpeedTestForm={setSpeedTestForm}
+          groupOptions={groupOptions}
+          tagOptions={tagOptions}
+          onClose={() => setSpeedTestDialogOpen(false)}
+          onSubmit={handleSubmitSpeedTest}
+          onRunSpeedTest={handleRunSpeedTest}
+          onModeChange={handleSpeedModeChange}
+        />
+      )}
 
-      {/* 策略管理抽屉 */}
-      <NodeCheckProfilesDrawer
-        open={profilesDrawerOpen}
-        onClose={() => setProfilesDrawerOpen(false)}
-        groupOptions={groupOptions}
-        tagOptions={tagOptions}
-        onMessage={showMessage}
-      />
+      {profilesDrawerOpen && (
+        <NodeCheckProfilesDrawer
+          open={profilesDrawerOpen}
+          onClose={() => setProfilesDrawerOpen(false)}
+          groupOptions={groupOptions}
+          tagOptions={tagOptions}
+          onMessage={showMessage}
+        />
+      )}
 
-      {/* 策略选择对话框 */}
-      <ProfileSelectDialog
-        open={profileSelectOpen}
-        onClose={() => setProfileSelectOpen(false)}
-        nodeIds={profileSelectNodeIds}
-        onSuccess={showMessage}
-        onOpenSettings={() => setProfilesDrawerOpen(true)}
-      />
+      {profileSelectOpen && (
+        <ProfileSelectDialog
+          open={profileSelectOpen}
+          onClose={handleProfileSelectClose}
+          nodeIds={profileSelectNodeIds}
+          onSuccess={handleProfileSelectSuccess}
+          onOpenSettings={() => setProfilesDrawerOpen(true)}
+        />
+      )}
 
-      {/* 批量修改分组对话框 */}
-      <BatchGroupDialog
-        open={batchGroupDialogOpen}
-        selectedCount={selectedNodes.length}
-        value={batchGroupValue}
-        setValue={setBatchGroupValue}
-        groupOptions={groupOptions}
-        onClose={() => setBatchGroupDialogOpen(false)}
-        onSubmit={handleSubmitBatchGroup}
-      />
+      {batchGroupDialogOpen && (
+        <BatchGroupDialog
+          open={batchGroupDialogOpen}
+          selectedCount={selectedNodes.length}
+          value={batchGroupValue}
+          setValue={setBatchGroupValue}
+          groupOptions={groupOptions}
+          onClose={() => setBatchGroupDialogOpen(false)}
+          onSubmit={handleSubmitBatchGroup}
+        />
+      )}
 
-      {/* 批量修改前置代理对话框 */}
-      <BatchDialerProxyDialog
-        open={batchDialerProxyDialogOpen}
-        selectedCount={selectedNodes.length}
-        value={batchDialerProxyValue}
-        setValue={setBatchDialerProxyValue}
-        proxyNodeOptions={proxyNodeOptions}
-        loadingProxyNodes={loadingProxyNodes}
-        onClose={() => setBatchDialerProxyDialogOpen(false)}
-        onSubmit={handleSubmitBatchDialerProxy}
-      />
+      {batchDialerProxyDialogOpen && (
+        <BatchDialerProxyDialog
+          open={batchDialerProxyDialogOpen}
+          selectedCount={selectedNodes.length}
+          value={batchDialerProxyValue}
+          setValue={setBatchDialerProxyValue}
+          proxyNodeOptions={proxyNodeOptions}
+          loadingProxyNodes={loadingProxyNodes}
+          onClose={() => setBatchDialerProxyDialogOpen(false)}
+          onSubmit={handleSubmitBatchDialerProxy}
+        />
+      )}
 
-      {/* 批量设置标签对话框 */}
-      <BatchTagDialog
-        open={batchTagDialogOpen}
-        selectedCount={selectedNodes.length}
-        value={batchTagValue}
-        setValue={setBatchTagValue}
-        tagOptions={tagOptions}
-        onClose={() => setBatchTagDialogOpen(false)}
-        onSubmit={handleSubmitBatchTag}
-      />
+      {batchTagDialogOpen && (
+        <BatchTagDialog
+          open={batchTagDialogOpen}
+          selectedCount={selectedNodes.length}
+          value={batchTagValue}
+          setValue={setBatchTagValue}
+          tagOptions={tagOptions}
+          onClose={() => setBatchTagDialogOpen(false)}
+          onSubmit={handleSubmitBatchTag}
+        />
+      )}
 
-      {/* 批量移除标签对话框 */}
-      <BatchRemoveTagDialog
-        open={batchRemoveTagDialogOpen}
-        selectedCount={selectedNodes.length}
-        value={batchRemoveTagValue}
-        setValue={setBatchRemoveTagValue}
-        tagOptions={tagOptions}
-        onClose={() => setBatchRemoveTagDialogOpen(false)}
-        onSubmit={handleSubmitBatchRemoveTag}
-      />
+      {batchRemoveTagDialogOpen && (
+        <BatchRemoveTagDialog
+          open={batchRemoveTagDialogOpen}
+          selectedCount={selectedNodes.length}
+          value={batchRemoveTagValue}
+          setValue={setBatchRemoveTagValue}
+          tagOptions={tagOptions}
+          onClose={() => setBatchRemoveTagDialogOpen(false)}
+          onSubmit={handleSubmitBatchRemoveTag}
+        />
+      )}
 
-      {/* 批量修改来源对话框 */}
-      <BatchSourceDialog
-        open={batchSourceDialogOpen}
-        selectedCount={selectedNodes.length}
-        value={batchSourceValue}
-        setValue={setBatchSourceValue}
-        sourceOptions={sourceOptions}
-        onClose={() => setBatchSourceDialogOpen(false)}
-        onSubmit={handleSubmitBatchSource}
-      />
+      {batchSourceDialogOpen && (
+        <BatchSourceDialog
+          open={batchSourceDialogOpen}
+          selectedCount={selectedNodes.length}
+          value={batchSourceValue}
+          setValue={setBatchSourceValue}
+          sourceOptions={sourceOptions}
+          onClose={() => setBatchSourceDialogOpen(false)}
+          onSubmit={handleSubmitBatchSource}
+        />
+      )}
 
-      {/* 批量修改国家对话框 */}
-      <BatchCountryDialog
-        open={batchCountryDialogOpen}
-        selectedCount={selectedNodes.length}
-        value={batchCountryValue}
-        setValue={setBatchCountryValue}
-        countryOptions={countryOptions}
-        onClose={() => setBatchCountryDialogOpen(false)}
-        onSubmit={handleSubmitBatchCountry}
-      />
+      {batchCountryDialogOpen && (
+        <BatchCountryDialog
+          open={batchCountryDialogOpen}
+          selectedCount={selectedNodes.length}
+          value={batchCountryValue}
+          setValue={setBatchCountryValue}
+          countryOptions={countryOptions}
+          onClose={() => setBatchCountryDialogOpen(false)}
+          onSubmit={handleSubmitBatchCountry}
+        />
+      )}
 
-      {/* IP详情弹窗 */}
-      <IPDetailsDialog open={ipDialogOpen} onClose={() => setIpDialogOpen(false)} ip={selectedIP} onCopy={copyToClipboard} />
+      {ipDialogOpen && (
+        <IPDetailsDialog open={ipDialogOpen} onClose={() => setIpDialogOpen(false)} ip={selectedIP} onCopy={copyToClipboard} />
+      )}
 
-      {/* 节点详情面板 */}
-      <NodeDetailsPanel
-        open={detailsPanelOpen}
-        node={detailsNode}
-        tagColorMap={tagColorMap}
-        protocolMeta={protocolMeta}
-        onClose={() => setDetailsPanelOpen(false)}
-        onSpeedTest={handleSingleSpeedTest}
-        onCopy={copyToClipboard}
-        onEdit={handleEditNode}
-        onDelete={handleDeleteNode}
-        onIPClick={(ip) => {
-          setSelectedIP(ip);
-          setIpDialogOpen(true);
-        }}
-        onNodeUpdate={(updatedNode) => {
-          if (updatedNode) {
-            setDetailsNode(updatedNode);
-          }
-          // 节点信息更新后刷新列表
-          fetchNodes(getCurrentFilters());
-        }}
-        showMessage={showMessage}
-        onOpenRawProtocol={handleOpenRawProtocol}
-        onOpenPuritySettings={() => setPuritySettingsOpen(true)}
-      />
+      {detailsPanelOpen && detailsNode && (
+        <NodeDetailsPanel
+          open={detailsPanelOpen}
+          node={detailsNode}
+          tagColorMap={tagColorMap}
+          protocolMeta={protocolMeta}
+          onClose={handleCloseDetailsPanel}
+          onSpeedTest={handleSingleSpeedTest}
+          onCopy={copyToClipboard}
+          onEdit={handleEditNode}
+          onDelete={handleDeleteNode}
+          onIPClick={handleIPClick}
+          onNodeUpdate={(updatedNode) => {
+            if (updatedNode) {
+              setDetailsNode(updatedNode);
+            }
+            // 节点信息更新后刷新列表
+            fetchNodes(getCurrentFilters());
+          }}
+          showMessage={showMessage}
+          onOpenRawProtocol={handleOpenRawProtocol}
+          onOpenPuritySettings={() => setPuritySettingsOpen(true)}
+        />
+      )}
 
-      {/* 独立 IP 纯净度观测台弹窗 */}
-      <IpObservatoryDialog
-        open={observatoryOpen}
-        initialIp={observatoryInitialIp}
-        onClose={() => setObservatoryOpen(false)}
-        onOpenSettings={() => setPuritySettingsOpen(true)}
-        onNodesUpdated={() => fetchNodes(getCurrentFilters())}
-        onCopy={copyToClipboard}
-        showMessage={showMessage}
-      />
+      {observatoryOpen && (
+        <IpObservatoryDialog
+          open={observatoryOpen}
+          initialIp={observatoryInitialIp}
+          onClose={() => setObservatoryOpen(false)}
+          onOpenSettings={() => setPuritySettingsOpen(true)}
+          onNodesUpdated={() => fetchNodes(getCurrentFilters())}
+          onCopy={copyToClipboard}
+          showMessage={showMessage}
+        />
+      )}
 
-      {/* IP 纯净度引擎 & API Key 设置抽屉 */}
-      <PuritySettingsDrawer open={puritySettingsOpen} onClose={() => setPuritySettingsOpen(false)} showMessage={showMessage} />
+      {puritySettingsOpen && (
+        <PuritySettingsDrawer open={puritySettingsOpen} onClose={() => setPuritySettingsOpen(false)} showMessage={showMessage} />
+      )}
 
-      {/* 原始协议对话框 */}
-      <NodeRawProtocolDialog
-        open={rawProtocolDialogOpen}
-        node={rawProtocolNode}
-        protocolMeta={protocolMeta}
-        onClose={handleCloseRawProtocol}
-        onUpdate={handleRawProtocolUpdate}
-        showMessage={showMessage}
-      />
+      {rawProtocolDialogOpen && rawProtocolNode && (
+        <NodeRawProtocolDialog
+          open={rawProtocolDialogOpen}
+          node={rawProtocolNode}
+          protocolMeta={protocolMeta}
+          onClose={handleCloseRawProtocol}
+          onUpdate={handleRawProtocolUpdate}
+          showMessage={showMessage}
+        />
+      )}
 
-      {/* 添加结果汇总弹窗 */}
-      <NodeAddResultDialog
-        open={addResultDialogOpen}
-        result={addResult}
-        onClose={() => {
-          setAddResultDialogOpen(false);
-          setAddResult(null);
-        }}
-      />
+      {addResultDialogOpen && (
+        <NodeAddResultDialog
+          open={addResultDialogOpen}
+          result={addResult}
+          onClose={() => {
+            setAddResultDialogOpen(false);
+            setAddResult(null);
+          }}
+        />
+      )}
 
       {/* 提示消息 */}
       <Snackbar
         open={snackbar.open}
         autoHideDuration={3000}
-        onClose={() => setSnackbar({ ...snackbar, open: false })}
+        onClose={() => setSnackbar((prev) => ({ ...prev, open: false }))}
         anchorOrigin={{ vertical: 'top', horizontal: 'center' }}
       >
         <Alert severity={snackbar.severity}>{snackbar.message}</Alert>
       </Snackbar>
 
-      {/* 确认对话框 */}
-      <ConfirmDialog
-        open={confirmOpen}
-        title={confirmInfo.title}
-        content={confirmInfo.content}
-        onClose={handleConfirmClose}
-        onConfirm={confirmInfo.action}
-      />
+      {confirmOpen && (
+        <ConfirmDialog
+          open={confirmOpen}
+          title={confirmInfo.title}
+          content={confirmInfo.content}
+          onClose={handleConfirmClose}
+          onConfirm={confirmInfo.action}
+        />
+      )}
     </MainCard>
   );
 }

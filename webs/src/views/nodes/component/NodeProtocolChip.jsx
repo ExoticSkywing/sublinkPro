@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import PropTypes from 'prop-types';
 
 // material-ui
@@ -11,13 +12,9 @@ import { useTranslation } from 'react-i18next';
 import { resolveProtocolPresentationFromLink } from 'utils/protocolPresentation';
 import { getNodeThemeTokens } from '../nodeTheme';
 
-export default function NodeProtocolChip({ link, protocolMeta, maxWidth = 92 }) {
-  const theme = useTheme();
-  const { t } = useTranslation();
-  const { isDark } = useResolvedColorScheme();
-  const tokens = getNodeThemeTokens(theme, isDark);
+const NodeProtocolChipView = memo(function NodeProtocolChipView({ link, protocolMeta, maxWidth, fallbackColor, isDark, t }) {
   const protocol = resolveProtocolPresentationFromLink(link, protocolMeta);
-  const chipColor = protocol.color || tokens.palette.primary.main;
+  const chipColor = protocol.color || fallbackColor;
 
   return (
     <Tooltip title={t('nodes.protocol.tooltip', { protocol: protocol.label })}>
@@ -40,10 +37,65 @@ export default function NodeProtocolChip({ link, protocolMeta, maxWidth = 92 }) 
       />
     </Tooltip>
   );
+});
+
+NodeProtocolChipView.propTypes = {
+  link: PropTypes.string,
+  protocolMeta: PropTypes.array,
+  maxWidth: PropTypes.oneOfType([PropTypes.number, PropTypes.string]),
+  fallbackColor: PropTypes.string.isRequired,
+  isDark: PropTypes.bool.isRequired,
+  t: PropTypes.func.isRequired
+};
+
+function NodeProtocolChipStandalone({ link, protocolMeta, maxWidth = 92 }) {
+  const theme = useTheme();
+  const { t } = useTranslation();
+  const { isDark } = useResolvedColorScheme();
+  const tokens = getNodeThemeTokens(theme, isDark);
+
+  return (
+    <NodeProtocolChipView
+      link={link}
+      protocolMeta={protocolMeta}
+      maxWidth={maxWidth}
+      fallbackColor={tokens.palette.primary.main}
+      isDark={isDark}
+      t={t}
+    />
+  );
 }
 
-NodeProtocolChip.propTypes = {
+NodeProtocolChipStandalone.propTypes = {
   link: PropTypes.string,
   protocolMeta: PropTypes.array,
   maxWidth: PropTypes.oneOfType([PropTypes.number, PropTypes.string])
 };
+
+const NodeProtocolChip = memo(function NodeProtocolChip({ link, protocolMeta, maxWidth = 92, themeTokens, isDark, t }) {
+  if (themeTokens && isDark !== undefined && t) {
+    return (
+      <NodeProtocolChipView
+        link={link}
+        protocolMeta={protocolMeta}
+        maxWidth={maxWidth}
+        fallbackColor={themeTokens.palette.primary.main}
+        isDark={isDark}
+        t={t}
+      />
+    );
+  }
+
+  return <NodeProtocolChipStandalone link={link} protocolMeta={protocolMeta} maxWidth={maxWidth} />;
+});
+
+NodeProtocolChip.propTypes = {
+  link: PropTypes.string,
+  protocolMeta: PropTypes.array,
+  maxWidth: PropTypes.oneOfType([PropTypes.number, PropTypes.string]),
+  themeTokens: PropTypes.object,
+  isDark: PropTypes.bool,
+  t: PropTypes.func
+};
+
+export default NodeProtocolChip;

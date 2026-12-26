@@ -864,3 +864,346 @@ func TestEnrichBatchRespectsQualitySkippedAndForceRefresh(t *testing.T) {
 		t.Fatalf("ForceRefresh=true should bypass 7-day cache and re-query L2 (2/2), got %d/%d", ipQueryCalls.Load(), proxyCheckCalls.Load())
 	}
 }
+
+func TestBatchL2DirectFirstSkipsProxyAndFallsBackAndKeepsIPPureProxyOnly(t *testing.T) {
+	if BatchL2MaxConcurrency != 12 {
+		t.Fatalf("BatchL2MaxConcurrency = %d, want 12", BatchL2MaxConcurrency)
+	}
+
+	t.Run("direct success skips proxy adapter and proxy transport completely when retryIPPure is false", func(t *testing.T) {
+		setupPurityServiceTestDB(t)
+		ResetV2SourceCacheForTest()
+
+		var directIQ, directPC, directIPPure, proxyHits, adapterBuilds atomic.Int32
+		directRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			host := strings.ToLower(r.URL.Host)
+			switch {
+			case strings.Contains(host, "ippure.com"):
+				directIPPure.Add(1)
+				return jsonResponse(http.StatusForbidden, `{"error":"must never query IPPure directly"}`), nil
+			case strings.Contains(host, "ipquery.io"):
+				directIQ.Add(1)
+				return jsonResponse(http.StatusOK, `{"ip":"203.0.113.101","isp":{"asn":"AS4760","org":"HKT","isp":"HKT"},"risk":{"risk_score":5,"is_datacenter":false}}`), nil
+			case strings.Contains(host, "proxycheck.io"):
+				directPC.Add(1)
+				return jsonResponse(http.StatusOK, `{"status":"ok","203.0.113.101":{"proxy":"no","type":"Residential","risk":6,"provider":"HKT","isocode":"HK"}}`), nil
+			case strings.Contains(host, "api.ipapi.is"):
+				return jsonResponse(http.StatusOK, `{"ip":"203.0.113.101","is_datacenter":false,"is_proxy":false,"company":{"name":"HKT","type":"isp"},"asn":{"asn":4760,"org":"HKT","type":"isp"},"location":{"country_code":"HK"}}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			}
+		})
+		proxyRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			proxyHits.Add(1)
+			return jsonResponse(http.StatusInternalServerError, `{"error":"proxy should not be dialed"}`), nil
+		})
+
+		proxy := testutil.NewTrackingProxy(t, "")
+		t.Cleanup(SetDefaultClientForTest(NewClient(ClientConfig{
+			Transport:       proxyRT,
+			DirectTransport: directRT,
+			V2Transport:     directRT,
+		})))
+		t.Cleanup(SetAdapterFactoryForTest(func(node models.Node) (constant.Proxy, error) {
+			adapterBuilds.Add(1)
+			return proxy, nil
+		}))
+
+		nodes := []models.Node{
+			{ID: 1, Name: "cn-bgp-1", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.0.1:8388#n1"},
+		}
+		results := []models.SpeedTestResult{
+			{
+				NodeID:        1,
+				DelayStatus:   constants.StatusSuccess,
+				LandingIP:     "203.0.113.101",
+				QualityStatus: models.QualityStatusSuccess,
+				FraudScore:    6,
+				IsResidential: true,
+			},
+		}
+
+		enriched := EnrichSpeedTestBatchPurityWithOptions(context.Background(), nodes, results, BatchEnrichOptions{
+			AllowNetwork:  true,
+			DetectQuality: true,
+		})
+		if len(enriched) != 1 {
+			t.Fatalf("expected 1 enriched IP, got %d", len(enriched))
+		}
+		if adapterBuilds.Load() != 0 {
+			t.Fatalf("direct success with retryIPPure=false must NOT build proxyAdapter, got %d calls", adapterBuilds.Load())
+		}
+		if proxyHits.Load() != 0 {
+			t.Fatalf("direct success must NOT hit proxy transport, got %d hits", proxyHits.Load())
+		}
+		if directIPPure.Load() != 0 {
+			t.Fatalf("IPPure must NEVER be queried directly, got %d hits", directIPPure.Load())
+		}
+		if directIQ.Load() != 1 || directPC.Load() != 1 {
+			t.Fatalf("expected direct ipquery=1 proxycheck=1, got %d/%d", directIQ.Load(), directPC.Load())
+		}
+		if results[0].PurityTier != models.PurityTierS {
+			t.Fatalf("expected S tier, got %q (score=%d)", results[0].PurityTier, results[0].PurityScore)
+		}
+	})
+
+	t.Run("direct 429 falls back to proxy only for missing source", func(t *testing.T) {
+		setupPurityServiceTestDB(t)
+		ResetV2SourceCacheForTest()
+
+		var directIQ, directPC, proxyIQ, proxyPC, proxyIPPure, adapterBuilds atomic.Int32
+		directRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			host := strings.ToLower(r.URL.Host)
+			switch {
+			case strings.Contains(host, "ipquery.io"):
+				directIQ.Add(1)
+				return jsonResponse(http.StatusOK, `{"ip":"203.0.113.102","isp":{"asn":"AS4760","org":"HKT","isp":"HKT"},"risk":{"risk_score":7,"is_datacenter":false}}`), nil
+			case strings.Contains(host, "proxycheck.io"):
+				directPC.Add(1)
+				return jsonResponse(http.StatusTooManyRequests, `{"status":"denied","message":"rate limited"}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			}
+		})
+		proxyRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			host := strings.ToLower(r.URL.Host)
+			switch {
+			case strings.Contains(host, "ippure.com"):
+				proxyIPPure.Add(1)
+				return jsonResponse(http.StatusForbidden, `{}`), nil
+			case strings.Contains(host, "ipquery.io"):
+				proxyIQ.Add(1)
+				return jsonResponse(http.StatusOK, `{}`), nil
+			case strings.Contains(host, "proxycheck.io"):
+				proxyPC.Add(1)
+				return jsonResponse(http.StatusOK, `{"status":"ok","203.0.113.102":{"proxy":"no","type":"Residential","risk":8,"provider":"HKT","isocode":"HK"}}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			}
+		})
+
+		proxy := testutil.NewTrackingProxy(t, "")
+		t.Cleanup(SetDefaultClientForTest(NewClient(ClientConfig{
+			Transport:         proxyRT,
+			DirectTransport:   directRT,
+			DisableV2External: true,
+		})))
+		t.Cleanup(SetAdapterFactoryForTest(func(node models.Node) (constant.Proxy, error) {
+			adapterBuilds.Add(1)
+			return proxy, nil
+		}))
+
+		nodes := []models.Node{
+			{ID: 1, Name: "fallback-1", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.0.2:8388#n2"},
+		}
+		results := []models.SpeedTestResult{
+			{
+				NodeID:        1,
+				DelayStatus:   constants.StatusSuccess,
+				LandingIP:     "203.0.113.102",
+				QualityStatus: models.QualityStatusSuccess,
+				FraudScore:    6,
+				IsResidential: true,
+			},
+		}
+
+		enriched := EnrichSpeedTestBatchPurityWithOptions(context.Background(), nodes, results, BatchEnrichOptions{
+			AllowNetwork:  true,
+			DetectQuality: true,
+		})
+		if len(enriched) != 1 {
+			t.Fatalf("expected 1 enriched IP, got %d", len(enriched))
+		}
+		if directIQ.Load() != 1 || directPC.Load() != 1 {
+			t.Fatalf("expected direct iq=1 pc=1, got %d/%d", directIQ.Load(), directPC.Load())
+		}
+		if adapterBuilds.Load() != 1 || proxyPC.Load() != 1 || proxyIQ.Load() != 0 || proxyIPPure.Load() != 0 {
+			t.Fatalf("expected proxy fallback ONLY for proxycheck: builds=%d proxyPC=%d proxyIQ=%d proxyIPPure=%d",
+				adapterBuilds.Load(), proxyPC.Load(), proxyIQ.Load(), proxyIPPure.Load())
+		}
+		var rep PurityReport
+		if err := json.Unmarshal([]byte(results[0].PurityDetail), &rep); err != nil {
+			t.Fatalf("unmarshal PurityDetail: %v", err)
+		}
+		if len(rep.Sources) != 3 {
+			t.Fatalf("expected 3 fused sources (ippure+ipquery+proxycheck), got %v", rep.Sources)
+		}
+	})
+
+	t.Run("retryIPPure true dials proxy strictly for IPPure while keeping direct L2", func(t *testing.T) {
+		setupPurityServiceTestDB(t)
+		ResetV2SourceCacheForTest()
+
+		var directIQ, directPC, directIPPure, proxyIQ, proxyPC, proxyIPPure, adapterBuilds atomic.Int32
+		directRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			host := strings.ToLower(r.URL.Host)
+			switch {
+			case strings.Contains(host, "ippure.com"):
+				directIPPure.Add(1)
+				return jsonResponse(http.StatusForbidden, `{"error":"IPPure must never go direct"}`), nil
+			case strings.Contains(host, "ipquery.io"):
+				directIQ.Add(1)
+				return jsonResponse(http.StatusOK, `{"ip":"203.0.113.103","isp":{"asn":"AS3462","org":"HINET","isp":"HINET"},"risk":{"risk_score":6,"is_datacenter":false}}`), nil
+			case strings.Contains(host, "proxycheck.io"):
+				directPC.Add(1)
+				return jsonResponse(http.StatusOK, `{"status":"ok","203.0.113.103":{"proxy":"no","type":"Residential","risk":5,"provider":"HINET","isocode":"TW"}}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			}
+		})
+		proxyRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			host := strings.ToLower(r.URL.Host)
+			switch {
+			case strings.Contains(host, "ippure.com"):
+				proxyIPPure.Add(1)
+				return jsonResponse(http.StatusOK, `{"ip":"203.0.113.103","isBroadcast":false,"isResidential":true,"fraudScore":5}`), nil
+			case strings.Contains(host, "ipquery.io"):
+				proxyIQ.Add(1)
+				return jsonResponse(http.StatusOK, `{}`), nil
+			case strings.Contains(host, "proxycheck.io"):
+				proxyPC.Add(1)
+				return jsonResponse(http.StatusOK, `{}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			}
+		})
+
+		proxy := testutil.NewTrackingProxy(t, "")
+		t.Cleanup(SetDefaultClientForTest(NewClient(ClientConfig{
+			Transport:         proxyRT,
+			DirectTransport:   directRT,
+			DisableV2External: true,
+		})))
+		t.Cleanup(SetAdapterFactoryForTest(func(node models.Node) (constant.Proxy, error) {
+			adapterBuilds.Add(1)
+			return proxy, nil
+		}))
+
+		nodes := []models.Node{
+			{ID: 1, Name: "retry-ippure", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.0.3:8388#n3"},
+		}
+		results := []models.SpeedTestResult{
+			{
+				NodeID:        1,
+				DelayStatus:   constants.StatusSuccess,
+				LandingIP:     "203.0.113.103",
+				QualityStatus: models.QualityStatusFailed,
+				FraudScore:    -1,
+			},
+		}
+
+		enriched := EnrichSpeedTestBatchPurityWithOptions(context.Background(), nodes, results, BatchEnrichOptions{
+			AllowNetwork:  true,
+			DetectQuality: true,
+		})
+		if len(enriched) != 1 {
+			t.Fatalf("expected 1 enriched IP, got %d", len(enriched))
+		}
+		if directIPPure.Load() != 0 {
+			t.Fatalf("IPPure must NEVER run via direct transport, got %d hits", directIPPure.Load())
+		}
+		if directIQ.Load() != 1 || directPC.Load() != 1 {
+			t.Fatalf("expected direct L2 iq=1 pc=1, got %d/%d", directIQ.Load(), directPC.Load())
+		}
+		if adapterBuilds.Load() != 1 || proxyIPPure.Load() != 1 || proxyIQ.Load() != 0 || proxyPC.Load() != 0 {
+			t.Fatalf("expected proxy dialed strictly for IPPure: builds=%d proxyIPPure=%d proxyIQ=%d proxyPC=%d",
+				adapterBuilds.Load(), proxyIPPure.Load(), proxyIQ.Load(), proxyPC.Load())
+		}
+		var rep PurityReport
+		if err := json.Unmarshal([]byte(results[0].PurityDetail), &rep); err != nil {
+			t.Fatalf("unmarshal PurityDetail: %v", err)
+		}
+		if rep.IPPure == nil || rep.IPPure.FraudScore != 5 || results[0].FraudScore != 5 {
+			t.Fatalf("expected proxy IPPure merged into result, got rep.IPPure=%+v fraud=%d", rep.IPPure, results[0].FraudScore)
+		}
+	})
+
+	t.Run("ipapi.is 429 triggers lazy proxyAdapter fallback on demand", func(t *testing.T) {
+		setupPurityServiceTestDB(t)
+		ResetV2SourceCacheForTest()
+
+		var adapterBuilds, proxyIPApiIs, proxyL2 atomic.Int32
+		directRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			host := strings.ToLower(r.URL.Host)
+			switch {
+			case strings.Contains(host, "ipquery.io"):
+				return jsonResponse(http.StatusOK, `{"ip":"203.0.113.104","isp":{"asn":"AS4760","org":"HKT","isp":"HKT"},"risk":{"risk_score":5,"is_datacenter":false}}`), nil
+			case strings.Contains(host, "proxycheck.io"):
+				return jsonResponse(http.StatusOK, `{"status":"ok","203.0.113.104":{"proxy":"no","type":"Residential","risk":5,"provider":"HKT","isocode":"HK"}}`), nil
+			case strings.Contains(host, "api.ipapi.is"):
+				return jsonResponse(http.StatusTooManyRequests, `{"error":"rate limit exceeded"}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			}
+		})
+		proxyRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			host := strings.ToLower(r.URL.Host)
+			if strings.Contains(host, "api.ipapi.is") {
+				proxyIPApiIs.Add(1)
+				return jsonResponse(http.StatusOK, `{"ip":"203.0.113.104","is_datacenter":false,"is_proxy":false,"company":{"name":"HKT","type":"isp"},"asn":{"asn":4760,"org":"HKT","type":"isp"},"location":{"country_code":"HK"}}`), nil
+			}
+			proxyL2.Add(1)
+			return jsonResponse(http.StatusNotFound, `{}`), nil
+		})
+
+		proxy := testutil.NewTrackingProxy(t, "")
+		t.Cleanup(SetDefaultClientForTest(NewClient(ClientConfig{
+			Transport:       proxyRT,
+			DirectTransport: directRT,
+			V2Transport:     directRT,
+		})))
+		t.Cleanup(SetAdapterFactoryForTest(func(node models.Node) (constant.Proxy, error) {
+			adapterBuilds.Add(1)
+			return proxy, nil
+		}))
+
+		nodes := []models.Node{
+			{ID: 1, Name: "ipapi-429", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@10.0.0.4:8388#n4"},
+		}
+		results := []models.SpeedTestResult{
+			{
+				NodeID:        1,
+				DelayStatus:   constants.StatusSuccess,
+				LandingIP:     "203.0.113.104",
+				QualityStatus: models.QualityStatusSuccess,
+				FraudScore:    5,
+				IsResidential: true,
+			},
+		}
+
+		var progressSteps []int
+		enriched := EnrichSpeedTestBatchPurityWithOptions(context.Background(), nodes, results, BatchEnrichOptions{
+			AllowNetwork:  true,
+			DetectQuality: true,
+			OnProgress: func(completed, total int, ip string) {
+				if total != 1 || ip != "203.0.113.104" {
+					t.Errorf("unexpected OnProgress(%d, %d, %q)", completed, total, ip)
+				}
+				progressSteps = append(progressSteps, completed)
+			},
+		})
+		if len(enriched) != 1 {
+			t.Fatalf("expected 1 enriched IP, got %d", len(enriched))
+		}
+		if adapterBuilds.Load() != 1 || proxyIPApiIs.Load() != 1 || proxyL2.Load() != 0 {
+			t.Fatalf("expected lazy adapter build solely for ipapi.is 429: builds=%d proxyIPApiIs=%d proxyL2=%d",
+				adapterBuilds.Load(), proxyIPApiIs.Load(), proxyL2.Load())
+		}
+		if len(progressSteps) != 2 || progressSteps[0] != 0 || progressSteps[1] != 1 {
+			t.Fatalf("expected OnProgress steps [0 1], got %v", progressSteps)
+		}
+		var rep PurityReport
+		if err := json.Unmarshal([]byte(results[0].PurityDetail), &rep); err != nil {
+			t.Fatalf("unmarshal PurityDetail: %v", err)
+		}
+		foundIPApiIs := false
+		for _, p := range rep.ProviderItems {
+			if p.ID == "ipapiis" && p.Status == "ok" {
+				foundIPApiIs = true
+			}
+		}
+		if !foundIPApiIs {
+			t.Fatalf("expected ipapiis ok observation via lazy proxy fallback, got providerItems=%+v", rep.ProviderItems)
+		}
+	})
+}

@@ -22,12 +22,14 @@ import CloseIcon from '@mui/icons-material/Close';
 import { useTaskProgress } from 'contexts/TaskProgressContext';
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 import {
+  getSpeedTestPhaseMeta,
   getTaskActionButtonSx,
   getTaskCardSx,
   getTaskCenterTokens,
   getTaskChipSx,
   getTaskDialogPaperSx,
   getTaskIconBoxSx,
+  getTaskProgressPercent,
   getTaskProgressSx,
   getTaskTypeMeta,
   TASK_CLUSTER_ACCENT
@@ -126,11 +128,7 @@ const savePosition = (position) => {
 
 const FabTaskItem = ({ task, currentTime, theme, tokens }) => {
   const { t } = useTranslation();
-  const progress = useMemo(() => {
-    if (!task.total || task.total <= 0) return 0;
-    return Math.min(100, Math.max(0, Math.round((task.current / task.total) * 100)));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [task.current, task.total]);
+  const progress = getTaskProgressPercent(task.current, task.total);
 
   const taskConfig = useMemo(() => {
     const meta = getTaskTypeMeta(task.taskType, t);
@@ -151,6 +149,13 @@ const FabTaskItem = ({ task, currentTime, theme, tokens }) => {
   const Icon = taskConfig.icon;
   const isCompleted = task.status === 'completed';
   const isError = task.status === 'error';
+  const isCancelled = task.status === 'cancelled';
+  const isCancelling = task.status === 'cancelling';
+  const isActive = !isCompleted && !isError && !isCancelled;
+  const speedTestPhaseMeta = useMemo(() => {
+    if (task.taskType !== 'speed_test') return null;
+    return getSpeedTestPhaseMeta(task.result, t);
+  }, [task.taskType, task.result, t]);
 
   const timeInfo = useMemo(() => {
     if (!task.startTime || isCompleted || isError) return null;
@@ -297,6 +302,20 @@ const FabTaskItem = ({ task, currentTime, theme, tokens }) => {
                       }}
                     />
                   )}
+                  {speedTestPhaseMeta && isActive && !isCancelling && (
+                    <Chip
+                      label={speedTestPhaseMeta.label}
+                      size="small"
+                      sx={{
+                        height: 16,
+                        fontSize: '0.6rem',
+                        fontWeight: 500,
+                        flexShrink: 0,
+                        ...getTaskChipSx(theme, tokens, speedTestPhaseMeta.color),
+                        '& .MuiChip-label': { px: 0.5 }
+                      }}
+                    />
+                  )}
                 </Box>
                 <Typography
                   variant="caption"
@@ -437,8 +456,9 @@ const TaskProgressFab = () => {
   const overallProgress = useMemo(() => {
     if (taskList.length === 0) return 0;
     const totalProgress = taskList.reduce((sum, task) => {
-      if (!task.total || task.total <= 0) return sum;
-      return sum + Math.min(100, Math.max(0, (task.current / task.total) * 100));
+      if (!Number.isFinite(task.total) || task.total <= 0) return sum;
+      const safeCurrent = Number.isFinite(task.current) ? task.current : 0;
+      return sum + Math.min(100, Math.max(0, (safeCurrent / task.total) * 100));
     }, 0);
     return Math.min(100, Math.max(0, Math.round(totalProgress / taskList.length)));
   }, [taskList]);

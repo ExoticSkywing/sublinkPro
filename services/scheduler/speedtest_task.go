@@ -153,18 +153,129 @@ func enrichSpeedTestResultsPurity(
 	forceRefresh ...bool,
 ) map[string]purity.EnrichedIPSummary {
 	force := len(forceRefresh) > 0 && forceRefresh[0]
-	return purity.EnrichSpeedTestBatchPurityWithOptions(ctx, nodes, speedTestResults, purity.BatchEnrichOptions{
-		AllowNetwork:  allowNetwork,
-		DetectQuality: detectQuality,
-		ForceRefresh:  force,
-	})
+	return enrichSpeedTestResultsPurityWithProgress(ctx, nodes, speedTestResults, allowNetwork, detectQuality, force, nil, "", 0, "")
 }
 
-func propagateEnrichedLandingIPs(enriched map[string]purity.EnrichedIPSummary) {
-	for ip, summary := range enriched {
-		if _, err := models.PropagateLandingIPPurity(ip, summary.Score, summary.Tier, summary.DetailJSON); err != nil {
-			utils.Warn("测速后同落地 IP(%s) 兄弟节点纯净度联动更新失败: %v", ip, err)
+func enrichSpeedTestResultsPurityWithProgress(
+	ctx context.Context,
+	nodes []models.Node,
+	speedTestResults []models.SpeedTestResult,
+	allowNetwork bool,
+	detectQuality bool,
+	forceRefresh bool,
+	tm TaskManagerInterface,
+	taskID string,
+	baseTotal int,
+	speedTestMode string,
+) map[string]purity.EnrichedIPSummary {
+	opts := purity.BatchEnrichOptions{
+		AllowNetwork:  allowNetwork,
+		DetectQuality: detectQuality,
+		ForceRefresh:  forceRefresh,
+	}
+
+	var (
+		progressMu  sync.Mutex
+		expanded    bool
+		purityTotal int
+		lastDone    int
+	)
+
+	if allowNetwork && tm != nil && taskID != "" && baseTotal > 0 {
+		opts.OnProgress = func(completed, total int, ip string) {
+			if total <= 0 {
+				return
+			}
+			progressMu.Lock()
+			defer progressMu.Unlock()
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			if completed == 0 {
+				if !expanded {
+					expanded = true
+					purityTotal = total
+					lastDone = 0
+					_ = tm.UpdateTotal(taskID, baseTotal+total)
+				}
+				_ = tm.UpdateProgress(taskID, baseTotal, fmt.Sprintf("纯净度评估 (0/%d) · %s", total, ip), map[string]any{
+					"status":        "progress",
+					"phase":         "purity_enrich",
+					"mode":          speedTestMode,
+					"purityCurrent": 0,
+					"purityTotal":   total,
+				})
+				return
+			}
+			if !expanded {
+				expanded = true
+				purityTotal = total
+				_ = tm.UpdateTotal(taskID, baseTotal+total)
+			}
+			clamped := completed
+			if clamped > purityTotal {
+				clamped = purityTotal
+			}
+			if clamped > lastDone {
+				lastDone = clamped
+			}
+			_ = tm.UpdateProgress(taskID, baseTotal+clamped, fmt.Sprintf("纯净度评估 (%d/%d) · %s", clamped, purityTotal, ip), map[string]any{
+				"status":        "progress",
+				"phase":         "purity_enrich",
+				"mode":          speedTestMode,
+				"purityCurrent": clamped,
+				"purityTotal":   purityTotal,
+			})
 		}
+
+		defer func() {
+			progressMu.Lock()
+			wasExpanded := expanded
+			done := lastDone
+			total := purityTotal
+			progressMu.Unlock()
+			if wasExpanded && (ctx == nil || ctx.Err() == nil) {
+				_ = tm.UpdateProgress(taskID, baseTotal, fmt.Sprintf("纯净度评估完成 (%d/%d)", done, total), map[string]any{
+					"status":        "progress",
+					"phase":         "purity_enrich",
+					"mode":          speedTestMode,
+					"purityCurrent": done,
+					"purityTotal":   total,
+				})
+				_ = tm.UpdateTotal(taskID, baseTotal)
+			}
+		}()
+	}
+
+	return purity.EnrichSpeedTestBatchPurityWithOptions(ctx, nodes, speedTestResults, opts)
+}
+
+func propagateEnrichedLandingIPs(enriched map[string]purity.EnrichedIPSummary, persistedResults ...[]models.SpeedTestResult) {
+	if len(enriched) == 0 {
+		return
+	}
+	summaries := make(map[string]models.LandingIPPuritySummary, len(enriched))
+	for ip, summary := range enriched {
+		summaries[ip] = models.LandingIPPuritySummary{
+			Score:      summary.Score,
+			Tier:       summary.Tier,
+			DetailJSON: summary.DetailJSON,
+		}
+	}
+	var excludeNodeIDs map[int]struct{}
+	for _, batch := range persistedResults {
+		for _, r := range batch {
+			if r.NodeID <= 0 {
+				continue
+			}
+			if excludeNodeIDs == nil {
+				excludeNodeIDs = make(map[int]struct{}, len(batch))
+			}
+			excludeNodeIDs[r.NodeID] = struct{}{}
+		}
+	}
+	if _, err := models.BatchPropagateLandingIPPurity(summaries, excludeNodeIDs); err != nil {
+		utils.Warn("测速后同落地 IP 兄弟节点批量纯净度联动更新失败: %v", err)
 	}
 }
 
@@ -1044,7 +1155,7 @@ func runSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 				utils.Error("取消前写入已完成测速结果失败: %v", err)
 			} else {
 				outcome.persisted = true
-				propagateEnrichedLandingIPs(enriched)
+				propagateEnrichedLandingIPs(enriched, speedTestResults)
 				evaluateTestedAirportsCircuitHealth(nodes, speedTestResults)
 			}
 		}
@@ -1055,15 +1166,27 @@ func runSpeedTestWithConfig(nodes []models.Node, trigger models.TaskTrigger, pro
 	if len(speedTestResults) > 0 {
 		var enriched map[string]purity.EnrichedIPSummary
 		if detectQuality {
-			enriched = enrichSpeedTestResultsPurity(ctx, nodes, speedTestResults, true, detectQuality, config.ForceQualityRecheck)
+			baseTotal := totalNodes
+			if models.NormalizeNodeCheckExecutorType(config.ExecutorType) != models.NodeCheckExecutorRemote && speedTestMode != "tcp" {
+				baseTotal = totalNodes * 2
+			}
+			enriched = enrichSpeedTestResultsPurityWithProgress(
+				ctx, nodes, speedTestResults, true, detectQuality, config.ForceQualityRecheck,
+				tm, taskID, baseTotal, speedTestMode,
+			)
 		}
 		if err := models.BatchUpdateSpeedResults(speedTestResults); err != nil {
 			utils.Error("批量更新测速结果失败: %v", err)
 		} else {
 			outcome.persisted = true
-			propagateEnrichedLandingIPs(enriched)
+			propagateEnrichedLandingIPs(enriched, speedTestResults)
 			evaluateTestedAirportsCircuitHealth(nodes, speedTestResults)
 			utils.Debug("批量更新测速结果成功，共 %d 条记录", len(speedTestResults))
+		}
+		if ctx.Err() != nil {
+			outcome.cancelled = true
+			utils.Info("任务在纯净度评估阶段被取消")
+			goto applyTags
 		}
 	}
 

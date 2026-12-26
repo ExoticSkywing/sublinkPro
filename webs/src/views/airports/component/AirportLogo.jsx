@@ -5,8 +5,8 @@ import { useTheme, alpha } from '@mui/material/styles';
 import Avatar from '@mui/material/Avatar';
 import Box from '@mui/material/Box';
 
-// icons - 动态导入通用图标
-import * as TablerIcons from '@tabler/icons-react';
+// icons - 精选图标注册表（避免整包导入 6000+ Tabler 图标）
+import { getAirportIcon } from './airportIcons';
 
 /**
  * 机场Logo显示组件
@@ -112,22 +112,19 @@ export default function AirportLogo({ logo, name, size = 'medium' }) {
 
   // 渲染图标
   if (type === 'icon') {
-    const IconComponent = TablerIcons[value];
-    if (IconComponent) {
-      return (
-        <Avatar
-          sx={{
-            width,
-            height,
-            bgcolor: alpha(bgColor, 0.1),
-            color: bgColor
-          }}
-        >
-          <IconComponent size={iconSize} stroke={1.5} />
-        </Avatar>
-      );
-    }
-    // 图标不存在则回退到首字母
+    const IconComponent = getAirportIcon(value, { fallback: true });
+    return (
+      <Avatar
+        sx={{
+          width,
+          height,
+          bgcolor: alpha(bgColor, 0.1),
+          color: bgColor
+        }}
+      >
+        <IconComponent size={iconSize} stroke={1.5} />
+      </Avatar>
+    );
   }
 
   // 渲染Emoji

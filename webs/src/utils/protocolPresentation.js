@@ -75,24 +75,47 @@ const buildProtocolEntry = (meta = {}) => {
   };
 };
 
-const buildProtocolEntries = (protocolMeta = []) => {
-  const mergedMeta = [...FALLBACK_PROTOCOL_META];
+const DEFAULT_PROTOCOL_ENTRIES = FALLBACK_PROTOCOL_META.map(buildProtocolEntry);
+const DEFAULT_PROTOCOL_ENTRY_MAP = new Map(DEFAULT_PROTOCOL_ENTRIES.map((entry) => [entry.value, entry]));
+const protocolEntriesCache = new WeakMap();
 
-  if (Array.isArray(protocolMeta)) {
-    protocolMeta.forEach((meta) => {
-      const normalizedName = normalizeProtocolName(meta?.name);
-      const fallbackIndex = mergedMeta.findIndex((item) => normalizeProtocolName(item.name) === normalizedName);
-
-      if (fallbackIndex >= 0) {
-        mergedMeta[fallbackIndex] = { ...mergedMeta[fallbackIndex], ...meta };
-      } else if (normalizedName) {
-        mergedMeta.push(meta);
-      }
-    });
+const getProtocolEntriesRecord = (protocolMeta = []) => {
+  if (!Array.isArray(protocolMeta) || protocolMeta.length === 0) {
+    return { entries: DEFAULT_PROTOCOL_ENTRIES, byName: DEFAULT_PROTOCOL_ENTRY_MAP };
   }
 
-  return mergedMeta.map(buildProtocolEntry);
+  const cached = protocolEntriesCache.get(protocolMeta);
+  if (cached) {
+    return cached;
+  }
+
+  const mergedMeta = [...FALLBACK_PROTOCOL_META];
+
+  protocolMeta.forEach((meta) => {
+    const normalizedName = normalizeProtocolName(meta?.name);
+    const fallbackIndex = mergedMeta.findIndex((item) => normalizeProtocolName(item.name) === normalizedName);
+
+    if (fallbackIndex >= 0) {
+      mergedMeta[fallbackIndex] = { ...mergedMeta[fallbackIndex], ...meta };
+    } else if (normalizedName) {
+      mergedMeta.push(meta);
+    }
+  });
+
+  const entries = mergedMeta.map(buildProtocolEntry);
+  const byName = new Map();
+  entries.forEach((entry) => {
+    if (entry.value && !byName.has(entry.value)) {
+      byName.set(entry.value, entry);
+    }
+  });
+
+  const record = { entries, byName };
+  protocolEntriesCache.set(protocolMeta, record);
+  return record;
 };
+
+const buildProtocolEntries = (protocolMeta = []) => getProtocolEntriesRecord(protocolMeta).entries;
 
 const findProtocolEntryByName = (protocolName, protocolMeta = []) => {
   const normalizedName = normalizeProtocolName(protocolName);
@@ -100,7 +123,7 @@ const findProtocolEntryByName = (protocolName, protocolMeta = []) => {
     return null;
   }
 
-  return buildProtocolEntries(protocolMeta).find((entry) => entry.value === normalizedName) || null;
+  return getProtocolEntriesRecord(protocolMeta).byName.get(normalizedName) || null;
 };
 
 export const getProtocolPresentation = (protocolName, protocolMeta = []) => {

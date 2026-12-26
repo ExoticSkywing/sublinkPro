@@ -158,6 +158,22 @@ func SubGet(c *gin.Context) {
 	utils.OkDetailed(c, "node get", Subs)
 }
 
+// SubGetLogs 按需获取指定订阅的访问日志列表
+func SubGetLogs(c *gin.Context) {
+	subIdStr := strings.TrimSpace(c.Query("subId"))
+	subId, err := strconv.Atoi(subIdStr)
+	if err != nil || subId <= 0 {
+		utils.FailWithMsg(c, "无效的订阅ID")
+		return
+	}
+
+	logs := models.GetSubLogsBySubcriptionID(subId)
+	if logs == nil {
+		logs = []models.SubLogs{}
+	}
+	utils.OkDetailed(c, "sub logs get", logs)
+}
+
 func validateSubscriptionNodeNameRule(c *gin.Context, rule string) bool {
 	invalid := models.ValidateNodeNameRule(rule)
 	if invalid == nil {

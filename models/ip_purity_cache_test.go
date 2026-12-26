@@ -765,3 +765,164 @@ func TestMigration0051RecalibratePurityV22DeParanoia(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchPropagateLandingIPPuritySkipsExcludedAndUpdatesExternalSiblings(t *testing.T) {
+	oldDB := database.DB
+	oldDialect := database.Dialect
+	oldInitialized := database.IsInitialized
+
+	db, err := gorm.Open(sqlite.Open(testutil.UniqueMemoryDSN(t, "batch_propagate_purity_test")), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	if err := db.AutoMigrate(&Node{}, &LandingIPPurityCache{}); err != nil {
+		t.Fatalf("auto migrate: %v", err)
+	}
+	database.DB = db
+	database.Dialect = database.DialectSQLite
+	database.IsInitialized = false
+	if err := InitNodeCache(); err != nil {
+		t.Fatalf("init node cache: %v", err)
+	}
+	t.Cleanup(func() {
+		database.DB = oldDB
+		database.Dialect = oldDialect
+		database.IsInitialized = oldInitialized
+		testutil.CloseDB(t, db)
+	})
+
+	batchNode1 := &Node{
+		Name: "batch-1", LinkName: "batch-1", Link: "ss://b1",
+		LandingIP: "203.0.113.10", QualityStatus: QualityStatusSuccess,
+		PurityScore: 8, PurityTier: PurityTierS, PurityDetail: `{"score":8,"tier":"S"}`,
+		QualityCheckAt: "2026-12-26 00:00:01",
+	}
+	extSib1A := &Node{
+		Name: "ext-sib-1a", LinkName: "ext-sib-1a", Link: "ss://s1a",
+		LandingIP: "203.0.113.10", QualityStatus: QualityStatusSuccess,
+		PurityScore: 55, PurityTier: PurityTierC, PurityDetail: `{"score":55,"tier":"C"}`,
+		QualityCheckAt: "2026-12-01 00:00:00",
+	}
+	extSib1B := &Node{
+		Name: "ext-sib-1b", LinkName: "ext-sib-1b", Link: "ss://s1b",
+		LandingIP: "203.0.113.10", QualityStatus: QualityStatusSuccess,
+		PurityScore: 60, PurityTier: PurityTierC, PurityDetail: `{"score":60,"tier":"C"}`,
+		QualityCheckAt: "2026-12-01 00:00:00",
+	}
+	extFailedSib := &Node{
+		Name: "ext-failed", LinkName: "ext-failed", Link: "ss://sf",
+		LandingIP: "203.0.113.10", QualityStatus: QualityStatusFailed,
+		PurityScore: -1, PurityTier: "",
+	}
+	batchNode2 := &Node{
+		Name: "batch-2", LinkName: "batch-2", Link: "ss://b2",
+		LandingIP: "203.0.113.20", QualityStatus: QualityStatusSuccess,
+		PurityScore: 38, PurityTier: PurityTierB, PurityDetail: `{"score":38,"tier":"B"}`,
+		QualityCheckAt: "2026-12-26 00:00:02",
+	}
+	extSib2 := &Node{
+		Name: "ext-sib-2", LinkName: "ext-sib-2", Link: "ss://s2",
+		LandingIP: "203.0.113.20", QualityStatus: QualityStatusSuccess,
+		PurityScore: 70, PurityTier: PurityTierC, PurityDetail: `{"score":70,"tier":"C"}`,
+		QualityCheckAt: "2026-12-01 00:00:00",
+	}
+	batchOnlyNode := &Node{
+		Name: "batch-only", LinkName: "batch-only", Link: "ss://bo",
+		LandingIP: "203.0.113.30", QualityStatus: QualityStatusSuccess,
+		PurityScore: 10, PurityTier: PurityTierS, PurityDetail: `{"score":10,"tier":"S"}`,
+		QualityCheckAt: "2026-12-26 00:00:03",
+	}
+	unrelated := &Node{
+		Name: "unrelated", LinkName: "unrelated", Link: "ss://u1",
+		LandingIP: "198.51.100.99", QualityStatus: QualityStatusSuccess,
+		PurityScore: 14, PurityTier: PurityTierA, PurityDetail: `{"score":14,"tier":"A"}`,
+		QualityCheckAt: "2026-12-05 00:00:00",
+	}
+
+	for _, n := range []*Node{batchNode1, extSib1A, extSib1B, extFailedSib, batchNode2, extSib2, batchOnlyNode, unrelated} {
+		if err := n.Add(); err != nil {
+			t.Fatalf("add node %s: %v", n.Name, err)
+		}
+	}
+
+	// 1. 仅存在已被排除的批次内节点时：返回 (0, nil) 且零写事务、零订阅渲染版本递增
+	vBeforeZero := cache.GetSubscriptionRenderVersion()
+	updatedZero, err := BatchPropagateLandingIPPurity(
+		map[string]LandingIPPuritySummary{
+			"203.0.113.30": {Score: 10, Tier: PurityTierS, DetailJSON: `{"score":10,"tier":"S","v":2}`},
+		},
+		map[int]struct{}{batchOnlyNode.ID: {}},
+	)
+	if err != nil {
+		t.Fatalf("BatchPropagateLandingIPPurity zero-external failed: %v", err)
+	}
+	if updatedZero != 0 {
+		t.Fatalf("expected 0 external siblings updated, got %d", updatedZero)
+	}
+	if cache.GetSubscriptionRenderVersion() != vBeforeZero {
+		t.Fatalf("expected no SubscriptionRenderVersion bump when 0 external siblings updated")
+	}
+	if cachedBatchOnly, ok := GetNodeByID(batchOnlyNode.ID); !ok || cachedBatchOnly.QualityCheckAt != "2026-12-26 00:00:03" || cachedBatchOnly.PurityDetail != `{"score":10,"tier":"S"}` {
+		t.Fatalf("excluded batchOnlyNode must stay untouched, got %+v", cachedBatchOnly)
+	}
+
+	// 2. 跨多个落地 IP 批量更新真实外部兄弟节点（跳过批次内节点、失败状态节点与无关 IP 节点）
+	vBefore := cache.GetSubscriptionRenderVersion()
+	updatedCount, err := BatchPropagateLandingIPPurity(
+		map[string]LandingIPPuritySummary{
+			"203.0.113.10": {Score: 8, Tier: PurityTierS, DetailJSON: `{"score":8,"tier":"S","v":2}`},
+			"203.0.113.20": {Score: 38, Tier: PurityTierB, DetailJSON: `{"score":38,"tier":"B","v":2}`},
+		},
+		map[int]struct{}{
+			batchNode1.ID: {},
+			batchNode2.ID: {},
+		},
+	)
+	if err != nil {
+		t.Fatalf("BatchPropagateLandingIPPurity failed: %v", err)
+	}
+	if updatedCount != 3 {
+		t.Fatalf("updatedCount = %d, want 3 (extSib1A, extSib1B, extSib2)", updatedCount)
+	}
+	if cache.GetSubscriptionRenderVersion() <= vBefore {
+		t.Fatalf("expected SubscriptionRenderVersion bumped after updating external siblings")
+	}
+
+	// 验证外部兄弟节点在缓存与 SQLite 数据库中均已同步更新
+	for _, tc := range []struct {
+		id     int
+		score  int
+		tier   string
+		detail string
+	}{
+		{extSib1A.ID, 8, PurityTierS, `{"score":8,"tier":"S","v":2}`},
+		{extSib1B.ID, 8, PurityTierS, `{"score":8,"tier":"S","v":2}`},
+		{extSib2.ID, 38, PurityTierB, `{"score":38,"tier":"B","v":2}`},
+	} {
+		cached, ok := GetNodeByID(tc.id)
+		if !ok || cached.PurityScore != tc.score || cached.PurityTier != tc.tier || cached.PurityDetail != tc.detail || cached.QualityCheckAt == "2026-12-01 00:00:00" {
+			t.Fatalf("cache mismatch for external sibling %d: %+v", tc.id, cached)
+		}
+		var dbNode Node
+		if err := db.First(&dbNode, tc.id).Error; err != nil {
+			t.Fatalf("db query sibling %d: %v", tc.id, err)
+		}
+		if dbNode.PurityScore != tc.score || dbNode.PurityTier != tc.tier || dbNode.PurityDetail != tc.detail || dbNode.QualityCheckAt == "2026-12-01 00:00:00" {
+			t.Fatalf("DB mismatch for external sibling %d: %+v", tc.id, dbNode)
+		}
+	}
+
+	// 验证批次内节点、failed 节点与无关节点未被改写
+	if b1, ok := GetNodeByID(batchNode1.ID); !ok || b1.QualityCheckAt != "2026-12-26 00:00:01" || b1.PurityDetail != `{"score":8,"tier":"S"}` {
+		t.Fatalf("excluded batchNode1 should NOT be rewritten, got %+v", b1)
+	}
+	if b2, ok := GetNodeByID(batchNode2.ID); !ok || b2.QualityCheckAt != "2026-12-26 00:00:02" || b2.PurityDetail != `{"score":38,"tier":"B"}` {
+		t.Fatalf("excluded batchNode2 should NOT be rewritten, got %+v", b2)
+	}
+	if fSib, ok := GetNodeByID(extFailedSib.ID); !ok || fSib.PurityTier != "" || fSib.PurityScore != -1 {
+		t.Fatalf("failed sibling should NOT be updated, got %+v", fSib)
+	}
+	if uNode, ok := GetNodeByID(unrelated.ID); !ok || uNode.PurityTier != PurityTierA || uNode.PurityScore != 14 || uNode.QualityCheckAt != "2026-12-05 00:00:00" {
+		t.Fatalf("unrelated node should NOT be touched, got %+v", uNode)
+	}
+}

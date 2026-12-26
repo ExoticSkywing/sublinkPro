@@ -34,7 +34,7 @@ import LockOpenIcon from '@mui/icons-material/LockOpen';
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 
 // api
-import { checkNodePurity } from 'api/nodes';
+import { checkNodePurity, getNodeDetail } from 'api/nodes';
 
 // utils
 import {
@@ -144,13 +144,58 @@ export default function NodeDetailsPanel({
 
   const [localNode, setLocalNode] = useState(propNode);
   const [purityChecking, setPurityChecking] = useState(false);
+  const [detailLoading, setDetailLoading] = useState(false);
   const activeNodeIdRef = useRef(propNode?.ID ?? null);
+  const mutationVersionRef = useRef(0);
 
   useEffect(() => {
     setLocalNode(propNode);
     setPurityChecking(false);
     activeNodeIdRef.current = propNode?.ID ?? null;
   }, [propNode]);
+
+  // 列表接口默认省略 PurityDetail 大字段：打开详情面板时若缺失则按需请求一次完整详情
+  const propNodeId = propNode?.ID ?? null;
+  const propHasPurityDetail = Boolean(
+    propNode?.PurityDetail && (typeof propNode.PurityDetail === 'object' || String(propNode.PurityDetail).trim())
+  );
+
+  useEffect(() => {
+    if (!open || !propNodeId || propHasPurityDetail) {
+      setDetailLoading(false);
+      return undefined;
+    }
+
+    let cancelled = false;
+    const requestMutationVersion = mutationVersionRef.current;
+    setDetailLoading(true);
+
+    getNodeDetail(propNodeId)
+      .then((res) => {
+        if (cancelled || activeNodeIdRef.current !== propNodeId || mutationVersionRef.current !== requestMutationVersion) {
+          return;
+        }
+        const detailNode = res?.data;
+        if (detailNode && typeof detailNode === 'object') {
+          setLocalNode((prev) => ({ ...(prev || propNode), ...detailNode }));
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          console.warn('Failed to fetch full node detail:', error);
+        }
+      })
+      .finally(() => {
+        if (!cancelled && activeNodeIdRef.current === propNodeId) {
+          setDetailLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, propNodeId, propHasPurityDetail]);
 
   const node = localNode || propNode;
   const purityDetail = useMemo(() => parsePurityDetail(node?.PurityDetail), [node?.PurityDetail]);
@@ -170,6 +215,8 @@ export default function NodeDetailsPanel({
       if (activeNodeIdRef.current !== targetNodeId) {
         return;
       }
+      mutationVersionRef.current += 1;
+      setDetailLoading(false);
       const payload = res?.data || {};
       const updatedNode = payload.node || null;
       const report = payload.report || null;
@@ -641,6 +688,7 @@ export default function NodeDetailsPanel({
           report={purityDetail}
           defaultExpanded={false}
           checking={purityChecking}
+          loadingDetail={detailLoading}
           onDeepCheck={handleDeepPurityCheck}
           onOpenSettings={onOpenPuritySettings}
           onCopy={onCopy}

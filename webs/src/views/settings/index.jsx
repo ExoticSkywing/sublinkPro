@@ -1,4 +1,4 @@
-import { useCallback, useState, useEffect } from 'react';
+import { startTransition, useCallback, useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams, useLocation } from 'react-router-dom';
 
@@ -34,10 +34,18 @@ import SubStoreSettings from './components/SubStoreSettings';
 
 // ==============================|| Tab Panel ||============================== //
 
-function TabPanel({ children, value, index, ...other }) {
+function TabPanel({ children, value, index, mounted, ...other }) {
+  const isActive = value === index;
   return (
-    <div role="tabpanel" hidden={value !== index} id={`settings-tabpanel-${index}`} aria-labelledby={`settings-tab-${index}`} {...other}>
-      {value === index && <Box sx={{ pt: 3 }}>{children}</Box>}
+    <div
+      role="tabpanel"
+      hidden={!isActive}
+      id={`settings-tabpanel-${index}`}
+      aria-labelledby={`settings-tab-${index}`}
+      style={{ display: isActive ? 'block' : 'none' }}
+      {...other}
+    >
+      {mounted && <Box sx={{ pt: 3 }}>{children}</Box>}
     </div>
   );
 }
@@ -65,6 +73,7 @@ export default function UserSettings() {
     if (location.state?.targetTab === 'ai') return 5;
     return 0;
   });
+  const [visitedTabs, setVisitedTabs] = useState(() => new Set([tabValue]));
   const [loading, setLoading] = useState(false);
   const [snackbar, setSnackbar] = useState({ open: false, message: '', severity: 'success' });
 
@@ -77,7 +86,15 @@ export default function UserSettings() {
   }, [searchParams, setSearchParams]);
 
   const handleTabChange = (_event, newValue) => {
-    setTabValue(newValue);
+    startTransition(() => {
+      setTabValue(newValue);
+      setVisitedTabs((prev) => {
+        if (prev.has(newValue)) return prev;
+        const next = new Set(prev);
+        next.add(newValue);
+        return next;
+      });
+    });
   };
 
   const showMessage = useCallback((message, severity = 'success') => {
@@ -150,39 +167,39 @@ export default function UserSettings() {
         </Tabs>
       </Box>
 
-      <TabPanel value={tabValue} index={0}>
+      <TabPanel value={tabValue} index={0} mounted={visitedTabs.has(0)}>
         <ProfileSettings showMessage={showMessage} loading={loading} setLoading={setLoading} />
       </TabPanel>
 
-      <TabPanel value={tabValue} index={1}>
+      <TabPanel value={tabValue} index={1} mounted={visitedTabs.has(1)}>
         <SubscriptionAddressSettings showMessage={showMessage} />
       </TabPanel>
 
-      <TabPanel value={tabValue} index={2}>
+      <TabPanel value={tabValue} index={2} mounted={visitedTabs.has(2)}>
         <TelegramSettings showMessage={showMessage} loading={loading} setLoading={setLoading} />
       </TabPanel>
 
-      <TabPanel value={tabValue} index={3}>
+      <TabPanel value={tabValue} index={3} mounted={visitedTabs.has(3)}>
         <NodeDedupSettings showMessage={showMessage} />
       </TabPanel>
 
-      <TabPanel value={tabValue} index={4}>
+      <TabPanel value={tabValue} index={4} mounted={visitedTabs.has(4)}>
         <GlobalNodeProcessingSettings showMessage={showMessage} />
       </TabPanel>
 
-      <TabPanel value={tabValue} index={5}>
+      <TabPanel value={tabValue} index={5} mounted={visitedTabs.has(5)}>
         <AIAssistantSettings showMessage={showMessage} loading={loading} setLoading={setLoading} />
       </TabPanel>
 
-      <TabPanel value={tabValue} index={6}>
+      <TabPanel value={tabValue} index={6} mounted={visitedTabs.has(6)}>
         <CloudflareTunnelSettings showMessage={showMessage} />
       </TabPanel>
 
-      <TabPanel value={tabValue} index={7}>
+      <TabPanel value={tabValue} index={7} mounted={visitedTabs.has(7)}>
         <SubStoreSettings showMessage={showMessage} />
       </TabPanel>
 
-      <TabPanel value={tabValue} index={8}>
+      <TabPanel value={tabValue} index={8} mounted={visitedTabs.has(8)}>
         <DatabaseMigrationSettings showMessage={showMessage} />
       </TabPanel>
 

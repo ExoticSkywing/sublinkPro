@@ -555,33 +555,50 @@ const safeParseJson = (value) => {
   }
 };
 
+const UNLOCK_SUMMARY_CACHE_MAX = 500;
+const unlockSummaryCache = new Map();
+
 export const parseUnlockSummary = (unlockSummary) => {
   if (!unlockSummary) return null;
 
-  const parsed = typeof unlockSummary === 'string' ? safeParseJson(unlockSummary) : unlockSummary;
-  if (!parsed || typeof parsed !== 'object') return null;
-
-  const providers = Array.isArray(parsed.providers)
-    ? parsed.providers
-        .map((item) => ({
-          provider: getCleanString(item?.provider || item?.name),
-          status: getCleanString(item?.status),
-          region: getCleanString(item?.region),
-          reason: getCleanString(item?.reason),
-          detail: getCleanString(item?.detail)
-        }))
-        .filter((item) => item.provider)
-    : [];
-
-  if (providers.length === 0 && !parsed.updatedAt) {
-    return null;
+  const isStringInput = typeof unlockSummary === 'string';
+  if (isStringInput && unlockSummaryCache.has(unlockSummary)) {
+    return unlockSummaryCache.get(unlockSummary);
   }
 
-  return {
-    providers,
-    updatedAt: parsed.updatedAt || '',
-    counts: parsed.counts && typeof parsed.counts === 'object' ? parsed.counts : null
-  };
+  const parsed = isStringInput ? safeParseJson(unlockSummary) : unlockSummary;
+  let result = null;
+  if (parsed && typeof parsed === 'object') {
+    const providers = Array.isArray(parsed.providers)
+      ? parsed.providers
+          .map((item) => ({
+            provider: getCleanString(item?.provider || item?.name),
+            status: getCleanString(item?.status),
+            region: getCleanString(item?.region),
+            reason: getCleanString(item?.reason),
+            detail: getCleanString(item?.detail)
+          }))
+          .filter((item) => item.provider)
+      : [];
+
+    if (providers.length > 0 || parsed.updatedAt) {
+      result = {
+        providers,
+        updatedAt: parsed.updatedAt || '',
+        counts: parsed.counts && typeof parsed.counts === 'object' ? parsed.counts : null
+      };
+    }
+  }
+
+  if (isStringInput) {
+    if (unlockSummaryCache.size >= UNLOCK_SUMMARY_CACHE_MAX) {
+      const oldestKey = unlockSummaryCache.keys().next().value;
+      unlockSummaryCache.delete(oldestKey);
+    }
+    unlockSummaryCache.set(unlockSummary, result);
+  }
+
+  return result;
 };
 
 export const extractUnlockSummaryFromTaskResult = (taskResult) => {
@@ -724,26 +741,45 @@ export const USER_AGENT_OPTIONS = [
   { label: 'clash.meta (传统兼容)', value: 'clash.meta' }
 ];
 
-// 格式化日期时间
+const FORMAT_DATE_TIME_CACHE_MAX = 1000;
+const formatDateTimeCache = new Map();
+
+// 格式化日期时间（带上限 Map 缓存，避免 100 行表格重复解析 ISO 字符串）
 export const formatDateTime = (dateTimeString) => {
   if (!dateTimeString || dateTimeString === '0001-01-01T00:00:00Z') {
     return '-';
   }
+
+  const cacheKey = typeof dateTimeString === 'string' || typeof dateTimeString === 'number' ? dateTimeString : null;
+  if (cacheKey !== null && formatDateTimeCache.has(cacheKey)) {
+    return formatDateTimeCache.get(cacheKey);
+  }
+
+  let formatted = '-';
   try {
     const date = new Date(dateTimeString);
-    if (isNaN(date.getTime())) {
-      return '-';
+    if (!isNaN(date.getTime())) {
+      const year = date.getFullYear();
+      const month = String(date.getMonth() + 1).padStart(2, '0');
+      const day = String(date.getDate()).padStart(2, '0');
+      const hours = String(date.getHours()).padStart(2, '0');
+      const minutes = String(date.getMinutes()).padStart(2, '0');
+      const seconds = String(date.getSeconds()).padStart(2, '0');
+      formatted = `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
     }
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
-    const hours = String(date.getHours()).padStart(2, '0');
-    const minutes = String(date.getMinutes()).padStart(2, '0');
-    const seconds = String(date.getSeconds()).padStart(2, '0');
-    return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
   } catch {
-    return '-';
+    formatted = '-';
   }
+
+  if (cacheKey !== null) {
+    if (formatDateTimeCache.size >= FORMAT_DATE_TIME_CACHE_MAX) {
+      const oldestKey = formatDateTimeCache.keys().next().value;
+      formatDateTimeCache.delete(oldestKey);
+    }
+    formatDateTimeCache.set(cacheKey, formatted);
+  }
+
+  return formatted;
 };
 
 // ISO国家代码转换为国旗emoji
@@ -894,23 +930,119 @@ export const IP_ATTRIBUTE_PALETTE = {
   }
 };
 
-export const getIpAttributeChipSx = (kind) => {
-  const palette = IP_ATTRIBUTE_PALETTE[kind];
-  if (!palette) return undefined;
-  return (theme) => ({
-    fontWeight: 600,
-    color: palette.light.color,
-    borderColor: palette.light.border,
-    backgroundColor: palette.light.bg,
-    '& .MuiChip-icon': {
-      color: 'inherit'
-    },
-    ...theme.applyStyles('dark', {
-      color: palette.dark.color,
-      borderColor: palette.dark.border,
-      backgroundColor: palette.dark.bg
+const IP_ATTRIBUTE_CHIP_SX_MAP = Object.fromEntries(
+  Object.entries(IP_ATTRIBUTE_PALETTE).map(([kind, palette]) => [
+    kind,
+    (theme) => ({
+      fontWeight: 600,
+      color: palette.light.color,
+      borderColor: palette.light.border,
+      backgroundColor: palette.light.bg,
+      '& .MuiChip-icon': {
+        color: 'inherit'
+      },
+      ...theme.applyStyles('dark', {
+        color: palette.dark.color,
+        borderColor: palette.dark.border,
+        backgroundColor: palette.dark.bg
+      })
     })
-  });
+  ])
+);
+
+export const getIpAttributeChipSx = (kind) => IP_ATTRIBUTE_CHIP_SX_MAP[kind];
+
+const FRAUD_SCORE_LEVEL_STYLES = {
+  excellentPlus: {
+    accentColor: '#059669',
+    darkAccentColor: '#34d399',
+    sx: (theme) => ({
+      fontWeight: 600,
+      color: '#047857',
+      borderColor: 'rgba(5, 150, 105, 0.38)',
+      backgroundColor: 'rgba(5, 150, 105, 0.10)',
+      ...theme.applyStyles('dark', {
+        color: '#34d399',
+        borderColor: 'rgba(52, 211, 153, 0.44)',
+        backgroundColor: 'rgba(52, 211, 153, 0.16)'
+      })
+    })
+  },
+  excellent: {
+    accentColor: '#15803d',
+    darkAccentColor: '#4ade80',
+    sx: (theme) => ({
+      fontWeight: 600,
+      color: '#15803d',
+      borderColor: 'rgba(34, 197, 94, 0.38)',
+      backgroundColor: 'rgba(34, 197, 94, 0.09)',
+      ...theme.applyStyles('dark', {
+        color: '#4ade80',
+        borderColor: 'rgba(74, 222, 128, 0.44)',
+        backgroundColor: 'rgba(74, 222, 128, 0.16)'
+      })
+    })
+  },
+  good: {
+    accentColor: '#a16207',
+    darkAccentColor: '#facc15',
+    sx: (theme) => ({
+      fontWeight: 600,
+      color: '#a16207',
+      borderColor: 'rgba(234, 179, 8, 0.42)',
+      backgroundColor: 'rgba(234, 179, 8, 0.11)',
+      ...theme.applyStyles('dark', {
+        color: '#facc15',
+        borderColor: 'rgba(250, 204, 21, 0.44)',
+        backgroundColor: 'rgba(250, 204, 21, 0.16)'
+      })
+    })
+  },
+  medium: {
+    accentColor: '#c2410c',
+    darkAccentColor: '#fb923c',
+    sx: (theme) => ({
+      fontWeight: 600,
+      color: '#c2410c',
+      borderColor: 'rgba(249, 115, 22, 0.40)',
+      backgroundColor: 'rgba(249, 115, 22, 0.10)',
+      ...theme.applyStyles('dark', {
+        color: '#fb923c',
+        borderColor: 'rgba(251, 146, 60, 0.46)',
+        backgroundColor: 'rgba(251, 146, 60, 0.17)'
+      })
+    })
+  },
+  poor: {
+    accentColor: '#b91c1c',
+    darkAccentColor: '#f87171',
+    sx: (theme) => ({
+      fontWeight: 600,
+      color: '#b91c1c',
+      borderColor: 'rgba(239, 68, 68, 0.42)',
+      backgroundColor: 'rgba(239, 68, 68, 0.11)',
+      ...theme.applyStyles('dark', {
+        color: '#f87171',
+        borderColor: 'rgba(248, 113, 113, 0.48)',
+        backgroundColor: 'rgba(248, 113, 113, 0.18)'
+      })
+    })
+  },
+  veryPoor: {
+    accentColor: '#991b1b',
+    darkAccentColor: '#fca5a5',
+    sx: (theme) => ({
+      fontWeight: 700,
+      color: '#991b1b',
+      borderColor: 'rgba(185, 28, 28, 0.48)',
+      backgroundColor: 'rgba(153, 27, 27, 0.12)',
+      ...theme.applyStyles('dark', {
+        color: '#fca5a5',
+        borderColor: 'rgba(248, 113, 113, 0.54)',
+        backgroundColor: 'rgba(220, 38, 38, 0.22)'
+      })
+    })
+  }
 };
 
 export const getRiskScoreChipSx = (score) => {
@@ -957,99 +1089,7 @@ export const getFraudScoreDisplay = (fraudScore, qualityStatus = QUALITY_STATUS.
   }
 
   const matchedLevel = getFraudScoreLevel(fraudScore);
-  const levelStyles = {
-    excellentPlus: {
-      accentColor: '#059669',
-      darkAccentColor: '#34d399',
-      sx: (theme) => ({
-        fontWeight: 600,
-        color: '#047857',
-        borderColor: 'rgba(5, 150, 105, 0.38)',
-        backgroundColor: 'rgba(5, 150, 105, 0.10)',
-        ...theme.applyStyles('dark', {
-          color: '#34d399',
-          borderColor: 'rgba(52, 211, 153, 0.44)',
-          backgroundColor: 'rgba(52, 211, 153, 0.16)'
-        })
-      })
-    },
-    excellent: {
-      accentColor: '#15803d',
-      darkAccentColor: '#4ade80',
-      sx: (theme) => ({
-        fontWeight: 600,
-        color: '#15803d',
-        borderColor: 'rgba(34, 197, 94, 0.38)',
-        backgroundColor: 'rgba(34, 197, 94, 0.09)',
-        ...theme.applyStyles('dark', {
-          color: '#4ade80',
-          borderColor: 'rgba(74, 222, 128, 0.44)',
-          backgroundColor: 'rgba(74, 222, 128, 0.16)'
-        })
-      })
-    },
-    good: {
-      accentColor: '#a16207',
-      darkAccentColor: '#facc15',
-      sx: (theme) => ({
-        fontWeight: 600,
-        color: '#a16207',
-        borderColor: 'rgba(234, 179, 8, 0.42)',
-        backgroundColor: 'rgba(234, 179, 8, 0.11)',
-        ...theme.applyStyles('dark', {
-          color: '#facc15',
-          borderColor: 'rgba(250, 204, 21, 0.44)',
-          backgroundColor: 'rgba(250, 204, 21, 0.16)'
-        })
-      })
-    },
-    medium: {
-      accentColor: '#c2410c',
-      darkAccentColor: '#fb923c',
-      sx: (theme) => ({
-        fontWeight: 600,
-        color: '#c2410c',
-        borderColor: 'rgba(249, 115, 22, 0.40)',
-        backgroundColor: 'rgba(249, 115, 22, 0.10)',
-        ...theme.applyStyles('dark', {
-          color: '#fb923c',
-          borderColor: 'rgba(251, 146, 60, 0.46)',
-          backgroundColor: 'rgba(251, 146, 60, 0.17)'
-        })
-      })
-    },
-    poor: {
-      accentColor: '#b91c1c',
-      darkAccentColor: '#f87171',
-      sx: (theme) => ({
-        fontWeight: 600,
-        color: '#b91c1c',
-        borderColor: 'rgba(239, 68, 68, 0.42)',
-        backgroundColor: 'rgba(239, 68, 68, 0.11)',
-        ...theme.applyStyles('dark', {
-          color: '#f87171',
-          borderColor: 'rgba(248, 113, 113, 0.48)',
-          backgroundColor: 'rgba(248, 113, 113, 0.18)'
-        })
-      })
-    },
-    veryPoor: {
-      accentColor: '#991b1b',
-      darkAccentColor: '#fca5a5',
-      sx: (theme) => ({
-        fontWeight: 700,
-        color: '#991b1b',
-        borderColor: 'rgba(185, 28, 28, 0.48)',
-        backgroundColor: 'rgba(153, 27, 27, 0.12)',
-        ...theme.applyStyles('dark', {
-          color: '#fca5a5',
-          borderColor: 'rgba(248, 113, 113, 0.54)',
-          backgroundColor: 'rgba(220, 38, 38, 0.22)'
-        })
-      })
-    }
-  };
-  const matchedStyle = levelStyles[matchedLevel.category] || levelStyles.veryPoor;
+  const matchedStyle = FRAUD_SCORE_LEVEL_STYLES[matchedLevel.category] || FRAUD_SCORE_LEVEL_STYLES.veryPoor;
   const categoryLabel = matchedLevel.category ? i18n.t(`nodeConditions.fraudLevels.${matchedLevel.category}`, matchedLevel.category) : '';
   return {
     label: `${fraudScore}`,

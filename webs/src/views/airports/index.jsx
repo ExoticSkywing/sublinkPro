@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 
@@ -51,21 +51,20 @@ import {
   resetAirportCircuit
 } from 'api/airports';
 import { getNodeCheckProfiles } from 'api/nodeCheck';
-import { useTaskProgress } from 'contexts/TaskProgressContext';
+import { useTaskProgressActions } from 'contexts/TaskProgressContext';
 import { getNodeGroups, getNodeIds, getNodes, getProtocolUIMeta } from 'api/nodes';
 import ProfileSelectDialog from 'views/nodes/component/ProfileSelectDialog';
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 import { getRegisteredProtocolNames } from 'utils/protocolPresentation';
 
 // local components
-import {
-  AirportTable,
-  AirportListView,
-  AirportMobileList,
-  AirportFormDialog,
-  DeleteAirportDialog,
-  AirportBatchEditDialog
-} from './component';
+import AirportTable from './component/AirportTable';
+import AirportListView from './component/AirportListView';
+import AirportMobileList from './component/AirportMobileList';
+import DeleteAirportDialog from './component/DeleteAirportDialog';
+
+const AirportFormDialog = lazy(() => import('./component/AirportFormDialog'));
+const AirportBatchEditDialog = lazy(() => import('./component/AirportBatchEditDialog'));
 
 // utils
 import { withAlpha } from 'utils/colorUtils';
@@ -246,6 +245,7 @@ export default function AirportList() {
 
   // 搜索筛选状态
   const [searchKeyword, setSearchKeyword] = useState('');
+  const [debouncedSearchKeyword, setDebouncedSearchKeyword] = useState('');
   const [searchGroup, setSearchGroup] = useState('');
   const [searchEnabled, setSearchEnabled] = useState('');
 
@@ -277,6 +277,21 @@ export default function AirportList() {
     setSnackbar({ open: true, message, severity });
   }, []);
 
+  const prevSearchKeywordRef = useRef(searchKeyword);
+
+  // 对关键字搜索做 250ms 防抖，避免每次按键触发请求风暴
+  useEffect(() => {
+    if (prevSearchKeywordRef.current === searchKeyword) {
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      prevSearchKeywordRef.current = searchKeyword;
+      setDebouncedSearchKeyword(searchKeyword);
+      setPage(0);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchKeyword]);
+
   // 构建机场查询参数
   const buildAirportQueryParams = useCallback(
     ({ includePagination = false } = {}) => {
@@ -286,7 +301,7 @@ export default function AirportList() {
         params.page = page + 1;
         params.pageSize = rowsPerPage;
       }
-      if (searchKeyword) params.keyword = searchKeyword;
+      if (debouncedSearchKeyword) params.keyword = debouncedSearchKeyword;
       if (searchGroup) params.group = searchGroup;
       if (searchEnabled === 'true' || searchEnabled === 'false') {
         params.enabled = searchEnabled;
@@ -294,7 +309,7 @@ export default function AirportList() {
 
       return params;
     },
-    [page, rowsPerPage, searchKeyword, searchGroup, searchEnabled]
+    [page, rowsPerPage, debouncedSearchKeyword, searchGroup, searchEnabled]
   );
 
   // 获取机场列表
@@ -371,21 +386,23 @@ export default function AirportList() {
     }
   }, []);
 
-  // 初始化
+  // 挂载时并发加载一次元数据选项（与搜索/分页解耦）
+  useEffect(() => {
+    Promise.all([fetchGroupOptions(), fetchProtocolOptions(), fetchNodeCheckProfiles()]);
+  }, [fetchGroupOptions, fetchNodeCheckProfiles, fetchProtocolOptions]);
+
+  // 机场列表随筛选与分页变化加载
   useEffect(() => {
     fetchAirports();
-    fetchGroupOptions();
-    fetchProtocolOptions();
-    fetchNodeCheckProfiles();
-  }, [fetchAirports, fetchGroupOptions, fetchNodeCheckProfiles, fetchProtocolOptions]);
+  }, [fetchAirports]);
 
   // 筛选条件变化时清空选择，避免对隐藏项误做批量操作
   useEffect(() => {
     setSelectedAirportIds([]);
-  }, [searchKeyword, searchGroup, searchEnabled]);
+  }, [debouncedSearchKeyword, searchGroup, searchEnabled]);
 
-  // 任务进度钩子
-  const { registerOnComplete, unregisterOnComplete } = useTaskProgress();
+  // 任务进度动作钩子（仅订阅稳定注册函数，避免 SSE 进度跳动触发整页重渲染）
+  const { registerOnComplete, unregisterOnComplete } = useTaskProgressActions();
 
   // 监听任务完成
   useEffect(() => {
@@ -1067,7 +1084,9 @@ export default function AirportList() {
             size="small"
             onClick={() => {
               setSelectedAirportIds([]);
+              prevSearchKeywordRef.current = '';
               setSearchKeyword('');
+              setDebouncedSearchKeyword('');
               setSearchGroup('');
               setSearchEnabled('');
               setPage(0);
@@ -1081,7 +1100,12 @@ export default function AirportList() {
             onClick={() => {
               setSelectedAirportIds([]);
               setPage(0);
-              fetchAirports();
+              if (debouncedSearchKeyword !== searchKeyword) {
+                prevSearchKeywordRef.current = searchKeyword;
+                setDebouncedSearchKeyword(searchKeyword);
+              } else {
+                fetchAirports();
+              }
             }}
           >
             {t('airports.page.actions.search')}
@@ -1352,41 +1376,49 @@ export default function AirportList() {
         pageSizeOptions={[10, 20, 50]}
       />
 
-      {/* 添加/编辑对话框 */}
-      <AirportFormDialog
-        open={formOpen}
-        isEdit={isEdit}
-        airportForm={airportForm}
-        setAirportForm={setAirportForm}
-        groupOptions={groupOptions}
-        proxyNodeOptions={proxyNodeOptions}
-        loadingProxyNodes={loadingProxyNodes}
-        protocolOptions={protocolOptions}
-        nodeCheckProfiles={nodeCheckProfiles}
-        onClose={() => {
-          setFormOpen(false);
-          setAirportFormSnapshot(null);
-        }}
-        onSubmit={handleSubmit}
-        onFetchProxyNodes={fetchProxyNodes}
-      />
+      {/* 添加/编辑对话框（按需懒加载，减轻机场列表首屏体积） */}
+      {formOpen && (
+        <Suspense fallback={null}>
+          <AirportFormDialog
+            open={formOpen}
+            isEdit={isEdit}
+            airportForm={airportForm}
+            setAirportForm={setAirportForm}
+            groupOptions={groupOptions}
+            proxyNodeOptions={proxyNodeOptions}
+            loadingProxyNodes={loadingProxyNodes}
+            protocolOptions={protocolOptions}
+            nodeCheckProfiles={nodeCheckProfiles}
+            onClose={() => {
+              setFormOpen(false);
+              setAirportFormSnapshot(null);
+            }}
+            onSubmit={handleSubmit}
+            onFetchProxyNodes={fetchProxyNodes}
+          />
+        </Suspense>
+      )}
 
-      {/* 批量设置对话框 */}
-      <AirportBatchEditDialog
-        open={batchDialogOpen}
-        selectedCount={selectedAirportIds.length}
-        batchForm={batchForm}
-        setBatchForm={setBatchForm}
-        groupOptions={groupOptions}
-        onClose={() => {
-          if (!batchSubmitting) {
-            setBatchDialogOpen(false);
-            setBatchForm(createBatchFormState());
-          }
-        }}
-        onSubmit={handleBatchSubmit}
-        submitting={batchSubmitting}
-      />
+      {/* 批量设置对话框（按需懒加载） */}
+      {batchDialogOpen && (
+        <Suspense fallback={null}>
+          <AirportBatchEditDialog
+            open={batchDialogOpen}
+            selectedCount={selectedAirportIds.length}
+            batchForm={batchForm}
+            setBatchForm={setBatchForm}
+            groupOptions={groupOptions}
+            onClose={() => {
+              if (!batchSubmitting) {
+                setBatchDialogOpen(false);
+                setBatchForm(createBatchFormState());
+              }
+            }}
+            onSubmit={handleBatchSubmit}
+            submitting={batchSubmitting}
+          />
+        </Suspense>
+      )}
 
       {/* 删除确认对话框 */}
       <DeleteAirportDialog

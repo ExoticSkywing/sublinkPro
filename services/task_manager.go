@@ -93,6 +93,12 @@ func (tm *TaskManager) CreateTask(taskType models.TaskType, name string, trigger
 	return task, ctx, nil
 }
 
+func isTerminalTaskStatus(status models.TaskStatus) bool {
+	return status == models.TaskStatusCompleted ||
+		status == models.TaskStatusCancelled ||
+		status == models.TaskStatusError
+}
+
 // UpdateProgress 更新任务进度
 // 仅更新内存状态并通过 SSE 广播，不写入数据库
 // 数据库同步延迟到任务结束时统一处理
@@ -101,7 +107,7 @@ func (tm *TaskManager) UpdateProgress(taskID string, progress int, currentItem s
 	defer tm.mutex.Unlock()
 
 	running, ok := tm.runningTasks[taskID]
-	if !ok {
+	if !ok || isTerminalTaskStatus(running.Task.Status) {
 		return errors.New("任务不存在或已结束")
 	}
 
@@ -127,12 +133,13 @@ func (tm *TaskManager) UpdateTotal(taskID string, total int) error {
 	defer tm.mutex.Unlock()
 
 	running, ok := tm.runningTasks[taskID]
-	if !ok {
+	if !ok || isTerminalTaskStatus(running.Task.Status) {
 		return errors.New("任务不存在或已结束")
 	}
 
-	// 仅更新内存中的任务总数
+	// 仅更新内存中的任务总数，并重置节流窗口使紧随其后的阶段切换（如 0/N purity_enrich / retry）立即广播
 	running.Task.Total = total
+	running.LastBroadcastAt = time.Time{}
 
 	// 广播 total 更新（不写数据库）
 	tm.broadcastProgressWithResult(running.Task, "progress", nil)
@@ -146,7 +153,7 @@ func (tm *TaskManager) CompleteTask(taskID string, message string, result any) e
 	defer tm.mutex.Unlock()
 
 	running, ok := tm.runningTasks[taskID]
-	if !ok {
+	if !ok || isTerminalTaskStatus(running.Task.Status) {
 		return errors.New("任务不存在或已结束")
 	}
 
@@ -196,7 +203,7 @@ func (tm *TaskManager) FailTask(taskID string, errMsg string) error {
 	defer tm.mutex.Unlock()
 
 	running, ok := tm.runningTasks[taskID]
-	if !ok {
+	if !ok || isTerminalTaskStatus(running.Task.Status) {
 		return errors.New("任务不存在或已结束")
 	}
 

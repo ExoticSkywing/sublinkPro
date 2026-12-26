@@ -492,6 +492,8 @@ func (c *Client) doV2JSON(ctx context.Context, client *http.Client, endpoint str
 	return c.doV2JSONWithTimeout(ctx, client, endpoint, headers, v2PerSourceTimeout)
 }
 
+type proxyAdapterResolver func() (constant.Proxy, bool)
+
 // FetchV2Observations 并发拉取所有免 Key 公开源 + 已配置的可选 API Key 源。
 // 每个源独立 3.5s 超时，失败/未配置 Key 标记为 skipped 绝不投阴性票。
 func (c *Client) FetchV2Observations(ctx context.Context, ip string, force bool) []models.PurityProviderObservation {
@@ -500,6 +502,16 @@ func (c *Client) FetchV2Observations(ctx context.Context, ip string, force bool)
 
 // FetchV2ObservationsWithProxy 并发拉取所有免 Key 公开源 + 已配置的可选 API Key 源，并在支持代理回退的源（如 ipapi.is）遇直连拒绝时经 proxyAdapter 回退。
 func (c *Client) FetchV2ObservationsWithProxy(ctx context.Context, ip string, force bool, proxyAdapter constant.Proxy) []models.PurityProviderObservation {
+	var resolver proxyAdapterResolver
+	if proxyAdapter != nil {
+		resolver = func() (constant.Proxy, bool) {
+			return proxyAdapter, true
+		}
+	}
+	return c.fetchV2ObservationsWithProxyResolver(ctx, ip, force, resolver)
+}
+
+func (c *Client) fetchV2ObservationsWithProxyResolver(ctx context.Context, ip string, force bool, proxyResolver proxyAdapterResolver) []models.PurityProviderObservation {
 	if !c.allowV2External() {
 		return nil
 	}
@@ -522,7 +534,7 @@ func (c *Client) FetchV2ObservationsWithProxy(ctx context.Context, ip string, fo
 
 	fetchers := []fetcher{
 		{id: "ipapiis", label: "ipapi.is", run: func() (models.PurityProviderObservation, error) {
-			return c.fetchIPApiIs(ctx, httpClient, ip, proxyAdapter)
+			return c.fetchIPApiIsWithResolver(ctx, httpClient, ip, proxyResolver)
 		}},
 		{id: "blackbox", label: "Blackbox v3", run: func() (models.PurityProviderObservation, error) { return c.fetchBlackboxV3(ctx, httpClient, ip) }},
 		{id: "iplocate", label: "IPLocate", run: func() (models.PurityProviderObservation, error) { return c.fetchIPLocate(ctx, httpClient, ip) }},
@@ -719,17 +731,26 @@ func isConnectionRefusedError(err error) bool {
 }
 
 func (c *Client) fetchIPApiIs(ctx context.Context, client *http.Client, ip string, proxyAdapters ...constant.Proxy) (models.PurityProviderObservation, error) {
-	endpoint := fmt.Sprintf("https://api.ipapi.is/?q=%s", url.QueryEscape(ip))
-	body, _, err := c.doV2JSON(ctx, client, endpoint, nil)
-	if err != nil && isConnectionRefusedError(err) {
-		var proxyAdapter constant.Proxy
-		if len(proxyAdapters) > 0 {
-			proxyAdapter = proxyAdapters[0]
+	var resolver proxyAdapterResolver
+	if len(proxyAdapters) > 0 && proxyAdapters[0] != nil {
+		adapter := proxyAdapters[0]
+		resolver = func() (constant.Proxy, bool) {
+			return adapter, true
 		}
-		if proxyAdapter != nil {
-			if proxyClient, cleanup, pErr := c.newHTTPClient(proxyAdapter, v2PerSourceTimeout); pErr == nil {
-				defer cleanup()
-				body, _, err = c.doV2JSON(ctx, proxyClient, endpoint, nil)
+	}
+	return c.fetchIPApiIsWithResolver(ctx, client, ip, resolver)
+}
+
+func (c *Client) fetchIPApiIsWithResolver(ctx context.Context, client *http.Client, ip string, proxyResolver proxyAdapterResolver) (models.PurityProviderObservation, error) {
+	endpoint := fmt.Sprintf("https://api.ipapi.is/?q=%s", url.QueryEscape(ip))
+	body, statusCode, err := c.doV2JSON(ctx, client, endpoint, nil)
+	if err != nil && (isConnectionRefusedError(err) || statusCode == http.StatusTooManyRequests || statusCode == http.StatusForbidden) {
+		if proxyResolver != nil {
+			if proxyAdapter, ok := proxyResolver(); ok && (proxyAdapter != nil || c.transport != nil) {
+				if proxyClient, cleanup, pErr := c.newHTTPClient(proxyAdapter, v2PerSourceTimeout); pErr == nil {
+					defer cleanup()
+					body, _, err = c.doV2JSON(ctx, proxyClient, endpoint, nil)
+				}
 			}
 		}
 	}

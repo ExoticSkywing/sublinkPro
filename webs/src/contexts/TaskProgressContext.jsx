@@ -5,6 +5,7 @@ import { getRunningTasks, getTask, stopTask as stopTaskApi } from 'api/tasks';
 // ==============================|| TASK PROGRESS CONTEXT ||============================== //
 
 const TaskProgressContext = createContext(null);
+const TaskProgressActionsContext = createContext(null);
 
 // Auto-cleanup completed tasks after this duration (ms)
 const COMPLETED_TASK_CLEANUP_DELAY = 3000;
@@ -110,9 +111,18 @@ export function TaskProgressProvider({ children }) {
     setTasks((prev) => {
       const newTasks = new Map(prev);
       const existing = newTasks.get(taskId) || {};
+      const incomingStatus = taskData.status ?? existing.status;
+      const resolvedStatus = existing.status === 'cancelling' && !TERMINAL_STATUSES.has(incomingStatus) ? 'cancelling' : incomingStatus;
       newTasks.set(taskId, {
         ...existing,
         ...taskData,
+        taskType: taskData.taskType ?? existing.taskType,
+        taskName: taskData.taskName ?? existing.taskName,
+        status: resolvedStatus,
+        current: typeof taskData.current === 'number' && Number.isFinite(taskData.current) ? taskData.current : existing.current,
+        total: typeof taskData.total === 'number' && Number.isFinite(taskData.total) ? taskData.total : existing.total,
+        currentItem: taskData.currentItem ?? existing.currentItem,
+        message: taskData.message ?? existing.message,
         // Preserve existing startTime, result, and traffic when incoming payload omits them or sends null
         startTime: taskData.startTime || existing.startTime,
         result: taskData.result ?? existing.result,
@@ -557,6 +567,14 @@ export function TaskProgressProvider({ children }) {
     onCompleteCallbacksRef.current.delete(callback);
   }, []);
 
+  const actionsValue = useMemo(
+    () => ({
+      registerOnComplete,
+      unregisterOnComplete
+    }),
+    [registerOnComplete, unregisterOnComplete]
+  );
+
   const value = useMemo(
     () => ({
       tasks,
@@ -590,12 +608,24 @@ export function TaskProgressProvider({ children }) {
     ]
   );
 
-  return <TaskProgressContext.Provider value={value}>{children}</TaskProgressContext.Provider>;
+  return (
+    <TaskProgressActionsContext.Provider value={actionsValue}>
+      <TaskProgressContext.Provider value={value}>{children}</TaskProgressContext.Provider>
+    </TaskProgressActionsContext.Provider>
+  );
 }
 
 TaskProgressProvider.propTypes = { children: PropTypes.node };
 
-// ==============================|| useTaskProgress Hook ||============================== //
+// ==============================|| useTaskProgress Hooks ||============================== //
+
+export const useTaskProgressActions = () => {
+  const context = useContext(TaskProgressActionsContext);
+  if (!context) {
+    throw new Error('useTaskProgressActions 必须在 TaskProgressProvider 内部使用');
+  }
+  return context;
+};
 
 export function useTaskProgress() {
   const context = useContext(TaskProgressContext);

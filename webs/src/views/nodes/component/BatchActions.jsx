@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import PropTypes from 'prop-types';
 
 // material-ui
@@ -21,7 +22,7 @@ import { withAlpha } from 'utils/colorUtils';
 /**
  * 批量操作栏
  */
-export default function BatchActions({
+const BatchActions = memo(function BatchActions({
   selectedCount,
   totalCount,
   currentPageCount = 0,
@@ -41,7 +42,8 @@ export default function BatchActions({
   const theme = useTheme();
   const { t } = useTranslation();
   const { isDark } = useResolvedColorScheme();
-  const tokens = getNodeThemeTokens(theme, isDark);
+  const tokens = useMemo(() => getNodeThemeTokens(theme, isDark), [theme, isDark]);
+  const groupActionColor = isDark ? tokens.palette.warning.main : '#b45309';
   const hasSelection = selectedCount > 0;
 
   // 当前页选中状态
@@ -170,7 +172,7 @@ export default function BatchActions({
         variant="outlined"
         onClick={onGroup}
         disabled={!hasSelection}
-        sx={getNodeActionButtonSx(theme, tokens, tokens.palette.warning.main)}
+        sx={getNodeActionButtonSx(theme, tokens, groupActionColor)}
       >
         {t('nodes.batch.changeGroup')}
       </Button>
@@ -226,7 +228,7 @@ export default function BatchActions({
       </Button>
     </Stack>
   );
-}
+});
 
 BatchActions.propTypes = {
   selectedCount: PropTypes.number.isRequired,
@@ -245,3 +247,5 @@ BatchActions.propTypes = {
   onTag: PropTypes.func.isRequired,
   onRemoveTag: PropTypes.func.isRequired
 };
+
+export default BatchActions;

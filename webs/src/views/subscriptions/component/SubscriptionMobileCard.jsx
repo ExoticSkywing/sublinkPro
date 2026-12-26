@@ -475,6 +475,25 @@ export default function SubscriptionMobileCard({
             <HistoryIcon fontSize="small" />
           </ListItemIcon>
           <ListItemText>{t('subscriptions.table.tooltips.accessLogs')}</ListItemText>
+          {(() => {
+            const sub = subscriptions.find((s) => s.ID === menuSubId);
+            const accessLogCount = sub ? (sub.SubLogCount ?? sub.SubLogs?.length ?? 0) : 0;
+            if (accessLogCount <= 0) return null;
+            return (
+              <Chip
+                size="small"
+                label={accessLogCount > 999 ? '999+' : accessLogCount}
+                sx={{
+                  ml: 1,
+                  height: 20,
+                  fontSize: '0.7rem',
+                  fontWeight: 600,
+                  bgcolor: withAlpha(palette.primary.main, isDark ? 0.2 : 0.1),
+                  color: palette.primary.main
+                }}
+              />
+            );
+          })()}
         </MenuItem>
 
         <MenuItem

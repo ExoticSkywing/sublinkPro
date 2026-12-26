@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { startTransition, useState, useEffect, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useTheme, alpha } from '@mui/material/styles';
 import useMediaQuery from '@mui/material/useMediaQuery';
@@ -66,11 +66,13 @@ import NodeFilterReportDialog from 'components/NodeFilterReportDialog';
 import { formatDateTime } from 'i18n/locales';
 
 import {
+  getSpeedTestPhaseMeta,
   getTaskCardSx,
   getTaskCenterTokens,
   getTaskChipSx,
   getTaskDialogPaperSx,
   getTaskIconBoxSx,
+  getTaskProgressPercent,
   getTaskProgressSx,
   getTaskStatusMeta,
   getTaskTriggerMeta,
@@ -481,7 +483,7 @@ const TaskMobileCard = ({ task, onStop, canStop, theme, tokens }) => {
           </Stack>
           <LinearProgress
             variant="determinate"
-            value={task.total > 0 ? (task.progress / task.total) * 100 : 0}
+            value={getTaskProgressPercent(task.progress, task.total)}
             sx={getTaskProgressSx(tokens, taskTypeMeta.color)}
           />
         </Box>
@@ -692,11 +694,15 @@ export default function TaskList() {
     }
   }, []);
 
-  // Initial load
+  // Load tasks when pagination, tab, or filters change
   useEffect(() => {
     loadTasks();
+  }, [loadTasks]);
+
+  // Load stats only on mount (also refreshed on manual refresh, task completion/stop, or clear history)
+  useEffect(() => {
     loadStats();
-  }, [loadTasks, loadStats]);
+  }, [loadStats]);
 
   // Auto-refresh when tasks complete/cancel/fail
   useEffect(() => {
@@ -742,8 +748,10 @@ export default function TaskList() {
 
   // Handle tab change
   const handleTabChange = (event, newValue) => {
-    setTabValue(newValue);
-    setPage(0);
+    startTransition(() => {
+      setTabValue(newValue);
+      setPage(0);
+    });
   };
 
   // Handle type filter change
@@ -926,64 +934,87 @@ export default function TaskList() {
             {/* Task List */}
             <Collapse in={isProgressExpanded} timeout={300}>
               <Box>
-                {runningTasksWithUnlock.map((task) => (
-                  <Box key={task.taskId} sx={{ mb: 2, '&:last-child': { mb: 0 } }}>
-                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 0.5 }}>
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                        <TypeChip type={task.taskType} theme={theme} tokens={tokens} />
-                        <Typography variant="body2" noWrap sx={{ maxWidth: isMobile ? 120 : 300, color: tokens.primaryText }}>
-                          {task.currentItem || t('tasks.processing')}
-                        </Typography>
+                {runningTasksWithUnlock.map((task) => {
+                  const speedTestPhaseMeta = task.taskType === 'speed_test' ? getSpeedTestPhaseMeta(task.result, t) : null;
+                  const isActiveTask =
+                    task.status !== 'completed' &&
+                    task.status !== 'error' &&
+                    task.status !== 'cancelled' &&
+                    task.status !== 'cancelling' &&
+                    !isTaskStopping(task.taskId);
+                  return (
+                    <Box key={task.taskId} sx={{ mb: 2, '&:last-child': { mb: 0 } }}>
+                      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 0.5 }}>
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
+                          <TypeChip type={task.taskType} theme={theme} tokens={tokens} />
+                          {speedTestPhaseMeta && isActiveTask && (
+                            <Chip
+                              label={speedTestPhaseMeta.label}
+                              size="small"
+                              sx={{
+                                height: 20,
+                                fontSize: '0.68rem',
+                                fontWeight: 500,
+                                flexShrink: 0,
+                                ...getTaskChipSx(theme, tokens, speedTestPhaseMeta.color),
+                                '& .MuiChip-label': { px: 0.75 }
+                              }}
+                            />
+                          )}
+                          <Typography variant="body2" noWrap sx={{ maxWidth: isMobile ? 120 : 300, color: tokens.primaryText }}>
+                            {task.currentItem || t('tasks.processing')}
+                          </Typography>
+                        </Box>
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                          <Typography variant="caption" sx={{ color: tokens.secondaryText }}>
+                            {task.current}/{task.total}
+                          </Typography>
+                          {task.taskType === 'speed_test' && (
+                            <IconButton
+                              size="small"
+                              onClick={() => stopRunningTask(task.taskId)}
+                              disabled={isTaskStopping(task.taskId)}
+                              sx={{
+                                bgcolor: alpha(theme.palette.error.main, tokens.isDark ? 0.14 : 0.06),
+                                border: '1px solid',
+                                borderColor: alpha(theme.palette.error.main, tokens.isDark ? 0.24 : 0.16),
+                                '&:hover': {
+                                  bgcolor: alpha(theme.palette.error.main, tokens.isDark ? 0.2 : 0.1)
+                                }
+                              }}
+                            >
+                              <StopIcon fontSize="small" color="error" />
+                            </IconButton>
+                          )}
+                        </Box>
                       </Box>
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                        <Typography variant="caption" sx={{ color: tokens.secondaryText }}>
-                          {task.current}/{task.total}
-                        </Typography>
-                        {task.taskType === 'speed_test' && (
-                          <IconButton
-                            size="small"
-                            onClick={() => stopRunningTask(task.taskId)}
-                            disabled={isTaskStopping(task.taskId)}
-                            sx={{
-                              bgcolor: alpha(theme.palette.error.main, tokens.isDark ? 0.14 : 0.06),
-                              border: '1px solid',
-                              borderColor: alpha(theme.palette.error.main, tokens.isDark ? 0.24 : 0.16),
-                              '&:hover': {
-                                bgcolor: alpha(theme.palette.error.main, tokens.isDark ? 0.2 : 0.1)
-                              }
-                            }}
-                          >
-                            <StopIcon fontSize="small" color="error" />
-                          </IconButton>
-                        )}
-                      </Box>
+                      <LinearProgress
+                        variant="determinate"
+                        value={getTaskProgressPercent(task.current, task.total)}
+                        sx={getTaskProgressSx(tokens, getTaskTypeMeta(task.taskType).color)}
+                      />
+                      {task.unlockSummary && (
+                        <Tooltip title={renderUnlockDetails(task.unlockSummary)} arrow placement="top-start">
+                          <Typography variant="caption" color="info.main" sx={{ mt: 0.5, display: 'block', fontWeight: 600 }}>
+                            {task.unlockSummary.text}
+                          </Typography>
+                        </Tooltip>
+                      )}
+                      {/* Traffic Display for Running Task */}
+                      {task.traffic?.totalFormatted && (
+                        <Box sx={{ mt: 0.5, display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                          <Typography variant="caption" sx={{ color: tokens.secondaryText }}>
+                            {t('tasks.fields.realtimeTraffic')}:
+                          </Typography>
+                          <Typography variant="caption" fontWeight={500} color="primary.main">
+                            {task.traffic.totalFormatted}
+                          </Typography>
+                          {/* Note: Running task usually doesn't have breakdown yet or it's partial, so no detail dialog here usually */}
+                        </Box>
+                      )}
                     </Box>
-                    <LinearProgress
-                      variant="determinate"
-                      value={task.total > 0 ? (task.current / task.total) * 100 : 0}
-                      sx={getTaskProgressSx(tokens, getTaskTypeMeta(task.taskType).color)}
-                    />
-                    {task.unlockSummary && (
-                      <Tooltip title={renderUnlockDetails(task.unlockSummary)} arrow placement="top-start">
-                        <Typography variant="caption" color="info.main" sx={{ mt: 0.5, display: 'block', fontWeight: 600 }}>
-                          {task.unlockSummary.text}
-                        </Typography>
-                      </Tooltip>
-                    )}
-                    {/* Traffic Display for Running Task */}
-                    {task.traffic?.totalFormatted && (
-                      <Box sx={{ mt: 0.5, display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                        <Typography variant="caption" sx={{ color: tokens.secondaryText }}>
-                          {t('tasks.fields.realtimeTraffic')}:
-                        </Typography>
-                        <Typography variant="caption" fontWeight={500} color="primary.main">
-                          {task.traffic.totalFormatted}
-                        </Typography>
-                        {/* Note: Running task usually doesn't have breakdown yet or it's partial, so no detail dialog here usually */}
-                      </Box>
-                    )}
-                  </Box>
-                ))}
+                  );
+                })}
               </Box>
             </Collapse>
           </CardContent>

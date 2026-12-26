@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { startTransition, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import {
@@ -8,6 +8,7 @@ import {
   Checkbox,
   Chip,
   CircularProgress,
+  LinearProgress,
   MenuItem,
   Paper,
   Stack,
@@ -68,6 +69,7 @@ import { useRegionRequests } from './RegionRequestContext';
 
 const resources = ['credentials', 'cards', 'region-requests', 'redemptions', 'visits', 'settings'];
 const tabKeys = ['credentials', 'cards', 'regionApplications', 'redemptions', 'visits', 'settings'];
+const EMPTY_LIST = { items: [], total: 0 };
 
 function formatRedemptionReward(row, t) {
   if (row.gacha_tier > 0) {
@@ -91,8 +93,18 @@ export default function DistributionManagement() {
   const { count: pendingCount, error: pendingError, refresh: refreshPending } = useRegionRequests();
   const [page, setPage] = useState(0);
   const [keyword, setKeyword] = useState('');
+  const [debouncedKeyword, setDebouncedKeyword] = useState('');
   const [filter, setFilter] = useState(tab === 2 ? 'pending' : '');
-  const [data, setData] = useState({ items: [], total: 0 });
+  const [filterTab, setFilterTab] = useState(tab);
+  const [tabData, setTabData] = useState({});
+  const data = tabData[tab] || EMPTY_LIST;
+  const setData = (updater) => {
+    setTabData((prev) => {
+      const current = prev[tab] || EMPTY_LIST;
+      const next = typeof updater === 'function' ? updater(current) : updater;
+      return { ...prev, [tab]: next };
+    });
+  };
   const [settings, setSettings] = useState(null);
   const [subscriptions, setSubscriptions] = useState([]);
   const [busy, setBusy] = useState(false);
@@ -110,17 +122,42 @@ export default function DistributionManagement() {
   const [visitStats, setVisitStats] = useState(null);
   const [regionAnchorEl, setRegionAnchorEl] = useState(null);
   const [regionFilterQuery, setRegionFilterQuery] = useState('');
+  const prevKeywordRef = useRef(keyword);
+
+  const setKeywordImmediate = (nextKeyword) => {
+    const resolved = typeof nextKeyword === 'function' ? nextKeyword(keyword) : nextKeyword;
+    prevKeywordRef.current = resolved;
+    setKeyword(resolved);
+    setDebouncedKeyword(resolved);
+  };
+
+  // Debounce ONLY search text input; tab switches, pagination, and filter changes fire immediately.
+  useEffect(() => {
+    if (prevKeywordRef.current === keyword) return undefined;
+    const timer = setTimeout(() => {
+      prevKeywordRef.current = keyword;
+      setDebouncedKeyword(keyword);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [keyword]);
+
   const refresh = () => {
     setRevision((value) => value + 1);
     refreshPending();
   };
   useEffect(() => {
+    prevKeywordRef.current = '';
+    setFilterTab(tab);
     setPage(0);
     setKeyword('');
+    setDebouncedKeyword('');
     setFilter(tab === 2 ? 'pending' : '');
-    setSelected([]);
-    setData({ items: [], total: 0 });
+    setSelected((prev) => (prev.length === 0 ? prev : []));
   }, [tab, location.key]);
+  // Ensure external URL tab transitions use the target tab's default filter/page on the very first render.
+  const activeFilter = filterTab === tab ? filter : tab === 2 ? 'pending' : '';
+  const activePage = filterTab === tab ? page : 0;
+  const activeDebouncedKeyword = filterTab === tab ? debouncedKeyword : '';
   // New applications and reviews in another tab also refresh the open list.
   const pendingRevision = tab === 2 ? pendingCount : null;
   useEffect(() => {
@@ -143,29 +180,37 @@ export default function DistributionManagement() {
   }, [tab, revision]);
 
   useEffect(() => {
-    if (resources[tab] === 'settings') return;
+    if (resources[tab] === 'settings') {
+      setBusy(false);
+      return undefined;
+    }
     let active = true;
+    const targetTab = tab;
     setBusy(true);
-    const timer = setTimeout(async () => {
-      setError('');
+    setError('');
+    (async () => {
       try {
-        const result = await distributionAPI.list(resources[tab], { page: page + 1, size: 20, keyword, status: filter });
+        const result = await distributionAPI.list(resources[targetTab], {
+          page: activePage + 1,
+          size: 20,
+          keyword: activeDebouncedKeyword,
+          status: activeFilter
+        });
         if (active) {
-          if (page > 0 && result.data.items.length === 0) setPage(page - 1);
-          setData(result.data);
-          setSelected([]);
+          if (activePage > 0 && result.data.items.length === 0) setPage(activePage - 1);
+          setTabData((prev) => ({ ...prev, [targetTab]: result.data }));
+          setSelected((prev) => (prev.length === 0 ? prev : []));
         }
       } catch (err) {
         if (active) setError(errorText(err, t));
       } finally {
         if (active) setBusy(false);
       }
-    }, 200);
+    })();
     return () => {
       active = false;
-      clearTimeout(timer);
     };
-  }, [tab, page, keyword, filter, t, revision, pendingRevision]);
+  }, [tab, activePage, activeDebouncedKeyword, activeFilter, t, revision, pendingRevision]);
   const perform = async (action, reload = true) => {
     setBusy(true);
     setError('');
@@ -203,7 +248,16 @@ export default function DistributionManagement() {
         <Tabs
           value={tab}
           onChange={(_, value) => {
-            setSearchParams({ tab: resources[value] });
+            startTransition(() => {
+              prevKeywordRef.current = '';
+              setFilterTab(value);
+              setPage(0);
+              setKeyword('');
+              setDebouncedKeyword('');
+              setFilter(value === 2 ? 'pending' : '');
+              setSelected((prev) => (prev.length === 0 ? prev : []));
+              setSearchParams({ tab: resources[value] });
+            });
           }}
           variant="scrollable"
           scrollButtons="auto"
@@ -289,7 +343,7 @@ export default function DistributionManagement() {
                         size="small"
                         color="primary"
                         onClick={() => {
-                          setKeyword('');
+                          setKeywordImmediate('');
                           setFilter('');
                           setPage(0);
                         }}
@@ -338,7 +392,7 @@ export default function DistributionManagement() {
 
                     <Box
                       onClick={() => {
-                        setKeyword((prev) => (prev === '电信' ? '' : '电信'));
+                        setKeywordImmediate((prev) => (prev === '电信' ? '' : '电信'));
                         setPage(0);
                       }}
                       sx={{
@@ -366,7 +420,7 @@ export default function DistributionManagement() {
 
                     <Box
                       onClick={() => {
-                        setKeyword((prev) => (prev === '移动' ? '' : '移动'));
+                        setKeywordImmediate((prev) => (prev === '移动' ? '' : '移动'));
                         setPage(0);
                       }}
                       sx={{
@@ -394,7 +448,7 @@ export default function DistributionManagement() {
 
                     <Box
                       onClick={() => {
-                        setKeyword((prev) => (prev === '联通' ? '' : '联通'));
+                        setKeywordImmediate((prev) => (prev === '联通' ? '' : '联通'));
                         setPage(0);
                       }}
                       sx={{
@@ -522,7 +576,7 @@ export default function DistributionManagement() {
                               icon={<DevicesIcon sx={{ fontSize: '13px !important' }} />}
                               label={`${cli.name} (${cli.count})`}
                               onClick={() => {
-                                setKeyword((prev) => (prev === cli.name ? '' : cli.name));
+                                setKeywordImmediate((prev) => (prev === cli.name ? '' : cli.name));
                                 setPage(0);
                               }}
                               sx={{ height: 22, fontSize: '0.72rem', cursor: 'pointer' }}
@@ -605,7 +659,7 @@ export default function DistributionManagement() {
                         size="small"
                         label={`全部国内 (${visitStats?.domestic_ips || 0})`}
                         onClick={() => {
-                          setKeyword('中国');
+                          setKeywordImmediate('中国');
                           setPage(0);
                           setRegionAnchorEl(null);
                           setRegionFilterQuery('');
@@ -638,7 +692,7 @@ export default function DistributionManagement() {
                               color={isSel ? 'primary' : 'default'}
                               label={`${reg.name} (${reg.count})`}
                               onClick={() => {
-                                setKeyword(reg.name);
+                                setKeywordImmediate(reg.name);
                                 setPage(0);
                                 setRegionAnchorEl(null);
                                 setRegionFilterQuery('');
@@ -806,8 +860,15 @@ export default function DistributionManagement() {
                   </Stack>
                 </Paper>
               )}
-              <TableContainer component={Paper} variant="outlined">
-                <Table size="small" sx={{ minWidth: 768 }} aria-label={t(`distribution.${tabKeys[tab]}`)}>
+              <TableContainer component={Paper} variant="outlined" sx={{ position: 'relative' }}>
+                {busy && data.items.length > 0 && (
+                  <LinearProgress sx={{ position: 'absolute', top: 0, left: 0, right: 0, zIndex: 1, height: 2 }} />
+                )}
+                <Table
+                  size="small"
+                  sx={{ minWidth: 768, opacity: busy && data.items.length > 0 ? 0.7 : 1, transition: 'opacity 0.15s ease' }}
+                  aria-label={t(`distribution.${tabKeys[tab]}`)}
+                >
                   <TableHead>
                     <TableRow>
                       {selectable && (

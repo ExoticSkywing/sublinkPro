@@ -443,8 +443,9 @@ func NodeGet(c *gin.Context) {
 	var Node models.Node
 	filter := buildNodeFilterFromQuery(c)
 	page, pageSize := parsePagination(c)
+	includePurityDetail := strings.EqualFold(strings.TrimSpace(c.Query("includePurityDetail")), "true")
 
-	// 如果提供了分页参数，返回分页响应
+	// 如果提供了分页参数，返回分页响应（默认剔除单节点 5KB+ 的 PurityDetail，可通过 includePurityDetail=true 按需保留）
 	if page > 0 && pageSize > 0 {
 		nodes, total, err := Node.ListWithFiltersPaginated(filter, page, pageSize)
 		if err != nil {
@@ -456,7 +457,7 @@ func NodeGet(c *gin.Context) {
 			totalPages = int((total + int64(pageSize) - 1) / int64(pageSize))
 		}
 		utils.OkDetailed(c, "node get", gin.H{
-			"items":      nodes,
+			"items":      models.ToNodeResponses(nodes, includePurityDetail),
 			"total":      total,
 			"page":       page,
 			"pageSize":   pageSize,
@@ -465,13 +466,33 @@ func NodeGet(c *gin.Context) {
 		return
 	}
 
-	// 不带分页参数，返回全部（向后兼容）
+	// 不带分页参数，返回全部（向后兼容）；若仅传了 page 或 pageSize 之一且未要求明细，同样精简 PurityDetail
 	nodes, err := Node.ListWithFilters(filter)
 	if err != nil {
 		utils.FailWithMsg(c, "node list error")
 		return
 	}
-	utils.OkDetailed(c, "node get", nodes)
+	keepPurityDetail := (page == 0 && pageSize == 0) || includePurityDetail
+	utils.OkDetailed(c, "node get", models.ToNodeResponses(nodes, keepPurityDetail))
+}
+
+// NodeGetDetail 获取单个节点完整详情（包含完整 PurityDetail）
+func NodeGetDetail(c *gin.Context) {
+	idStr := strings.TrimSpace(c.Query("id"))
+	id, err := strconv.Atoi(idStr)
+	if err != nil || id <= 0 {
+		utils.FailWithMsg(c, "无效的节点 ID")
+		return
+	}
+
+	var node models.Node
+	node.ID = id
+	if err := node.GetByID(); err != nil {
+		utils.FailWithMsg(c, "节点不存在")
+		return
+	}
+
+	utils.OkDetailed(c, "node detail get", node.ToNodeResponse(true))
 }
 
 func NodeSelector(c *gin.Context) {

@@ -1,5 +1,5 @@
 import PropTypes from 'prop-types';
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import Box from '@mui/material/Box';
 import Chip from '@mui/material/Chip';
@@ -11,58 +11,13 @@ import { withAlpha } from 'utils/colorUtils';
 import { formatPuritySourceLabel, getPurityTierMeta, normalizePurityTier, parsePurityDetail, resolveNodePurityTier } from '../utils';
 
 /**
- * 节点五档 IP 纯净度徽章组件（S / A / B / C / D / untested）
+ * 懒加载 Tooltip 内容：仅在鼠标悬停、MUI Popper 挂载时才构建内部排版和解析详情
+ * 列表视图省略 PurityDetail 时，自动降级为简洁的档位/评分/点击查看详情摘要。
  */
-export default function PurityTierChip({
-  node = null,
-  tier,
-  score,
-  detail,
-  size = 'small',
-  compact = false,
-  showScore = true,
-  hideUntested = false,
-  sx
-}) {
-  const { t } = useTranslation();
-  const { isDark } = useResolvedColorScheme();
-
-  const resolvedTier = useMemo(() => {
-    if (tier !== undefined && tier !== null) {
-      return normalizePurityTier(tier);
-    }
-    return resolveNodePurityTier(node);
-  }, [node, tier]);
-
-  const parsedDetail = useMemo(() => parsePurityDetail(detail !== undefined ? detail : node?.PurityDetail), [detail, node?.PurityDetail]);
-
-  const resolvedScore = useMemo(() => {
-    const candidate = score !== undefined ? score : node?.PurityScore;
-    if (typeof candidate === 'number' && !Number.isNaN(candidate) && candidate >= 0) {
-      return Math.round(candidate);
-    }
-    if (typeof parsedDetail?.score === 'number' && !Number.isNaN(parsedDetail.score) && parsedDetail.score >= 0) {
-      return Math.round(parsedDetail.score);
-    }
-    return -1;
-  }, [node?.PurityScore, parsedDetail?.score, score]);
-
-  if (hideUntested && resolvedTier === 'untested') {
-    return null;
-  }
-
-  const meta = getPurityTierMeta(resolvedTier);
-  const accentColor = isDark ? meta.darkColor : meta.color;
-  const isUntested = resolvedTier === 'untested';
+const PurityTierTooltipContent = memo(function PurityTierTooltipContent({ meta, isUntested, resolvedScore, rawDetail }) {
+  const { t, i18n } = useTranslation();
+  const parsedDetail = useMemo(() => parsePurityDetail(rawDetail), [rawDetail]);
   const hasScore = !isUntested && resolvedScore >= 0;
-
-  const chipLabel = isUntested
-    ? compact
-      ? '-'
-      : t(meta.shortLabelKey, meta.label)
-    : showScore && hasScore
-      ? `${resolvedTier} · ${resolvedScore}`
-      : resolvedTier;
 
   const sourcesList = Array.isArray(parsedDetail?.sources)
     ? parsedDetail.sources.map((src) => formatPuritySourceLabel(src)).filter(Boolean)
@@ -72,8 +27,9 @@ export default function PurityTierChip({
   const cleanScore =
     typeof parsedDetail?.cleanScore === 'number' && !Number.isNaN(parsedDetail.cleanScore) ? Math.round(parsedDetail.cleanScore) : null;
   const blacklistHits = typeof parsedDetail?.blacklistHits === 'number' ? parsedDetail.blacklistHits : null;
+  const isZh = (i18n.resolvedLanguage || i18n.language || '').toLowerCase().startsWith('zh');
 
-  const tooltipContent = (
+  return (
     <Stack spacing={0.5} sx={{ py: 0.25, maxWidth: 260 }}>
       <Typography variant="caption" sx={{ fontWeight: 700, color: 'inherit' }}>
         {t(meta.labelKey, meta.label)}
@@ -119,8 +75,65 @@ export default function PurityTierChip({
           {t('nodes.purity.tooltip.fromCache')}
         </Typography>
       )}
+      {!isUntested && !parsedDetail && (
+        <Typography variant="caption" sx={{ opacity: 0.78, color: 'inherit' }}>
+          {t('nodes.purity.tooltip.clickForDetails', isZh ? '点击查看完整多源纯净度详情' : 'Click node for full purity report')}
+        </Typography>
+      )}
     </Stack>
   );
+});
+
+PurityTierTooltipContent.propTypes = {
+  meta: PropTypes.object.isRequired,
+  isUntested: PropTypes.bool.isRequired,
+  resolvedScore: PropTypes.number.isRequired,
+  rawDetail: PropTypes.oneOfType([PropTypes.string, PropTypes.object])
+};
+
+const PurityTierChipView = memo(function PurityTierChipView({
+  node = null,
+  tier,
+  score,
+  detail,
+  size = 'small',
+  compact = false,
+  showScore = true,
+  hideUntested = false,
+  sx,
+  isDark,
+  t
+}) {
+  const resolvedTier = tier !== undefined && tier !== null ? normalizePurityTier(tier) : resolveNodePurityTier(node);
+
+  if (hideUntested && resolvedTier === 'untested') {
+    return null;
+  }
+
+  const rawDetail = detail !== undefined ? detail : node?.PurityDetail;
+  const candidate = score !== undefined ? score : node?.PurityScore;
+  let resolvedScore = -1;
+  if (typeof candidate === 'number' && !Number.isNaN(candidate) && candidate >= 0) {
+    resolvedScore = Math.round(candidate);
+  } else if (rawDetail) {
+    const parsed = parsePurityDetail(rawDetail);
+    if (typeof parsed?.score === 'number' && !Number.isNaN(parsed.score) && parsed.score >= 0) {
+      resolvedScore = Math.round(parsed.score);
+    }
+  }
+
+  const meta = getPurityTierMeta(resolvedTier);
+  const accentColor = isDark ? meta.darkColor : meta.color;
+  const isUntested = resolvedTier === 'untested';
+  const hasScore = !isUntested && resolvedScore >= 0;
+
+  const chipLabel = isUntested
+    ? compact
+      ? '-'
+      : t(meta.shortLabelKey, meta.label)
+    : showScore && hasScore
+      ? `${resolvedTier} · ${resolvedScore}`
+      : resolvedTier;
 
   const chipSx = [
     {
@@ -150,13 +163,52 @@ export default function PurityTierChip({
   ];
 
   return (
-    <Tooltip title={tooltipContent} arrow enterDelay={150}>
+    <Tooltip
+      title={<PurityTierTooltipContent meta={meta} isUntested={isUntested} resolvedScore={resolvedScore} rawDetail={rawDetail} />}
+      arrow
+      enterDelay={150}
+    >
       <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center' }}>
         <Chip label={chipLabel} size={size} variant="outlined" sx={chipSx} />
       </Box>
     </Tooltip>
   );
+});
+
+PurityTierChipView.propTypes = {
+  node: PropTypes.shape({
+    PurityTier: PropTypes.string,
+    PurityScore: PropTypes.number,
+    PurityDetail: PropTypes.oneOfType([PropTypes.string, PropTypes.object]),
+    QualityStatus: PropTypes.string
+  }),
+  tier: PropTypes.string,
+  score: PropTypes.number,
+  detail: PropTypes.oneOfType([PropTypes.string, PropTypes.object]),
+  size: PropTypes.oneOf(['small', 'medium']),
+  compact: PropTypes.bool,
+  showScore: PropTypes.bool,
+  hideUntested: PropTypes.bool,
+  sx: PropTypes.oneOfType([PropTypes.object, PropTypes.array, PropTypes.func]),
+  isDark: PropTypes.bool.isRequired,
+  t: PropTypes.func.isRequired
+};
+
+function PurityTierChipStandalone(props) {
+  const { t } = useTranslation();
+  const { isDark } = useResolvedColorScheme();
+  return <PurityTierChipView {...props} isDark={isDark} t={t} />;
 }
+
+/**
+ * 节点五档 IP 纯净度徽章组件（S / A / B / C / D / untested）
+ */
+const PurityTierChip = memo(function PurityTierChip({ isDark, t, ...rest }) {
+  if (isDark !== undefined && t) {
+    return <PurityTierChipView {...rest} isDark={isDark} t={t} />;
+  }
+  return <PurityTierChipStandalone {...rest} />;
+});
 
 PurityTierChip.propTypes = {
   node: PropTypes.shape({
@@ -172,5 +224,9 @@ PurityTierChip.propTypes = {
   compact: PropTypes.bool,
   showScore: PropTypes.bool,
   hideUntested: PropTypes.bool,
-  sx: PropTypes.oneOfType([PropTypes.object, PropTypes.array, PropTypes.func])
+  sx: PropTypes.oneOfType([PropTypes.object, PropTypes.array, PropTypes.func]),
+  isDark: PropTypes.bool,
+  t: PropTypes.func
 };
+
+export default PurityTierChip;

@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import PropTypes from 'prop-types';
 
 // material-ui
@@ -14,10 +15,8 @@ import { getNodeThemeTokens } from '../nodeTheme';
 /**
  * 移动端节点卡片列表
  */
-export default function NodeMobileList({
+const NodeMobileList = memo(function NodeMobileList({
   nodes,
-  page,
-  rowsPerPage,
   selectedNodes,
   tagColorMap,
   protocolMeta,
@@ -31,8 +30,8 @@ export default function NodeMobileList({
   const theme = useTheme();
   const { t } = useTranslation();
   const { isDark } = useResolvedColorScheme();
-  const tokens = getNodeThemeTokens(theme, isDark);
-  const isSelected = (node) => selectedNodes.some((n) => n.ID === node.ID);
+  const tokens = useMemo(() => getNodeThemeTokens(theme, isDark), [theme, isDark]);
+  const selectedIdSet = useMemo(() => new Set(selectedNodes.map((n) => n.ID)), [selectedNodes]);
   // 后端分页：nodes 已经是当前页数据，无需客户端切片
 
   return (
@@ -46,7 +45,7 @@ export default function NodeMobileList({
         <NodeCard
           key={node.ID}
           node={node}
-          isSelected={isSelected(node)}
+          isSelected={selectedIdSet.has(node.ID)}
           tagColorMap={tagColorMap}
           protocolMeta={protocolMeta}
           onSelect={onSelect}
@@ -59,12 +58,12 @@ export default function NodeMobileList({
       ))}
     </Stack>
   );
-}
+});
 
 NodeMobileList.propTypes = {
   nodes: PropTypes.array.isRequired,
-  page: PropTypes.number.isRequired,
-  rowsPerPage: PropTypes.number.isRequired,
+  page: PropTypes.number,
+  rowsPerPage: PropTypes.number,
   selectedNodes: PropTypes.array.isRequired,
   tagColorMap: PropTypes.object,
   protocolMeta: PropTypes.array,
@@ -75,3 +74,5 @@ NodeMobileList.propTypes = {
   onQuickExcludeTag: PropTypes.func,
   onViewDetails: PropTypes.func.isRequired
 };
+
+export default NodeMobileList;

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sublink/models"
@@ -275,7 +276,7 @@ func ShareRefreshToken(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"code": 200, "msg": "Token已刷新", "data": gin.H{"token": newToken}})
 }
 
-// ShareLogs 获取分享的访问日志
+// ShareLogs 获取分享的访问日志（默认返回完整数组以兼容全量地区统计，传入 page/pageSize 时返回分页结果）
 func ShareLogs(c *gin.Context) {
 	shareIdStr := c.Query("shareId")
 	shareId, err := strconv.Atoi(shareIdStr)
@@ -285,6 +286,55 @@ func ShareLogs(c *gin.Context) {
 	}
 
 	logs := models.GetSubLogsByShareID(shareId)
+	if logs == nil {
+		logs = []models.SubLogs{}
+	}
+
+	page, pageSize := parsePagination(c)
+	if page > 0 || pageSize > 0 {
+		if page <= 0 {
+			page = 1
+		}
+		if pageSize <= 0 {
+			pageSize = 20
+		}
+
+		sorted := make([]models.SubLogs, len(logs))
+		copy(sorted, logs)
+		sort.Slice(sorted, func(i, j int) bool {
+			if sorted[i].Date != sorted[j].Date {
+				return sorted[i].Date > sorted[j].Date
+			}
+			return sorted[i].ID > sorted[j].ID
+		})
+
+		total := len(sorted)
+		totalPages := (total + pageSize - 1) / pageSize
+		offset := (page - 1) * pageSize
+		var items []models.SubLogs
+		if offset >= total {
+			items = []models.SubLogs{}
+		} else {
+			end := offset + pageSize
+			if end > total {
+				end = total
+			}
+			items = sorted[offset:end]
+		}
+
+		c.JSON(http.StatusOK, gin.H{
+			"code": 200,
+			"data": gin.H{
+				"items":      items,
+				"total":      total,
+				"page":       page,
+				"pageSize":   pageSize,
+				"totalPages": totalPages,
+			},
+		})
+		return
+	}
+
 	c.JSON(http.StatusOK, gin.H{"code": 200, "data": logs})
 }
 

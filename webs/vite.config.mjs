@@ -85,9 +85,18 @@ export default defineConfig(({ mode }) => {
         workbox: {
           // 依赖升级后主入口包可能略超 3 MiB，保持预缓存覆盖并避免 CI 构建失败。
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
-          // 缓存静态资源（排除 html，因为后端会动态注入配置）
-          globPatterns: ['**/*.{js,css,ico,png,svg,woff,woff2}'],
-          globIgnores: ['**/*monaco*', '**/*.worker*.js'],
+          // 缓存静态资源（排除 html，因为后端会动态注入配置；排除懒加载的重型编辑器与地图 chunk）
+          globPatterns: ['**/*.{js,css,ico,png,svg,woff2}'],
+          globIgnores: [
+            '**/*monaco*',
+            '**/*editor.api*',
+            '**/*NodeMap*',
+            '**/*.worker*.js',
+            '**/*ts.worker*',
+            '**/dist-*.{js,css}',
+            '**/*editor-*.css',
+            '**/*codicon*'
+          ],
           // 导航请求使用 NetworkFirst 策略
           // 这样每次都会尝试从服务器获取最新的 index.html（带配置注入）
           navigateFallback: null, // 禁用默认的导航回退

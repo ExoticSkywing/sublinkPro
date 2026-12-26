@@ -30,12 +30,14 @@ import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 import { getUnlockTaskResultText } from 'views/nodes/utils';
 import NodeFilterReportDialog from 'components/NodeFilterReportDialog';
 import {
+  getSpeedTestPhaseMeta,
   getTaskActionButtonSx,
   getTaskCardSx,
   getTaskCenterTokens,
   getTaskFilterReportButtonSx,
   getTaskChipSx,
   getTaskIconBoxSx,
+  getTaskProgressPercent,
   getTaskProgressSx,
   getTaskShellSx,
   getTaskTypeMeta,
@@ -54,37 +56,6 @@ const formatTime = (ms, t) => {
   return t('tasks.time.hoursMinutes', { hours, minutes: mins });
 };
 
-const getSpeedTestPhaseMeta = (result, t) => {
-  const phase = result?.phase;
-  if (!phase) return null;
-
-  if (phase === 'remote_probe_retry') {
-    return {
-      label: t('tasks.phase.retry'),
-      color: '#8b5cf6'
-    };
-  }
-
-  if (phase === 'latency' || (phase === 'remote_probe' && result?.mode !== 'mihomo')) {
-    return {
-      label: t('tasks.phase.latency'),
-      color: '#06b6d4'
-    };
-  }
-
-  if (phase === 'speed' || (phase === 'remote_probe' && result?.mode === 'mihomo')) {
-    return {
-      label: t('tasks.phase.speed'),
-      color: '#f59e0b'
-    };
-  }
-
-  return {
-    label: t('tasks.phase.speed'),
-    color: '#f59e0b'
-  };
-};
-
 // ==============================|| TASK PROGRESS ITEM ||============================== //
 
 const TaskProgressItem = ({ task, currentTime, onStopTask, isStopping, onViewFilterReport }) => {
@@ -95,11 +66,7 @@ const TaskProgressItem = ({ task, currentTime, onStopTask, isStopping, onViewFil
   const { primaryText: primaryTextColor, secondaryText: secondaryTextColor, tertiaryText: tertiaryTextColor } = tokens;
 
   // Calculate progress percentage
-  const progress = useMemo(() => {
-    if (!task.total || task.total <= 0) return 0;
-    return Math.min(100, Math.max(0, Math.round((task.current / task.total) * 100)));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [task.current, task.total]);
+  const progress = getTaskProgressPercent(task.current, task.total);
 
   // Get task icon and colors based on type
   const taskConfig = useMemo(() => {

@@ -12,6 +12,15 @@ export function getNodes(params = {}) {
   });
 }
 
+// 获取单个节点完整详情（含完整 PurityDetail）
+export function getNodeDetail(id) {
+  return request({
+    url: '/v1/nodes/detail',
+    method: 'get',
+    params: { id }
+  });
+}
+
 export function getNodeSelector(params = {}) {
   return request({
     url: '/v1/nodes/selector',

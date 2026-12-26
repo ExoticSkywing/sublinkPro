@@ -44,6 +44,7 @@ type dbConnectionInfo struct {
 	BootstrapDialector gorm.Dialector
 	DBName             string
 	RedactedDSN        string
+	IsMemory           bool
 }
 
 // isDemoMode 判断是否为演示模式（避免循环导入）
@@ -71,7 +72,11 @@ func Init() error {
 		return err
 	}
 
-	configureConnectionPool(db, info.Dialect)
+	configureConnectionPool(db, info.Dialect, info.IsMemory)
+
+	if err := EnsurePerformanceIndexes(db); err != nil {
+		utils.Warn("初始化数据库性能索引失败: %v", err)
+	}
 
 	DB = db
 	Dialect = info.Dialect
@@ -126,6 +131,12 @@ func openDatabase(rawDSN string, gormConfig *gorm.Config) (*gorm.DB, *dbConnecti
 		return nil, nil, err
 	}
 
+	if info.Dialect == DialectSQLite {
+		if err := applySQLitePragmas(db, info.IsMemory); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	return db, info, nil
 }
 
@@ -165,18 +176,34 @@ func isSQLiteDSN(rawDSN string) bool {
 		strings.HasPrefix(rawDSN, "../")
 }
 
+type sqlitePragma struct {
+	name  string
+	value string
+}
+
+var defaultSQLitePragmas = []sqlitePragma{
+	{name: "journal_mode", value: "WAL"},
+	{name: "synchronous", value: "NORMAL"},
+	{name: "busy_timeout", value: "5000"},
+	{name: "cache_size", value: "-64000"},
+	{name: "foreign_keys", value: "ON"},
+}
+
+func isMemorySQLiteDSN(driverDSN string) bool {
+	base := driverDSN
+	if idx := strings.Index(base, "?"); idx >= 0 {
+		base = base[:idx]
+	}
+	return base == ":memory:" || strings.HasPrefix(base, "file::memory:") || strings.Contains(strings.ToLower(driverDSN), "mode=memory")
+}
+
 func buildSQLiteConnectionInfo(rawDSN string) (*dbConnectionInfo, error) {
 	driverDSN := strings.TrimSpace(rawDSN)
 	if strings.HasPrefix(strings.ToLower(driverDSN), "sqlite://") {
 		driverDSN = driverDSN[len("sqlite://"):]
 	}
-	driverDSN = mergeQueryParams(driverDSN, map[string]string{
-		"_busy_timeout": "5000",
-		"_journal_mode": "WAL",
-		"_synchronous":  "NORMAL",
-		"_cache_size":   "-64000",
-		"_foreign_keys": "ON",
-	})
+	isMem := isMemorySQLiteDSN(driverDSN)
+	driverDSN = mergeSQLitePragmas(driverDSN, defaultSQLitePragmas)
 
 	if err := ensureSQLiteDir(driverDSN); err != nil {
 		return nil, err
@@ -187,7 +214,113 @@ func buildSQLiteConnectionInfo(rawDSN string) (*dbConnectionInfo, error) {
 		Dialector:   sqlite.Open(driverDSN),
 		DBName:      baseSQLiteName(driverDSN),
 		RedactedDSN: driverDSN,
+		IsMemory:    isMem,
 	}, nil
+}
+
+func applySQLitePragmas(db *gorm.DB, isMemory bool) error {
+	pragmas := []string{
+		"PRAGMA synchronous=NORMAL",
+		"PRAGMA busy_timeout=5000",
+		"PRAGMA cache_size=-64000",
+		"PRAGMA foreign_keys=ON",
+	}
+	if !isMemory {
+		pragmas = append([]string{"PRAGMA journal_mode=WAL"}, pragmas...)
+	}
+	for _, stmt := range pragmas {
+		if err := db.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("执行 SQLite %s 失败: %w", stmt, err)
+		}
+	}
+	return nil
+}
+
+type performanceIndexSpec struct {
+	table     string
+	column    string
+	name      string
+	sqliteSQL string
+	mysqlSQL  string
+}
+
+var performanceIndexes = []performanceIndexSpec{
+	{
+		table:     "nodes",
+		column:    "source_id",
+		name:      "idx_nodes_source_id",
+		sqliteSQL: `CREATE INDEX IF NOT EXISTS idx_nodes_source_id ON nodes(source_id)`,
+		mysqlSQL:  "CREATE INDEX idx_nodes_source_id ON `nodes`(`source_id`)",
+	},
+	{
+		table:     "nodes",
+		column:    "group",
+		name:      "idx_nodes_group",
+		sqliteSQL: `CREATE INDEX IF NOT EXISTS idx_nodes_group ON nodes("group")`,
+		mysqlSQL:  "CREATE INDEX idx_nodes_group ON `nodes`(`group`(191))",
+	},
+	{
+		table:     "nodes",
+		column:    "landing_ip",
+		name:      "idx_nodes_landing_ip",
+		sqliteSQL: `CREATE INDEX IF NOT EXISTS idx_nodes_landing_ip ON nodes(landing_ip)`,
+		mysqlSQL:  "CREATE INDEX idx_nodes_landing_ip ON `nodes`(`landing_ip`(191))",
+	},
+	{
+		table:     "tasks",
+		column:    "created_at",
+		name:      "idx_tasks_created_at",
+		sqliteSQL: `CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC)`,
+		mysqlSQL:  "CREATE INDEX idx_tasks_created_at ON `tasks`(`created_at` DESC)",
+	},
+	{
+		table:     "sub_logs",
+		column:    "subcription_id",
+		name:      "idx_sub_logs_subcription_id",
+		sqliteSQL: `CREATE INDEX IF NOT EXISTS idx_sub_logs_subcription_id ON sub_logs(subcription_id)`,
+		mysqlSQL:  "CREATE INDEX idx_sub_logs_subcription_id ON `sub_logs`(`subcription_id`)",
+	},
+	{
+		table:     "sub_logs",
+		column:    "share_id",
+		name:      "idx_sub_logs_share_id",
+		sqliteSQL: `CREATE INDEX IF NOT EXISTS idx_sub_logs_share_id ON sub_logs(share_id)`,
+		mysqlSQL:  "CREATE INDEX idx_sub_logs_share_id ON `sub_logs`(`share_id`)",
+	},
+}
+
+// EnsurePerformanceIndexes idempotently creates missing high-frequency indexes
+// whenever the target tables and columns exist. Safe to call both during
+// database.Init() (existing DBs) and immediately after schema migrations (fresh DBs).
+func EnsurePerformanceIndexes(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	migrator := db.Migrator()
+	dialectName := ""
+	if db.Dialector != nil {
+		dialectName = db.Dialector.Name()
+	}
+
+	for _, spec := range performanceIndexes {
+		if !migrator.HasTable(spec.table) || !migrator.HasColumn(spec.table, spec.column) {
+			continue
+		}
+		switch dialectName {
+		case "mysql":
+			if migrator.HasIndex(spec.table, spec.name) {
+				continue
+			}
+			if err := db.Exec(spec.mysqlSQL).Error; err != nil {
+				utils.Warn("创建 MySQL 索引 %s 失败: %v", spec.name, err)
+			}
+		default:
+			if err := db.Exec(spec.sqliteSQL).Error; err != nil {
+				return fmt.Errorf("创建索引 %s 失败: %w", spec.name, err)
+			}
+		}
+	}
+	return nil
 }
 
 func baseSQLiteName(driverDSN string) string {
@@ -418,7 +551,9 @@ func quoteIdentifier(dialect, value string) string {
 	}
 }
 
-func mergeQueryParams(rawValue string, defaults map[string]string) string {
+// mergeSQLitePragmas appends missing glebarez/sqlite (modernc.org/sqlite) _pragma=name(value)
+// query parameters without duplicating pragmas already specified in the DSN.
+func mergeSQLitePragmas(rawValue string, defaults []sqlitePragma) string {
 	base := rawValue
 	rawQuery := ""
 	if idx := strings.Index(rawValue, "?"); idx >= 0 {
@@ -431,17 +566,35 @@ func mergeQueryParams(rawValue string, defaults map[string]string) string {
 		return rawValue
 	}
 
-	for key, value := range defaults {
-		if values.Get(key) == "" {
-			values.Set(key, value)
+	existingPragmas := make(map[string]struct{}, len(values["_pragma"]))
+	for _, p := range values["_pragma"] {
+		name := p
+		if i := strings.IndexAny(name, "(="); i >= 0 {
+			name = name[:i]
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name != "" {
+			existingPragmas[name] = struct{}{}
 		}
 	}
 
-	encoded := values.Encode()
-	if encoded == "" {
-		return base
+	var extra []string
+	for _, def := range defaults {
+		key := strings.ToLower(strings.TrimSpace(def.name))
+		if _, exists := existingPragmas[key]; exists {
+			continue
+		}
+		extra = append(extra, fmt.Sprintf("_pragma=%s(%s)", def.name, def.value))
+		existingPragmas[key] = struct{}{}
 	}
-	return base + "?" + encoded
+
+	if len(extra) == 0 {
+		return rawValue
+	}
+	if rawQuery == "" {
+		return base + "?" + strings.Join(extra, "&")
+	}
+	return base + "?" + rawQuery + "&" + strings.Join(extra, "&")
 }
 
 func redactURLDSN(rawDSN string) string {
@@ -480,7 +633,7 @@ func newGormConfig() *gorm.Config {
 	}
 }
 
-func configureConnectionPool(db *gorm.DB, dialect string) {
+func configureConnectionPool(db *gorm.DB, dialect string, isMemory bool) {
 	sqlDB, err := db.DB()
 	if err != nil {
 		utils.Error("获取底层数据库连接失败: %v", err)
@@ -489,10 +642,20 @@ func configureConnectionPool(db *gorm.DB, dialect string) {
 
 	switch dialect {
 	case DialectSQLite:
-		sqlDB.SetMaxIdleConns(10)
-		sqlDB.SetMaxOpenConns(100)
+		if isMemory {
+			sqlDB.SetMaxIdleConns(1)
+			sqlDB.SetMaxOpenConns(1)
+			sqlDB.SetConnMaxLifetime(0)
+			utils.Info("SQLite 内存数据库连接池配置完成: MaxIdle=1, MaxOpen=1")
+			return
+		}
+		// WAL 模式下允许多个并发读连接与单写连接协同工作；将 MaxOpen 限制在合理上限，
+		// 既保证并发读流畅，又避免大量并发写争抢触发 SQLITE_BUSY 及每连接 cache_size(-64000) 过度膨胀。
+		sqlDB.SetMaxIdleConns(4)
+		sqlDB.SetMaxOpenConns(8)
 		sqlDB.SetConnMaxLifetime(time.Hour)
-		utils.Info("SQLite 连接池配置完成: MaxIdle=10, MaxOpen=100, MaxLifetime=1h")
+		sqlDB.SetConnMaxIdleTime(15 * time.Minute)
+		utils.Info("SQLite 连接池配置完成: MaxIdle=4, MaxOpen=8, MaxLifetime=1h, MaxIdleTime=15m")
 	default:
 		sqlDB.SetMaxIdleConns(10)
 		sqlDB.SetMaxOpenConns(100)
@@ -504,7 +667,7 @@ func configureConnectionPool(db *gorm.DB, dialect string) {
 // initMemorySqlite 初始化内存数据库（演示模式专用）
 func initMemorySqlite() error {
 	// 使用 file::memory:?cache=shared 确保多个连接共享同一内存数据库
-	dsn := "file::memory:?cache=shared&_foreign_keys=ON"
+	dsn := "file::memory:?cache=shared&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(-64000)"
 
 	// 连接数据库
 	db, err := gorm.Open(sqlite.Open(dsn), newGormConfig())

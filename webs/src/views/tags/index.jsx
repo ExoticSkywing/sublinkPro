@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { startTransition, useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { alpha, useTheme } from '@mui/material/styles';
 import useMediaQuery from '@mui/material/useMediaQuery';
@@ -73,6 +73,7 @@ export default function TagManagement() {
   const isMobile = useMediaQuery(theme.breakpoints.down('md'));
 
   const [tabValue, setTabValue] = useState(0);
+  const [visitedTabs, setVisitedTabs] = useState(() => new Set([0]));
   const [tags, setTags] = useState([]);
   const [rules, setRules] = useState([]);
   const [existingGroups, setExistingGroups] = useState([]);
@@ -380,11 +381,23 @@ export default function TagManagement() {
     );
   };
 
+  const handleTabChange = (_event, newValue) => {
+    startTransition(() => {
+      setTabValue(newValue);
+      setVisitedTabs((prev) => {
+        if (prev.has(newValue)) return prev;
+        const next = new Set(prev);
+        next.add(newValue);
+        return next;
+      });
+    });
+  };
+
   return (
     <MainCard title={t('tags.title')}>
       <Box sx={{ borderBottom: 1, borderColor: 'divider', mb: 2 }}>
         <Stack direction="row" justifyContent="space-between" alignItems="center">
-          <Tabs value={tabValue} onChange={(e, v) => setTabValue(v)}>
+          <Tabs value={tabValue} onChange={handleTabChange}>
             <Tab icon={<LocalOfferIcon sx={{ mr: isMobile ? 0 : 1 }} />} iconPosition="start" label={isMobile ? '' : t('tags.tabs.tags')} />
             <Tab icon={<RuleIcon sx={{ mr: isMobile ? 0 : 1 }} />} iconPosition="start" label={isMobile ? '' : t('tags.tabs.rules')} />
           </Tabs>
@@ -397,8 +410,8 @@ export default function TagManagement() {
       </Box>
 
       {/* 标签列表 */}
-      {tabValue === 0 && (
-        <Box>
+      {visitedTabs.has(0) && (
+        <Box role="tabpanel" hidden={tabValue !== 0} sx={{ display: tabValue === 0 ? 'block' : 'none' }}>
           {/* 搜索和添加按钮 */}
           <Box sx={{ mb: 2, display: 'flex', gap: 2, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
             <TextField
@@ -513,8 +526,8 @@ export default function TagManagement() {
       )}
 
       {/* 自动规则 */}
-      {tabValue === 1 && (
-        <Box>
+      {visitedTabs.has(1) && (
+        <Box role="tabpanel" hidden={tabValue !== 1} sx={{ display: tabValue === 1 ? 'block' : 'none' }}>
           {/* 搜索、筛选和添加按钮 */}
           <Box sx={{ mb: 2 }}>
             <Stack

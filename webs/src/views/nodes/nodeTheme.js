@@ -1,12 +1,20 @@
 import { getReadableTextTokens, getSurfaceTokens } from 'themes/surfaceTokens';
 import { withAlpha } from 'utils/colorUtils';
 
+const nodeThemeTokensCache = new WeakMap();
+
 export function getNodeThemeTokens(theme, isDark) {
+  const modeKey = isDark ? 'dark' : 'light';
+  let cachedByMode = theme && typeof theme === 'object' ? nodeThemeTokensCache.get(theme) : null;
+  if (cachedByMode && cachedByMode[modeKey]) {
+    return cachedByMode[modeKey];
+  }
+
   const surfaceTokens = getSurfaceTokens(theme, isDark);
   const textTokens = getReadableTextTokens(theme, isDark);
   const { palette } = surfaceTokens;
 
-  return {
+  const tokens = {
     ...surfaceTokens,
     ...textTokens,
     palette,
@@ -32,6 +40,16 @@ export function getNodeThemeTokens(theme, isDark) {
     selectedBorder: withAlpha(palette.primary.main, isDark ? 0.34 : 0.18),
     insetHighlight: isDark ? `inset 0 1px 0 ${withAlpha(palette.common.white, 0.04)}` : 'none'
   };
+
+  if (theme && typeof theme === 'object') {
+    if (!cachedByMode) {
+      cachedByMode = {};
+      nodeThemeTokensCache.set(theme, cachedByMode);
+    }
+    cachedByMode[modeKey] = tokens;
+  }
+
+  return tokens;
 }
 
 export function getNodeDialogPaperSx(theme, tokens, accentColor = tokens.palette.primary.main) {

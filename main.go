@@ -17,6 +17,7 @@ import (
 	"sublink/cache"
 	"sublink/config"
 	"sublink/database"
+	"sublink/middlewares"
 	"sublink/models"
 	"sublink/node/protocol"
 	"sublink/routers"
@@ -124,16 +125,46 @@ func registerFrontendStaticRoutes(r *gin.Engine, staticRoot fs.FS, webBasePath s
 
 	// 静态资源始终挂载到根路径
 	// 因为 Vite 构建后的 index.html 中资源路径是绝对的（/assets/xxx）
-	assetsFiles, _ := fs.Sub(staticFiles, "assets")
-	r.StaticFS("/assets", http.FS(assetsFiles))
-	imagesFiles, _ := fs.Sub(staticFiles, "images")
-	r.StaticFS("/images", http.FS(imagesFiles))
+	if assetsFiles, err := fs.Sub(staticFiles, "assets"); err == nil {
+		mountStaticFSWithCacheControl(r, "/assets", assetsFiles, "public, max-age=31536000, immutable")
+	}
+	if imagesFiles, err := fs.Sub(staticFiles, "images"); err == nil {
+		mountStaticFSWithCacheControl(r, "/images", imagesFiles, "public, max-age=86400")
+	}
 
 	// 自定义 basePath 入口（带斜杠和不带斜杠）
 	if base != "" {
 		r.GET(base, serveIndexHTML)
 		r.GET(base+"/", serveIndexHTML)
 	}
+}
+
+// mountStaticFSWithCacheControl 挂载静态资源目录并为命中的静态文件设置 Cache-Control 响应头。
+// 文件不存在或访问目录时不设置长缓存头，直接返回 Stealth 404（保持 no-store）。
+func mountStaticFSWithCacheControl(r *gin.Engine, relativePath string, fsys fs.FS, cacheControl string) {
+	httpFS := http.FS(fsys)
+	fileServer := http.StripPrefix(relativePath, http.FileServer(httpFS))
+	handler := func(c *gin.Context) {
+		filePath := c.Param("filepath")
+		f, err := httpFS.Open(filePath)
+		if err != nil {
+			serveStealth404HTML(c)
+			return
+		}
+		info, statErr := f.Stat()
+		_ = f.Close()
+		if statErr != nil || info.IsDir() {
+			serveStealth404HTML(c)
+			return
+		}
+		if cacheControl != "" {
+			c.Header("Cache-Control", cacheControl)
+		}
+		fileServer.ServeHTTP(c.Writer, c.Request)
+	}
+	pattern := stdpath.Join(relativePath, "/*filepath")
+	r.GET(pattern, handler)
+	r.HEAD(pattern, handler)
 }
 
 // registerWebNoRoute 挂载 SPA 回退与静态文件兜底路由，非管理后台路径统一返回 Stealth 404。
@@ -500,6 +531,9 @@ func initDatabase(dsn, dbPath, logPath, logLevel, configFile string, port int) e
 	if err := models.RunMigrations(); err != nil {
 		return err
 	}
+	if err := database.EnsurePerformanceIndexes(database.DB); err != nil {
+		return fmt.Errorf("初始化数据库性能索引: %w", err)
+	}
 	if err := distribution.New(database.DB, "").Migrate(); err != nil {
 		return fmt.Errorf("初始化分发业务: %w", err)
 	}
@@ -601,7 +635,7 @@ func Run() {
 	r := gin.New()
 	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{Skip: func(c *gin.Context) bool {
 		return strings.HasPrefix(c.Request.URL.Path, "/d/")
-	}}), gin.Recovery())
+	}}), gin.Recovery(), middlewares.GzipMiddleware())
 	r.RemoteIPHeaders = []string{"X-Real-IP", "X-Forwarded-For"}
 	trustedProxies := cfg.TrustedProxies
 	if len(trustedProxies) == 0 {

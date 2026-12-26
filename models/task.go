@@ -3,10 +3,12 @@ package models
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sublink/cache"
 	"sublink/database"
 	"sublink/utils"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gorm.io/gorm"
@@ -57,7 +59,7 @@ type Task struct {
 	Result      string      `gorm:"type:text" json:"result"`     // JSON 格式的结果数据
 	StartedAt   *time.Time  `json:"startedAt"`
 	CompletedAt *time.Time  `json:"completedAt"`
-	CreatedAt   time.Time   `gorm:"autoCreateTime" json:"createdAt"`
+	CreatedAt   time.Time   `gorm:"autoCreateTime;index" json:"createdAt"`
 	UpdatedAt   time.Time   `gorm:"autoUpdateTime" json:"updatedAt"`
 }
 
@@ -71,6 +73,21 @@ type TaskFilter struct {
 // taskCache 全量缓存数据库任务及运行期间写入的任务，随数据库删除同步移除。
 var taskCache *cache.MapCache[string, Task]
 
+// taskCacheInitialized / taskCacheInitializedDB 记录已完成全量加载的任务缓存与对应 DB 实例，
+// 在当前 DB 一致时直接走内存查询避免 SQLite 临时 B-tree 排序；切换 DB 且未重新 InitTaskCache 时安全回退查库。
+var (
+	taskCacheInitialized   atomic.Pointer[cache.MapCache[string, Task]]
+	taskCacheInitializedDB atomic.Pointer[gorm.DB]
+)
+
+func isTaskCacheInitialized(currentCache *cache.MapCache[string, Task]) bool {
+	if currentCache == nil || taskCacheInitialized.Load() != currentCache {
+		return false
+	}
+	initDB := taskCacheInitializedDB.Load()
+	return initDB != nil && initDB == database.DB
+}
+
 // 串行化持久化与缓存修改，避免清理后并发更新将已删除任务重新写回缓存。
 var taskCacheMu sync.Mutex
 
@@ -78,6 +95,7 @@ func init() {
 	taskCache = cache.NewMapCache(func(t Task) string { return t.ID })
 	taskCache.AddIndex("status", func(t Task) string { return string(t.Status) })
 	taskCache.AddIndex("type", func(t Task) string { return string(t.Type) })
+	taskCache.AddIndex("trigger", func(t Task) string { return string(t.Trigger) })
 }
 
 // InitTaskCache 初始化任务缓存
@@ -91,6 +109,8 @@ func InitTaskCache() error {
 	}
 
 	taskCache.LoadAll(tasks)
+	taskCacheInitializedDB.Store(database.DB)
+	taskCacheInitialized.Store(taskCache)
 	utils.Info("任务缓存初始化完成，共加载 %d 个任务", taskCache.Count())
 
 	cache.Manager.Register("task", taskCache)
@@ -137,7 +157,19 @@ func (t *Task) Update() error {
 	if result.RowsAffected == 0 {
 		return nil
 	}
-	taskCache.Set(t.ID, *t)
+	if cached, ok := taskCache.Get(t.ID); ok {
+		cached.Status = t.Status
+		cached.Progress = t.Progress
+		cached.Total = t.Total
+		cached.CurrentItem = t.CurrentItem
+		cached.Message = t.Message
+		cached.Result = t.Result
+		cached.CompletedAt = t.CompletedAt
+		cached.UpdatedAt = t.UpdatedAt
+		taskCache.Set(t.ID, cached)
+	} else {
+		taskCache.Set(t.ID, *t)
+	}
 	return nil
 }
 
@@ -156,7 +188,19 @@ func (t *Task) SyncFinalStatus() error {
 	if result.RowsAffected == 0 {
 		return nil
 	}
-	taskCache.Set(t.ID, *t)
+	if cached, ok := taskCache.Get(t.ID); ok {
+		cached.Status = t.Status
+		cached.Progress = t.Progress
+		cached.Total = t.Total
+		cached.CurrentItem = t.CurrentItem
+		cached.Message = t.Message
+		cached.Result = t.Result
+		cached.CompletedAt = t.CompletedAt
+		cached.UpdatedAt = t.UpdatedAt
+		taskCache.Set(t.ID, cached)
+	} else {
+		taskCache.Set(t.ID, *t)
+	}
 	return nil
 }
 
@@ -176,7 +220,15 @@ func (t *Task) UpdateStatus(status TaskStatus, message string) error {
 	if result.RowsAffected == 0 {
 		return nil
 	}
-	taskCache.Set(t.ID, *t)
+	if cached, ok := taskCache.Get(t.ID); ok {
+		cached.Status = t.Status
+		cached.Message = t.Message
+		cached.CompletedAt = t.CompletedAt
+		cached.UpdatedAt = t.UpdatedAt
+		taskCache.Set(t.ID, cached)
+	} else {
+		taskCache.Set(t.ID, *t)
+	}
 	return nil
 }
 
@@ -189,7 +241,18 @@ func (t *Task) SetResult(result any) error {
 		return err
 	}
 	t.Result = string(resultJSON)
-	return database.DB.Model(t).Select("Result", "UpdatedAt").Updates(t).Error
+	res := database.DB.Model(t).Select("Result", "UpdatedAt").Updates(t)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected > 0 {
+		if cached, ok := taskCache.Get(t.ID); ok {
+			cached.Result = t.Result
+			cached.UpdatedAt = t.UpdatedAt
+			taskCache.Set(t.ID, cached)
+		}
+	}
+	return nil
 }
 
 // GetByID 根据ID获取任务
@@ -203,8 +266,63 @@ func (t *Task) GetByID(id string) error {
 	return database.DB.Where("id = ?", id).First(t).Error
 }
 
-// ListTasks 获取任务列表
+// ListTasks 获取任务列表（缓存已初始化时直接走内存索引过滤与排序，避免 SQLite 临时 B-tree 扫描）
 func ListTasks(filter TaskFilter, page, pageSize int) ([]Task, int64, error) {
+	currentCache := taskCache
+	if isTaskCacheInitialized(currentCache) {
+		var candidates []Task
+		switch {
+		case filter.Status != "" && currentCache.HasIndex("status"):
+			candidates = currentCache.GetByIndex("status", filter.Status)
+		case filter.Type != "" && currentCache.HasIndex("type"):
+			candidates = currentCache.GetByIndex("type", filter.Type)
+		case filter.Trigger != "" && currentCache.HasIndex("trigger"):
+			candidates = currentCache.GetByIndex("trigger", filter.Trigger)
+		default:
+			candidates = currentCache.GetAll()
+		}
+
+		matched := make([]Task, 0, len(candidates))
+		for _, task := range candidates {
+			if filter.Status != "" && string(task.Status) != filter.Status {
+				continue
+			}
+			if filter.Type != "" && string(task.Type) != filter.Type {
+				continue
+			}
+			if filter.Trigger != "" && string(task.Trigger) != filter.Trigger {
+				continue
+			}
+			matched = append(matched, task)
+		}
+
+		total := int64(len(matched))
+		if len(matched) > 1 {
+			sort.Slice(matched, func(i, j int) bool {
+				if !matched[i].CreatedAt.Equal(matched[j].CreatedAt) {
+					return matched[i].CreatedAt.After(matched[j].CreatedAt)
+				}
+				return matched[i].ID > matched[j].ID
+			})
+		}
+
+		if pageSize <= 0 {
+			return []Task{}, total, nil
+		}
+		if page < 1 {
+			page = 1
+		}
+		offset := (page - 1) * pageSize
+		if offset >= len(matched) {
+			return []Task{}, total, nil
+		}
+		end := offset + pageSize
+		if end > len(matched) {
+			end = len(matched)
+		}
+		return matched[offset:end], total, nil
+	}
+
 	var tasks []Task
 	var total int64
 
@@ -237,11 +355,15 @@ func ListTasks(filter TaskFilter, page, pageSize int) ([]Task, int64, error) {
 
 // GetRunningTasks 获取运行中的任务
 func GetRunningTasks() ([]Task, error) {
-	tasks := taskCache.GetByIndex("status", string(TaskStatusRunning))
+	currentCache := taskCache
+	tasks := currentCache.GetByIndex("status", string(TaskStatusRunning))
 	if len(tasks) > 0 {
 		return tasks, nil
 	}
-	// 缓存中没有，从数据库查询
+	if isTaskCacheInitialized(currentCache) {
+		return []Task{}, nil
+	}
+	// 缓存未初始化时，从数据库查询
 	var dbTasks []Task
 	if err := database.DB.Where("status = ?", TaskStatusRunning).Find(&dbTasks).Error; err != nil {
 		return nil, err
@@ -251,9 +373,13 @@ func GetRunningTasks() ([]Task, error) {
 
 // GetPendingTasks 获取等待中的任务
 func GetPendingTasks() ([]Task, error) {
-	tasks := taskCache.GetByIndex("status", string(TaskStatusPending))
+	currentCache := taskCache
+	tasks := currentCache.GetByIndex("status", string(TaskStatusPending))
 	if len(tasks) > 0 {
 		return tasks, nil
+	}
+	if isTaskCacheInitialized(currentCache) {
+		return []Task{}, nil
 	}
 	var dbTasks []Task
 	if err := database.DB.Where("status = ?", TaskStatusPending).Find(&dbTasks).Error; err != nil {
@@ -288,9 +414,20 @@ func CleanupOldTasks(before time.Time) (int64, error) {
 
 // GetTaskStats 获取任务统计
 func GetTaskStats() map[string]int64 {
-	stats := make(map[string]int64)
+	stats := make(map[string]int64, 5)
+	for _, status := range []TaskStatus{TaskStatusPending, TaskStatusRunning, TaskStatusCompleted, TaskStatusCancelled, TaskStatusError} {
+		stats[string(status)] = 0
+	}
 
-	// 从数据库获取统计
+	currentCache := taskCache
+	if isTaskCacheInitialized(currentCache) {
+		for _, task := range currentCache.GetAll() {
+			stats[string(task.Status)]++
+		}
+		return stats
+	}
+
+	// 缓存未初始化时从数据库获取统计
 	var results []struct {
 		Status TaskStatus
 		Count  int64
@@ -301,22 +438,25 @@ func GetTaskStats() map[string]int64 {
 		stats[string(r.Status)] = r.Count
 	}
 
-	// 确保所有状态都有值
-	for _, status := range []TaskStatus{TaskStatusPending, TaskStatusRunning, TaskStatusCompleted, TaskStatusCancelled, TaskStatusError} {
-		if _, ok := stats[string(status)]; !ok {
-			stats[string(status)] = 0
-		}
-	}
-
 	return stats
 }
 
 // MarkRunningTasksAsError 将所有运行中的任务标记为错误（用于服务重启时）
 func MarkRunningTasksAsError() error {
-	return database.DB.Model(&Task{}).
+	taskCacheMu.Lock()
+	defer taskCacheMu.Unlock()
+	if err := database.DB.Model(&Task{}).
 		Where("status = ?", TaskStatusRunning).
 		Updates(map[string]any{
 			"status":  TaskStatusError,
 			"message": "服务重启，任务被中断",
-		}).Error
+		}).Error; err != nil {
+		return err
+	}
+	for _, task := range taskCache.GetByIndex("status", string(TaskStatusRunning)) {
+		task.Status = TaskStatusError
+		task.Message = "服务重启，任务被中断"
+		taskCache.Set(task.ID, task)
+	}
+	return nil
 }

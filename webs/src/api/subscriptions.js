@@ -29,6 +29,15 @@ export function getSubscriptions(params = {}) {
   });
 }
 
+// 获取订阅访问日志（按需加载）
+export function getSubscriptionLogs(subId) {
+  return request({
+    url: '/v1/subcription/logs',
+    method: 'get',
+    params: { subId }
+  });
+}
+
 // 添加订阅
 export function addSubscription(data) {
   const formData = new FormData();

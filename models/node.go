@@ -16,6 +16,7 @@ import (
 	"sublink/database"
 	"sublink/node/protocol"
 	"sublink/utils"
+	"sync/atomic"
 	"time"
 
 	"gorm.io/gorm"
@@ -122,6 +123,21 @@ const (
 
 // nodeCache 使用新的泛型缓存，支持二级索引
 var nodeCache *cache.MapCache[int, Node]
+
+// nodeCacheInitialized / nodeCacheInitializedDB 记录已完成全量加载的缓存与对应 DB 实例，
+// 既可防止空来源（0节点机场）回退查库穿透，又能在测试切换 database.DB 且未重新 InitNodeCache 时安全回退查库。
+var (
+	nodeCacheInitialized   atomic.Pointer[cache.MapCache[int, Node]]
+	nodeCacheInitializedDB atomic.Pointer[gorm.DB]
+)
+
+func isNodeCacheInitialized(currentCache *cache.MapCache[int, Node]) bool {
+	if currentCache == nil || nodeCacheInitialized.Load() != currentCache {
+		return false
+	}
+	initDB := nodeCacheInitializedDB.Load()
+	return initDB != nil && initDB == database.DB
+}
 
 // ErrNodeNameExists 表示节点备注名称已被其他节点占用。
 var ErrNodeNameExists = errors.New("node name already exists")
@@ -304,20 +320,44 @@ func (node *Node) NormalizeNameModeDefaults() {
 
 type nodeJSON Node
 
-// nodeJSONResponse is shared by flat node responses with additional fields.
-// Embedding Node itself would promote MarshalJSON and omit those fields.
-type nodeJSONResponse struct {
+// NodeJSONResponse 是单节点 JSON 响应结构（不含自定义 MarshalJSON，供批量列表单趟编码并补充 EffectiveName）。
+// Embedding Node itself would promote MarshalJSON and omit extra fields.
+type NodeJSONResponse struct {
 	nodeJSON
 	EffectiveName string `json:"EffectiveName"`
 }
 
-func (node Node) jsonResponse() nodeJSONResponse {
+// nodeJSONResponse 保留包内兼容别名供 NodeWithSort/PreviewNode 复用。
+type nodeJSONResponse = NodeJSONResponse
+
+func (node Node) jsonResponse() NodeJSONResponse {
 	alias := nodeJSON(node)
 	alias.NameMode = NormalizeNodeNameMode(node.NameMode)
-	return nodeJSONResponse{
+	return NodeJSONResponse{
 		nodeJSON:      alias,
 		EffectiveName: node.EffectiveName(),
 	}
+}
+
+// ToNodeResponse 构造节点 JSON 响应副本（不会修改 nodeCache 中的结构体，且绕过逐元素 MarshalJSON 双重编码）。
+func (node Node) ToNodeResponse(includePurityDetail bool) NodeJSONResponse {
+	resp := node.jsonResponse()
+	if !includePurityDetail {
+		resp.PurityDetail = ""
+	}
+	return resp
+}
+
+// ToNodeResponses 批量构造节点 JSON 响应切片（不修改缓存，避免 encoding/json 逐元素 MarshalJSON + Compact 二次编码）。
+func ToNodeResponses(nodes []Node, includePurityDetail bool) []NodeJSONResponse {
+	if len(nodes) == 0 {
+		return []NodeJSONResponse{}
+	}
+	res := make([]NodeJSONResponse, len(nodes))
+	for i := range nodes {
+		res[i] = nodes[i].ToNodeResponse(includePurityDetail)
+	}
+	return res
 }
 
 // MarshalJSON 在所有节点 JSON 响应中补充 EffectiveName，同时保留原始 Name/LinkName。
@@ -427,6 +467,8 @@ func InitNodeCache() error {
 
 	// 使用批量加载方式初始化缓存
 	nodeCache.LoadAll(nodes)
+	nodeCacheInitializedDB.Store(database.DB)
+	nodeCacheInitialized.Store(nodeCache)
 	utils.Info("节点缓存初始化完成，共加载 %d 个节点", nodeCache.Count())
 
 	// 注册到缓存管理器
@@ -1206,6 +1248,128 @@ func PropagateLandingIPPurity(landingIP string, score int, tier string, detailJS
 	return len(matchedIDs), nil
 }
 
+// LandingIPPuritySummary 表示批量测速后某个唯一落地 IP 的融合纯净度摘要，用于兄弟节点批量联动更新。
+type LandingIPPuritySummary struct {
+	Score      int
+	Tier       string
+	DetailJSON string
+}
+
+// BatchPropagateLandingIPPurity 批量将多个落地 IP 的融合纯净度联动更新至库内同落地 IP 的外部兄弟节点（跳过 excludeNodeIDs）。
+// 仅执行单次查询（超过 500 个唯一 IP 时分块）定位外部兄弟节点；若无外部兄弟节点则 0 写事务立即返回；
+// 否则在单个事务内按落地 IP 分组更新、同步 nodeCache，并仅调用一次 cache.BumpSubscriptionRenderVersion()。
+func BatchPropagateLandingIPPurity(summaries map[string]LandingIPPuritySummary, excludeNodeIDs map[int]struct{}) (int, error) {
+	if len(summaries) == 0 || database.DB == nil {
+		return 0, nil
+	}
+
+	normalizedSummaries := make(map[string]LandingIPPuritySummary, len(summaries))
+	ips := make([]string, 0, len(summaries))
+	for rawIP, summary := range summaries {
+		ip := strings.TrimSpace(rawIP)
+		if ip == "" {
+			continue
+		}
+		normTier := NormalizePurityTier(summary.Tier)
+		if normTier == PurityTierUntested {
+			normTier = ""
+		}
+		if _, exists := normalizedSummaries[ip]; !exists {
+			ips = append(ips, ip)
+		}
+		normalizedSummaries[ip] = LandingIPPuritySummary{
+			Score:      summary.Score,
+			Tier:       normTier,
+			DetailJSON: summary.DetailJSON,
+		}
+	}
+	if len(ips) == 0 {
+		return 0, nil
+	}
+	sort.Strings(ips)
+
+	type siblingRow struct {
+		ID        int    `gorm:"column:id"`
+		LandingIP string `gorm:"column:landing_ip"`
+	}
+
+	const queryChunkSize = 500
+	siblingsByIP := make(map[string][]int)
+	totalSiblings := 0
+	for start := 0; start < len(ips); start += queryChunkSize {
+		end := start + queryChunkSize
+		if end > len(ips) {
+			end = len(ips)
+		}
+		var rows []siblingRow
+		if err := database.DB.Model(&Node{}).
+			Select("id, landing_ip").
+			Where("landing_ip IN ? AND quality_status = ?", ips[start:end], QualityStatusSuccess).
+			Find(&rows).Error; err != nil {
+			return 0, err
+		}
+		for _, row := range rows {
+			if _, excluded := excludeNodeIDs[row.ID]; excluded {
+				continue
+			}
+			ip := strings.TrimSpace(row.LandingIP)
+			if _, ok := normalizedSummaries[ip]; !ok {
+				continue
+			}
+			siblingsByIP[ip] = append(siblingsByIP[ip], row.ID)
+			totalSiblings++
+		}
+	}
+
+	if totalSiblings == 0 {
+		return 0, nil
+	}
+
+	checkedAtStr := FormatQualityCheckTime(time.Now())
+	orderedSiblingIPs := make([]string, 0, len(siblingsByIP))
+	for ip := range siblingsByIP {
+		orderedSiblingIPs = append(orderedSiblingIPs, ip)
+	}
+	sort.Strings(orderedSiblingIPs)
+
+	if err := database.WithRetry(3, 50*time.Millisecond, func() error {
+		return database.WithTransaction(func(tx *gorm.DB) error {
+			for _, ip := range orderedSiblingIPs {
+				summary := normalizedSummaries[ip]
+				updates := map[string]any{
+					"purity_score":     summary.Score,
+					"purity_tier":      summary.Tier,
+					"purity_detail":    summary.DetailJSON,
+					"quality_check_at": checkedAtStr,
+				}
+				for _, chunk := range database.ChunkIntSlice(siblingsByIP[ip], queryChunkSize) {
+					if err := tx.Model(&Node{}).Where("id IN ?", chunk).Updates(updates).Error; err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+	}); err != nil {
+		return 0, err
+	}
+
+	for _, ip := range orderedSiblingIPs {
+		summary := normalizedSummaries[ip]
+		for _, id := range siblingsByIP[ip] {
+			if cachedNode, ok := nodeCache.Get(id); ok {
+				cachedNode.PurityScore = summary.Score
+				cachedNode.PurityTier = summary.Tier
+				cachedNode.PurityDetail = summary.DetailJSON
+				cachedNode.QualityCheckAt = checkedAtStr
+				nodeCache.Set(id, cachedNode)
+			}
+		}
+	}
+	cache.BumpSubscriptionRenderVersion()
+	return totalSiblings, nil
+}
+
 // PropagateLandingIPPurityReport 将完整 v2 PurityReport 同步回写至所有共享同一 landing_ip 的节点（含 is_residential / is_broadcast / fraud_score 与缓存刷新）。
 func PropagateLandingIPPurityReport(landingIP string, report PurityReport, detailJSON string) (int, error) {
 	ip := strings.TrimSpace(landingIP)
@@ -1498,6 +1662,71 @@ func matchNodeSpeedStatus(n Node, speedStatus string) bool {
 	}
 }
 
+func collectByIndexFold(field, target string) []Node {
+	if !nodeCache.HasIndex(field) {
+		return nil
+	}
+	values := nodeCache.GetDistinctIndexValues(field)
+	var out []Node
+	for _, val := range values {
+		if strings.EqualFold(val, target) {
+			out = append(out, nodeCache.GetByIndex(field, val)...)
+		}
+	}
+	return out
+}
+
+// collectIndexedNodeCandidates 在存在可索引条件（source / group / country / protocol）时，
+// 优先利用 nodeCache 已注册的二级索引缩小候选节点集，避免全量扫描所有节点。
+func collectIndexedNodeCandidates(filter NodeFilter, countryMap map[string]bool) ([]Node, bool) {
+	if filter.Source != "" && nodeCache.HasIndex("source") {
+		if filter.Source == "手动添加" {
+			emptyNodes := nodeCache.GetByIndex("source", "")
+			manualNodes := nodeCache.GetByIndex("source", "manual")
+			candidates := make([]Node, 0, len(emptyNodes)+len(manualNodes))
+			candidates = append(candidates, emptyNodes...)
+			candidates = append(candidates, manualNodes...)
+			return candidates, true
+		}
+		return collectByIndexFold("source", filter.Source), true
+	}
+
+	if filter.Group != "" && nodeCache.HasIndex("group") {
+		if filter.Group == "未分组" {
+			return nodeCache.GetByIndex("group", ""), true
+		}
+		return collectByIndexFold("group", filter.Group), true
+	}
+
+	if len(countryMap) > 0 && len(countryMap) <= 5 && nodeCache.HasIndex("country") {
+		var candidates []Node
+		for c := range countryMap {
+			if c == "" {
+				continue
+			}
+			candidates = append(candidates, nodeCache.GetByIndex("country", c)...)
+		}
+		return candidates, true
+	}
+
+	if filter.Protocol != "" && nodeCache.HasIndex("protocol") {
+		return collectByIndexFold("protocol", filter.Protocol), true
+	}
+
+	if len(countryMap) > 5 && nodeCache.HasIndex("country") {
+		var candidates []Node
+		for c := range countryMap {
+			if c == "" {
+				continue
+			}
+			candidates = append(candidates, nodeCache.GetByIndex("country", c)...)
+		}
+		return candidates, true
+	}
+
+	return nil, false
+}
+
 // ListWithFilters 根据过滤条件获取节点列表
 func (node *Node) ListWithFilters(filter NodeFilter) ([]Node, error) {
 	// 预处理搜索关键词
@@ -1543,8 +1772,7 @@ func (node *Node) ListWithFilters(filter NodeFilter) ([]Node, error) {
 	purityFilterItems = append(purityFilterItems, filter.PurityTiers...)
 	purityTierSet := BuildPurityTierSet(purityFilterItems)
 
-	// 使用缓存的 Filter 方法
-	nodes := nodeCache.Filter(func(n Node) bool {
+	matchNode := func(n Node) bool {
 		if excludeMap[n.ID] {
 			return false
 		}
@@ -1701,7 +1929,20 @@ func (node *Node) ListWithFilters(filter NodeFilter) ([]Node, error) {
 		}
 
 		return true
-	})
+	}
+
+	// 优先利用已注册的二级索引（source / group / country / protocol）缩小候选集，避免全量扫描所有节点
+	var nodes []Node
+	if candidates, indexed := collectIndexedNodeCandidates(filter, countryMap); indexed {
+		nodes = make([]Node, 0, len(candidates))
+		for _, n := range candidates {
+			if matchNode(n) {
+				nodes = append(nodes, n)
+			}
+		}
+	} else {
+		nodes = nodeCache.Filter(matchNode)
+	}
 
 	// 排序
 	if filter.SortBy != "" {
@@ -2255,15 +2496,24 @@ func GetBestProxyNode() (*Node, error) {
 
 // ListBySourceID 根据订阅ID查询节点列表
 func ListBySourceID(sourceID int) ([]Node, error) {
+	currentCache := nodeCache
 	// 使用二级索引查询
-	nodes := nodeCache.GetByIndex("sourceID", strconv.Itoa(sourceID))
+	nodes := currentCache.GetByIndex("sourceID", strconv.Itoa(sourceID))
 
 	// 如果缓存中有数据，直接返回
 	if len(nodes) > 0 {
 		return nodes, nil
 	}
 
-	// 缓存中没有数据，从数据库查询
+	// 缓存已基于当前 DB 全量初始化时，0 节点机场直接返回空列表，避免穿透回退 SQLite 全表扫描
+	if isNodeCacheInitialized(currentCache) {
+		return []Node{}, nil
+	}
+
+	// 缓存未初始化时，回退从数据库查询
+	if database.DB == nil {
+		return []Node{}, nil
+	}
 	if err := database.DB.Where("source_id = ?", sourceID).Find(&nodes).Error; err != nil {
 		return nil, err
 	}

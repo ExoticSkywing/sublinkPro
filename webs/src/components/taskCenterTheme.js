@@ -25,6 +25,50 @@ export const getTaskTypeMeta = (type, t) => withTranslatedLabel(TASK_TYPE_META[t
 
 export const getTaskTriggerMeta = (trigger, t) => withTranslatedLabel(TASK_TRIGGER_META[trigger] || TASK_TRIGGER_META.manual, t);
 
+export const getTaskProgressPercent = (current, total) => {
+  if (!Number.isFinite(total) || total <= 0) return 0;
+  const safeCurrent = Number.isFinite(current) ? current : 0;
+  return Math.min(100, Math.max(0, Math.round((safeCurrent / total) * 100)));
+};
+
+export const getSpeedTestPhaseMeta = (result, t) => {
+  const phase = result?.phase;
+  if (!phase) return null;
+
+  if (phase === 'purity_enrich') {
+    return {
+      label: t('tasks.phase.purity'),
+      color: '#10b981'
+    };
+  }
+
+  if (phase === 'remote_probe_retry') {
+    return {
+      label: t('tasks.phase.retry'),
+      color: '#8b5cf6'
+    };
+  }
+
+  if (phase === 'latency' || (phase === 'remote_probe' && result?.mode !== 'mihomo')) {
+    return {
+      label: t('tasks.phase.latency'),
+      color: '#06b6d4'
+    };
+  }
+
+  if (phase === 'speed' || (phase === 'remote_probe' && result?.mode === 'mihomo')) {
+    return {
+      label: t('tasks.phase.speed'),
+      color: '#f59e0b'
+    };
+  }
+
+  return {
+    label: t('tasks.phase.speed'),
+    color: '#f59e0b'
+  };
+};
+
 export const getTaskStatusMeta = (theme, status, t, isDark = false) => {
   const warningTextColor = isDark ? theme.palette.warning.light : theme.palette.warning.contrastText;
   const statusMap = {

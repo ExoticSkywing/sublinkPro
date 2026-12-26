@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import PropTypes from 'prop-types';
 import { useTranslation } from 'react-i18next';
 
@@ -35,7 +36,7 @@ import { getNodePanelSx, getNodeTagChipSx, getNodeThemeTokens } from '../nodeThe
  * 移动端节点卡片组件（精简版）
  * 只显示核心信息，点击卡片打开详情面板
  */
-export default function NodeCard({
+const NodeCard = memo(function NodeCard({
   node,
   isSelected,
   tagColorMap,
@@ -50,7 +51,7 @@ export default function NodeCard({
   const { t } = useTranslation();
   const theme = useTheme();
   const { isDark } = useResolvedColorScheme();
-  const tokens = getNodeThemeTokens(theme, isDark);
+  const tokens = useMemo(() => getNodeThemeTokens(theme, isDark), [theme, isDark]);
   const countryDisplay = getCountryDisplay(node.LinkCountry, { unknownLabel: t('common.unknown') });
   const unlockDisplay = getNodeUnlockSummaryDisplay(node, { limit: 2 });
   const effectiveName = node.EffectiveName || node.Name || node.LinkName;
@@ -120,7 +121,7 @@ export default function NodeCard({
         </Box>
 
         <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ mb: 1 }}>
-          <NodeProtocolChip link={node.Link} protocolMeta={protocolMeta} maxWidth={104} />
+          <NodeProtocolChip link={node.Link} protocolMeta={protocolMeta} maxWidth={104} themeTokens={tokens} isDark={isDark} t={t} />
           {node.Group && (
             <Tooltip title={t('nodes.mobile.groupTooltip', { group: node.Group })}>
               <Chip
@@ -236,7 +237,7 @@ export default function NodeCard({
 
             return (
               <>
-                <PurityTierChip node={node} hideUntested />
+                <PurityTierChip node={node} hideUntested isDark={isDark} t={t} />
                 <IpAttributeChip
                   kind={ipTypeDisplay.kind}
                   label={ipTypeDisplay.label}
@@ -354,7 +355,7 @@ export default function NodeCard({
       </Box>
     </MainCard>
   );
-}
+});
 
 NodeCard.propTypes = {
   node: PropTypes.shape({
@@ -394,3 +395,5 @@ NodeCard.propTypes = {
   onQuickExcludeTag: PropTypes.func,
   onViewDetails: PropTypes.func.isRequired
 };
+
+export default NodeCard;

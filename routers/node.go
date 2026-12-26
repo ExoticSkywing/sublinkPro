@@ -20,6 +20,7 @@ func Nodes(r *gin.Engine) {
 		NodesGroup.POST("/batch-update-country", api.NodeBatchUpdateCountry)
 		NodesGroup.POST("/batch-fill-country", api.NodeBatchFillCountry)
 		NodesGroup.GET("/get", api.NodeGet)
+		NodesGroup.GET("/detail", api.NodeGetDetail)
 		NodesGroup.GET("/selector", api.NodeSelector)
 		NodesGroup.GET("/selector/by-ids", api.NodeSelectorByIDs)
 		NodesGroup.GET("/ids", api.NodeGetIDs)

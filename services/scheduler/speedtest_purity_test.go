@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sublink/constants"
 	"sublink/database"
 	"sublink/internal/testutil"
 	"sublink/models"
@@ -128,7 +130,7 @@ func TestSchedulerBatchEnrichAndSiblingPropagation(t *testing.T) {
 	if err := models.BatchUpdateSpeedResults(results); err != nil {
 		t.Fatalf("BatchUpdateSpeedResults: %v", err)
 	}
-	propagateEnrichedLandingIPs(enriched)
+	propagateEnrichedLandingIPs(enriched, results)
 
 	if l2Hits.Load() != 2 {
 		t.Fatalf("expected 2 L2 calls (ipquery+proxycheck), got %d", l2Hits.Load())
@@ -205,4 +207,142 @@ func TestApplyNodeQualityResultPreservesHistoricalQualityOnTransientFailure(t *t
 			t.Fatalf("disconnected untested/failed node should reset quality: %+v", n)
 		}
 	})
+}
+
+func TestEnrichSpeedTestResultsPurityProgressExpansionAndRestoration(t *testing.T) {
+	oldDB := database.DB
+	oldDialect := database.Dialect
+	oldInitialized := database.IsInitialized
+
+	db, err := gorm.Open(sqlite.Open(testutil.UniqueMemoryDSN(t, "scheduler_purity_progress_test")), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	if err := db.AutoMigrate(&models.Node{}, &models.LandingIPPurityCache{}, &models.SystemSetting{}); err != nil {
+		t.Fatalf("migrate test db: %v", err)
+	}
+	database.DB = db
+	database.Dialect = database.DialectSQLite
+	database.IsInitialized = false
+	if err := models.InitNodeCache(); err != nil {
+		t.Fatalf("init node cache: %v", err)
+	}
+	t.Cleanup(func() {
+		database.DB = oldDB
+		database.Dialect = oldDialect
+		database.IsInitialized = oldInitialized
+		testutil.CloseDB(t, db)
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v2/") {
+			ip := strings.TrimPrefix(r.URL.Path, "/v2/")
+			_, _ = fmt.Fprintf(w, `{"status":"ok","%s":{"proxy":"no","type":"Residential","risk":6,"provider":"ISP"}}`, ip)
+			return
+		}
+		ip := strings.TrimPrefix(r.URL.Path, "/")
+		_, _ = fmt.Fprintf(w, `{"ip":"%s","isp":{"asn":"AS1","org":"ISP","isp":"ISP"},"risk":{"risk_score":8,"is_datacenter":false}}`, ip)
+	}))
+	defer srv.Close()
+
+	t.Cleanup(purity.SetDefaultClientForTest(purity.NewClient(purity.ClientConfig{
+		IPQueryBaseURL:    srv.URL,
+		ProxyCheckBaseURL: srv.URL,
+	})))
+
+	nodes := []models.Node{
+		{ID: 1, Name: "n1", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@10.1.1.1:8388#n1"},
+		{ID: 2, Name: "n2", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@10.1.1.2:8388#n2"},
+		{ID: 3, Name: "n3", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@10.1.1.3:8388#n3"},
+		{ID: 4, Name: "n4", Link: "ss://YWVzLTEyOC1nY206cGFzcw==@10.1.1.4:8388#n4"},
+	}
+	results := []models.SpeedTestResult{
+		{NodeID: 1, DelayStatus: constants.StatusSuccess, LandingIP: "203.0.113.201", QualityStatus: models.QualityStatusSuccess, FraudScore: 5, IsResidential: true},
+		{NodeID: 2, DelayStatus: constants.StatusSuccess, LandingIP: "203.0.113.202", QualityStatus: models.QualityStatusSuccess, FraudScore: 6, IsResidential: true},
+		{NodeID: 3, DelayStatus: constants.StatusSuccess, LandingIP: "203.0.113.203", QualityStatus: models.QualityStatusSuccess, FraudScore: 7, IsResidential: true},
+		{NodeID: 4, DelayStatus: constants.StatusSuccess, LandingIP: "203.0.113.201", QualityStatus: models.QualityStatusSuccess, FraudScore: 5, IsResidential: true},
+	}
+
+	// 1. 3 个未命中缓存的唯一 IP：应扩展 Total (10 -> 13)，逐个上报 purity_enrich 进度 (0/3..3/3)，随后先夹回进度再恢复 Total (13 -> 10)
+	tm := &fakeTaskManager{currentProgress: 10}
+	enriched := enrichSpeedTestResultsPurityWithProgress(
+		context.Background(), nodes, results, true, true, false,
+		tm, "task-purity-1", 10, "tcp",
+	)
+	if len(enriched) != 3 {
+		t.Fatalf("expected 3 unique enriched IPs, got %d", len(enriched))
+	}
+	if len(tm.totalOverflowErrors) > 0 {
+		t.Fatalf("progress overflowed total during purity_enrich: %v", tm.totalOverflowErrors)
+	}
+	if !slices.Equal(tm.totalUpdates, []int{13, 10}) {
+		t.Fatalf("totalUpdates = %v, want [13 10]", tm.totalUpdates)
+	}
+	if len(tm.totalUpdateDetails) != 2 || tm.totalUpdateDetails[1].currentProgress != 10 || tm.totalUpdateDetails[1].total != 10 {
+		t.Fatalf("expected progress clamped to 10 BEFORE restoring total=10, got %+v", tm.totalUpdateDetails)
+	}
+	if len(tm.progressEvents) != 5 {
+		t.Fatalf("expected 5 purity_enrich progress events (0/3..3/3 + completion clamp), got %d: %+v", len(tm.progressEvents), tm.progressEvents)
+	}
+	wantProgress := []int{10, 11, 12, 13, 10}
+	wantCurrent := []int{0, 1, 2, 3, 3}
+	for i, ev := range tm.progressEvents {
+		if ev.progress != wantProgress[i] {
+			t.Fatalf("event[%d] progress = %d, want %d", i, ev.progress, wantProgress[i])
+		}
+		if phase, _ := ev.result["phase"].(string); phase != "purity_enrich" {
+			t.Fatalf("event[%d] phase = %q, want purity_enrich", i, phase)
+		}
+		if mode, _ := ev.result["mode"].(string); mode != "tcp" {
+			t.Fatalf("event[%d] mode = %q, want tcp", i, mode)
+		}
+		if pc, _ := ev.result["purityCurrent"].(int); pc != wantCurrent[i] {
+			t.Fatalf("event[%d] purityCurrent = %#v, want %d", i, ev.result["purityCurrent"], wantCurrent[i])
+		}
+		if pt, _ := ev.result["purityTotal"].(int); pt != 3 {
+			t.Fatalf("event[%d] purityTotal = %#v, want 3", i, ev.result["purityTotal"])
+		}
+	}
+	if tm.progressEvents[4].currentItem != "纯净度评估完成 (3/3)" {
+		t.Fatalf("final clamp currentItem = %q, want %q", tm.progressEvents[4].currentItem, "纯净度评估完成 (3/3)")
+	}
+
+	// 2. 二次全命中 7 天缓存（0 个未命中 IP）：绝不触发任何 UpdateTotal 或 purity_enrich 事件，零闪烁
+	tmCached := &fakeTaskManager{currentProgress: 10}
+	resultsCached := []models.SpeedTestResult{
+		{NodeID: 1, DelayStatus: constants.StatusSuccess, LandingIP: "203.0.113.201", QualityStatus: models.QualityStatusSuccess, FraudScore: 5, IsResidential: true},
+	}
+	_ = enrichSpeedTestResultsPurityWithProgress(
+		context.Background(), nodes, resultsCached, true, true, false,
+		tmCached, "task-purity-2", 10, "tcp",
+	)
+	if len(tmCached.totalUpdates) != 0 || len(tmCached.progressEvents) != 0 {
+		t.Fatalf("all-cached batch should emit 0 total/progress updates, got totals=%v events=%d", tmCached.totalUpdates, len(tmCached.progressEvents))
+	}
+
+	// 3. 本地 mihomo 两阶段模式（baseTotal = 2*totalNodes = 20, ForceRefresh=true 穿透缓存）：扩展 20 -> 23 再恢复 20 且零溢出
+	tmMihomo := &fakeTaskManager{currentProgress: 20}
+	_ = enrichSpeedTestResultsPurityWithProgress(
+		context.Background(), nodes, results, true, true, true,
+		tmMihomo, "task-purity-3", 20, "mihomo",
+	)
+	if len(tmMihomo.totalOverflowErrors) > 0 {
+		t.Fatalf("local mihomo purity_enrich overflowed total: %v", tmMihomo.totalOverflowErrors)
+	}
+	if !slices.Equal(tmMihomo.totalUpdates, []int{23, 20}) {
+		t.Fatalf("local mihomo totalUpdates = %v, want [23 20]", tmMihomo.totalUpdates)
+	}
+
+	// 4. 取消场景：已取消的 context 绝不触发扩展或溢出，且不向已取消任务追加脏进度
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	tmCancelled := &fakeTaskManager{currentProgress: 10}
+	_ = enrichSpeedTestResultsPurityWithProgress(
+		cancelledCtx, nodes, results, true, true, true,
+		tmCancelled, "task-purity-4", 10, "tcp",
+	)
+	if len(tmCancelled.totalOverflowErrors) > 0 || len(tmCancelled.totalUpdates) != 0 || len(tmCancelled.progressEvents) != 0 {
+		t.Fatalf("cancelled context should emit 0 updates and 0 overflows, got totals=%v events=%d overflows=%v",
+			tmCancelled.totalUpdates, len(tmCancelled.progressEvents), tmCancelled.totalOverflowErrors)
+	}
 }

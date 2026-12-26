@@ -27,6 +27,7 @@ import MainCard from 'ui-component/cards/MainCard';
 import Pagination from 'components/Pagination';
 import {
   getSubscriptions,
+  getSubscriptionLogs,
   addSubscription,
   updateSubscription,
   deleteSubscription,
@@ -175,8 +176,13 @@ export default function SubscriptionList() {
 
   // 访问记录对话框
   const [logsDialogOpen, setLogsDialogOpen] = useState(false);
+  const [logsLoading, setLogsLoading] = useState(false);
   const [currentLogs, setCurrentLogs] = useState([]);
   const [logsDialogSubId, setLogsDialogSubId] = useState(0);
+  const [logsDialogTitle, setLogsDialogTitle] = useState('');
+  const logsRequestRef = useRef(0);
+  const metadataLoadedRef = useRef(false);
+  const metadataPromiseRef = useRef(null);
 
   // 诱饵分流规则对话框
   const [decoyDialogOpen, setDecoyDialogOpen] = useState(false);
@@ -365,43 +371,45 @@ export default function SubscriptionList() {
     });
   }, []);
 
-  // 获取订阅列表（分页）
-  const fetchSubscriptions = async (currentPage, currentPageSize) => {
-    setLoading(true);
-    try {
-      const response = await getSubscriptions({ page: currentPage + 1, pageSize: currentPageSize });
-      // 处理分页响应
-      if (response.data && response.data.items !== undefined) {
-        setSubscriptions(response.data.items || []);
-        setTotalItems(response.data.total || 0);
-      } else {
-        // 向后兼容：老格式直接返回数组
-        setSubscriptions(response.data || []);
-        setTotalItems((response.data || []).length);
-      }
-    } catch (error) {
-      console.error(error);
-      showMessage(error.message || t('subscriptions.page.messages.loadFailed'), 'error');
-    } finally {
-      setLoading(false);
-    }
-  };
+  const showMessage = useCallback((message, severity = 'success') => {
+    setSnackbar({ open: true, message, severity });
+  }, []);
 
-  // 获取其他数据（分层加载）
-  const fetchOtherData = useCallback(async () => {
-    try {
-      const [
-        templatesRes,
-        scriptsRes,
-        countriesRes,
-        groupsRes,
-        airportsRes,
-        sourcesRes,
-        tagsRes,
-        protocolMetaRes,
-        nodeCheckMetaRes,
-        groupStatsRes
-      ] = await Promise.all([
+  // 获取订阅列表（分页）
+  const fetchSubscriptions = useCallback(
+    async (currentPage, currentPageSize) => {
+      setLoading(true);
+      try {
+        const response = await getSubscriptions({ page: currentPage + 1, pageSize: currentPageSize });
+        // 处理分页响应
+        if (response.data && response.data.items !== undefined) {
+          setSubscriptions(response.data.items || []);
+          setTotalItems(response.data.total || 0);
+        } else {
+          // 向后兼容：老格式直接返回数组
+          setSubscriptions(response.data || []);
+          setTotalItems((response.data || []).length);
+        }
+      } catch (error) {
+        console.error(error);
+        showMessage(error.message || t('subscriptions.page.messages.loadFailed'), 'error');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [showMessage, t]
+  );
+
+  // 获取其他表单/预览元数据（按需加载并缓存，避免列表刷新重复请求）
+  const ensureMetadataLoaded = useCallback(async () => {
+    if (metadataLoadedRef.current) return;
+    if (metadataPromiseRef.current) {
+      await metadataPromiseRef.current;
+      return;
+    }
+
+    const promise = (async () => {
+      const results = await Promise.allSettled([
         getTemplates(),
         getScripts(),
         getNodeCountries(),
@@ -413,36 +421,68 @@ export default function SubscriptionList() {
         getNodeCheckMeta(),
         getNodeGroupStats()
       ]);
-      setTemplates(templatesRes.data || []);
-      setScripts(scriptsRes.data || []);
-      setCountryOptions(countriesRes.data || []);
-      setGroupOptions((groupsRes.data || []).sort());
-      setAirportOptions(normalizeAirportList(airportsRes.data));
-      setSourceOptions((sourcesRes.data || []).sort());
-      setTagOptions(tagsRes.data || []);
-      setProtocolOptions(getRegisteredProtocolNames(protocolMetaRes.data || []));
-      setUnlockMeta(nodeCheckMetaRes.data || {});
-      const counts = groupStatsRes.data || {};
-      setGroupNodeCounts(counts);
-      setAllNodeTotal(Object.values(counts).reduce((sum, value) => sum + Number(value || 0), 0));
-    } catch (error) {
-      console.error(error);
+
+      const [
+        templatesRes,
+        scriptsRes,
+        countriesRes,
+        groupsRes,
+        airportsRes,
+        sourcesRes,
+        tagsRes,
+        protocolMetaRes,
+        nodeCheckMetaRes,
+        groupStatsRes
+      ] = results;
+
+      if (templatesRes.status === 'fulfilled') setTemplates(templatesRes.value.data || []);
+      if (scriptsRes.status === 'fulfilled') setScripts(scriptsRes.value.data || []);
+      if (countriesRes.status === 'fulfilled') setCountryOptions(countriesRes.value.data || []);
+      if (groupsRes.status === 'fulfilled') setGroupOptions((groupsRes.value.data || []).sort());
+      if (airportsRes.status === 'fulfilled') setAirportOptions(normalizeAirportList(airportsRes.value.data));
+      if (sourcesRes.status === 'fulfilled') setSourceOptions((sourcesRes.value.data || []).sort());
+      if (tagsRes.status === 'fulfilled') setTagOptions(tagsRes.value.data || []);
+      if (protocolMetaRes.status === 'fulfilled') setProtocolOptions(getRegisteredProtocolNames(protocolMetaRes.value.data || []));
+      if (nodeCheckMetaRes.status === 'fulfilled') setUnlockMeta(nodeCheckMetaRes.value.data || {});
+      if (groupStatsRes.status === 'fulfilled') {
+        const counts = groupStatsRes.value.data || {};
+        setGroupNodeCounts(counts);
+        setAllNodeTotal(Object.values(counts).reduce((sum, value) => sum + Number(value || 0), 0));
+      }
+
+      if (results.every((item) => item.status === 'fulfilled')) {
+        metadataLoadedRef.current = true;
+      } else {
+        results.forEach((item) => {
+          if (item.status === 'rejected') {
+            console.error(item.reason);
+          }
+        });
+      }
+    })();
+
+    metadataPromiseRef.current = promise;
+    try {
+      await promise;
+    } finally {
+      metadataPromiseRef.current = null;
     }
   }, [normalizeAirportList]);
 
-  // 初始加载
+  // 初始加载仅拉取订阅列表，表单/预览元数据按需加载
   useEffect(() => {
     fetchSubscriptions(0, rowsPerPage);
-    fetchOtherData();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (dialogOpen && protocolOptions.length > 0 && formData.protocolOptions.length === 0) {
+      setFormData((prev) => (prev.protocolOptions.length === 0 ? { ...prev, protocolOptions } : prev));
+    }
+  }, [dialogOpen, formData.protocolOptions.length, protocolOptions]);
 
   useEffect(() => {
     refreshNodeSelector();
   }, [refreshNodeSelector, nodeGroupFilter, nodeSourceFilter, nodeSearchQuery, nodeCountryFilter, formData.selectedNodes]);
-
-  const showMessage = useCallback((message, severity = 'success') => {
-    setSnackbar({ open: true, message, severity });
-  }, []);
 
   useEffect(() => {
     const query = subscriptionSearch.trim();
@@ -592,7 +632,7 @@ export default function SubscriptionList() {
     setAvailableNodesTotal(0);
     setSelectedNodeMap({});
     setDialogOpen(true);
-    refreshNodeSelector();
+    void ensureMetadataLoaded();
   };
 
   const handleEdit = (sub) => {
@@ -674,7 +714,7 @@ export default function SubscriptionList() {
     setNodeCountryFilter([]);
     syncSelectedNodeMapFromList(sub.Nodes || []);
     setDialogOpen(true);
-    refreshNodeSelector();
+    void ensureMetadataLoaded();
   };
 
   const handleDelete = async (sub) => {
@@ -915,7 +955,7 @@ export default function SubscriptionList() {
         DeduplicationRule: formData.deduplicationRule || ''
       };
 
-      const response = await previewSubscriptionNodes(previewRequest);
+      const [, response] = await Promise.all([ensureMetadataLoaded(), previewSubscriptionNodes(previewRequest)]);
       // 成功（code === 200 时返回，否则被拦截器 reject）
       setPreviewData(response.data);
       setPreviewOpen(true);
@@ -936,7 +976,7 @@ export default function SubscriptionList() {
         SubscriptionID: sub.ID // 使用订阅ID，后端会调用 GetSub 获取完整节点列表
       };
 
-      const response = await previewSubscriptionNodes(previewRequest);
+      const [, response] = await Promise.all([ensureMetadataLoaded(), previewSubscriptionNodes(previewRequest)]);
       // 成功（code === 200 时返回，否则被拦截器 reject）
       setPreviewData(response.data);
       setPreviewOpen(true);
@@ -975,18 +1015,51 @@ export default function SubscriptionList() {
     setQrDialogOpen(true);
   };
 
-  // === 访问记录 ===
-  const activeDialogLogs = useMemo(() => {
-    if (!logsDialogSubId) return currentLogs;
-    const matched = subscriptions.find((item) => item.ID === logsDialogSubId);
-    return matched?.SubLogs || currentLogs;
-  }, [currentLogs, logsDialogSubId, subscriptions]);
+  // === 访问记录（按需加载） ===
+  const fetchSubscriptionLogsById = useCallback(
+    async (subId, fallbackLogs = []) => {
+      if (!subId) {
+        setCurrentLogs(fallbackLogs);
+        return;
+      }
+      const requestId = logsRequestRef.current + 1;
+      logsRequestRef.current = requestId;
+      setLogsLoading(true);
+      try {
+        const response = await getSubscriptionLogs(subId);
+        if (logsRequestRef.current !== requestId) return;
+        const logs = Array.isArray(response.data) ? response.data : response.data?.items || [];
+        setCurrentLogs(logs);
+      } catch (error) {
+        console.error('Failed to load subscription logs:', error);
+        if (logsRequestRef.current !== requestId) return;
+        if (Array.isArray(fallbackLogs) && fallbackLogs.length > 0) {
+          setCurrentLogs(fallbackLogs);
+        } else {
+          setCurrentLogs([]);
+          showMessage(error.message || t('subscriptions.page.messages.loadFailed'), 'error');
+        }
+      } finally {
+        if (logsRequestRef.current === requestId) {
+          setLogsLoading(false);
+        }
+      }
+    },
+    [showMessage, t]
+  );
 
-  const handleLogs = (sub) => {
-    setCurrentLogs(sub.SubLogs || []);
-    setLogsDialogSubId(sub.ID || 0);
-    setLogsDialogOpen(true);
-  };
+  const handleLogs = useCallback(
+    (sub) => {
+      const subId = sub?.ID || 0;
+      const legacyLogs = Array.isArray(sub?.SubLogs) ? sub.SubLogs : [];
+      setLogsDialogSubId(subId);
+      setLogsDialogTitle(sub?.Name ? `${t('subscriptions.accessLogs.title')} - ${sub.Name}` : '');
+      setCurrentLogs(legacyLogs);
+      setLogsDialogOpen(true);
+      void fetchSubscriptionLogsById(subId, legacyLogs);
+    },
+    [fetchSubscriptionLogsById, t]
+  );
 
   // === 排序功能 ===
   const handleStartSort = (sub) => {
@@ -1394,11 +1467,17 @@ export default function SubscriptionList() {
       {/* 访问记录对话框 */}
       <AccessLogsDialog
         open={logsDialogOpen}
-        logs={activeDialogLogs}
+        logs={currentLogs}
+        loading={logsLoading}
+        title={logsDialogTitle || undefined}
         subscriptionId={logsDialogSubId}
-        onRefreshLogs={() => fetchSubscriptions(page, rowsPerPage)}
+        onRefreshLogs={() => fetchSubscriptionLogsById(logsDialogSubId)}
         showMessage={showMessage}
-        onClose={() => setLogsDialogOpen(false)}
+        onClose={() => {
+          logsRequestRef.current += 1;
+          setLogsDialogOpen(false);
+          setLogsLoading(false);
+        }}
       />
 
       {/* 提示消息 */}
